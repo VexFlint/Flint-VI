@@ -36,6 +36,7 @@ pub const PARAMETER: u32 = 6;
 /// Description types (`ffx_api.h`, `ffx_api_dx12.h`, `ffx_upscale.h`,
 /// `ffx_framegeneration.h`).
 pub const QUERY_GET_VERSIONS: u64 = 4;
+pub const OVERRIDE_VERSION: u64 = 5;
 pub const QUERY_GET_PROVIDER_VERSION: u64 = 6;
 pub const CREATE_BACKEND_DX12: u64 = 0x0000_0002;
 pub const CREATE_UPSCALE: u64 = 0x0001_0000;
@@ -229,6 +230,13 @@ pub struct ProviderVersion {
     pub name: *const u8,
 }
 
+/// `ffxOverrideVersion`: pins an effect to a specific provider version ID.
+#[repr(C)]
+pub struct OverrideVersion {
+    pub header: Header,
+    pub version_id: u64,
+}
+
 pub type Context = *mut c_void;
 type Create = unsafe extern "C" fn(*mut Context, *mut Header, *const c_void) -> u32;
 type Destroy = unsafe extern "C" fn(*mut Context, *const c_void) -> u32;
@@ -379,6 +387,45 @@ fn library_path(library: Library) -> Result<String, String> {
     }
 }
 
+/// Sibling effect DLL paths in the same directory as `loader_path`.
+///
+/// `amd_fidelityfx_loader_dx12.dll` loads effect libraries via `LoadLibraryW`
+/// by bare filename inside `ffxQuery` / `ffxCreateContext` (after the loader's
+/// own `LOAD_WITH_ALTERED_SEARCH_PATH` call has returned). When `LARP_FSR_PATH`
+/// points outside `larp.exe`'s folder (for example `~/.local/share/larp/fsr`
+/// under Proton), pre-loading any present effect DLLs into the process module
+/// table lets those bare-name lookups resolve immediately without requiring
+/// symlinks beside `larp.exe`.
+fn effect_dll_paths(loader_path: &str) -> [String; 2] {
+    let dir = match loader_path.rfind(['\\', '/']) {
+        Some(idx) => &loader_path[..idx],
+        None => ".",
+    };
+    [
+        format!(r"{dir}\amd_fidelityfx_upscaler_dx12.dll"),
+        format!(r"{dir}\amd_fidelityfx_framegeneration_dx12.dll"),
+    ]
+}
+
+fn preload_effect_dlls(loader_path: &str) {
+    use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
+    static PINNED: OnceLock<Vec<usize>> = OnceLock::new();
+    let _ = PINNED.get_or_init(|| {
+        let mut handles = Vec::new();
+        for effect in effect_dll_paths(loader_path) {
+            if std::path::Path::new(&effect).is_file() {
+                let w = wide(&effect);
+                // SAFETY: `w` is NUL-terminated.
+                let h = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
+                if !h.is_null() {
+                    handles.push(h as usize);
+                }
+            }
+        }
+        handles
+    });
+}
+
 fn load(library: Library) -> Result<String, String> {
     use windows_sys::Win32::System::LibraryLoader::{LOAD_WITH_ALTERED_SEARCH_PATH, LoadLibraryExW};
     crate::host::host().ok_or("no host D3D12 device")?;
@@ -386,9 +433,13 @@ fn load(library: Library) -> Result<String, String> {
     if !std::path::Path::new(&path).is_file() {
         return Err(format!("no {path}"));
     }
+    if library == Library::Amd {
+        preload_effect_dlls(&path);
+    }
     let w = wide(&path);
-    // SAFETY: a terminated path. The altered search finds the effect
-    // libraries the loader loads from its own folder.
+    // SAFETY: a terminated path. The altered search finds dependencies in the
+    // loader's own folder during DllMain, while `preload_effect_dlls` pins the
+    // sibling effect DLLs for subsequent `ffxQuery` calls.
     let module = unsafe { LoadLibraryExW(w.as_ptr(), std::ptr::null_mut(), LOAD_WITH_ALTERED_SEARCH_PATH) };
     if module.is_null() {
         return Err(format!("{path} could not be loaded"));
@@ -425,5 +476,21 @@ fn load(library: Library) -> Result<String, String> {
         // (DittoSR lists no frame generation versions: its own context is
         // made where its ini has `frame_gen=1`.)
         Library::Ditto => Ok(format!("DittoSR {path}; upscaler versions {upscaler}")),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::effect_dll_paths;
+
+    #[test]
+    fn effect_dll_paths_resolves_sibling_dlls_for_windows_and_unix_separators() {
+        let win = effect_dll_paths(r"Z:\home\user\.local\share\larp\fsr\amd_fidelityfx_loader_dx12.dll");
+        assert_eq!(win[0], r"Z:\home\user\.local\share\larp\fsr\amd_fidelityfx_upscaler_dx12.dll");
+        assert_eq!(win[1], r"Z:\home\user\.local\share\larp\fsr\amd_fidelityfx_framegeneration_dx12.dll");
+
+        let slash = effect_dll_paths("C:/larp/fsr/amd_fidelityfx_loader_dx12.dll");
+        assert_eq!(slash[0], r"C:/larp/fsr\amd_fidelityfx_upscaler_dx12.dll");
+        assert_eq!(slash[1], r"C:/larp/fsr\amd_fidelityfx_framegeneration_dx12.dll");
     }
 }
