@@ -57,11 +57,11 @@ pub(crate) struct Pending {
     /// first and the last frame ([`note_dropped`]).
     #[cfg(feature = "diagnostics")]
     dropped: Mutex<Option<(u64, u64, u64)>>,
-    /// A budgeted wait already dropped a draw or dispatch with this
-    /// pipeline: never budget-drop it again (`ready` waits in full), so a
-    /// one-time draw unknown to [`Pending::lasting`] can only be lost once
-    /// per pipeline, not forever (#335).
-    dropped_once: AtomicBool,
+    /// How many times a budgeted wait has already dropped a draw or dispatch
+    /// with this pipeline: once it reaches [`pipeline_max_drops`], `ready`
+    /// waits in full so a one-time draw unknown to [`Pending::lasting`]
+    /// cannot be lost forever (#335).
+    budget_drops: AtomicU8,
     /// The quad mask variant of this one's pipeline ([`Pending::quad_of`]),
     /// made with its graphics state.
     base: Option<Arc<Pending>>,
@@ -86,7 +86,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU8::new(0),
             base: None,
         }
     }
@@ -105,7 +105,7 @@ impl Pending {
             warmed: AtomicBool::new(false),
             #[cfg(feature = "diagnostics")]
             dropped: Mutex::new(None),
-            dropped_once: AtomicBool::new(false),
+            budget_drops: AtomicU8::new(0),
             base: Some(base.clone()),
         }
     }
@@ -348,15 +348,14 @@ pub(crate) fn ready(p: &Arc<Pending>) -> Option<&HostPipeline> {
     if p.made.get().is_none() {
         start(p, REQUESTED);
         if !p.lasting()
-            && !p.dropped_once.load(Ordering::Relaxed)
+            && p.budget_drops.load(Ordering::Relaxed) < pipeline_max_drops()
             && let Some(budget) = pipeline_wait_budget()
         {
             wait_budgeted(p, frame, budget);
             if p.made.get().is_none() {
-                // This pipeline has now lost a draw to the budget once;
-                // the next ask waits in full (below), so an unknown
-                // one-time draw can only be lost once, never forever.
-                p.dropped_once.store(true, Ordering::Relaxed);
+                // Count another budgeted drop; once it reaches `pipeline_max_drops()`,
+                // the next ask waits in full so a one-time draw can never be lost forever.
+                p.budget_drops.fetch_add(1, Ordering::Relaxed);
             }
         } else if waits_for_all() {
             wait_for(p, frame);
@@ -375,6 +374,14 @@ fn parse_wait_budget(raw: Option<&str>) -> Option<Duration> {
     (ms > 0).then(|| Duration::from_millis(ms))
 }
 
+fn parse_max_drops(raw: Option<&str>) -> u8 {
+    let Some(s) = raw else { return 1 };
+    match s.trim().parse::<u16>() {
+        Ok(n) if n > 0 => n.min(u8::MAX as u16) as u8,
+        _ => 1,
+    }
+}
+
 /// Opt-in per-frame wait budget (`LARP_PIPELINE_WAIT_MS=<ms>`) for
 /// non-lasting graphics pipelines. Unset or 0 keeps the default wait path.
 fn pipeline_wait_budget() -> Option<Duration> {
@@ -384,11 +391,19 @@ fn pipeline_wait_budget() -> Option<Duration> {
         if let Some(d) = budget {
             tracing::info!(
                 budget_ms = d.as_millis() as u64,
-                "pipelines: graphics pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
+                max_drops = pipeline_max_drops(),
+                "pipelines: non-lasting pipelines use opt-in per-frame wait budget (LARP_PIPELINE_WAIT_MS)"
             );
         }
         budget
     })
+}
+
+/// Maximum budgeted drops per pipeline (`LARP_PIPELINE_MAX_DROPS=<n>`, default 1)
+/// before `ready()` falls back to waiting in full.
+fn pipeline_max_drops() -> u8 {
+    static MAX: OnceLock<u8> = OnceLock::new();
+    *MAX.get_or_init(|| parse_max_drops(std::env::var("LARP_PIPELINE_MAX_DROPS").ok().as_deref()))
 }
 
 /// Whether a draw or dispatch whose pipeline is being made waits for it,
@@ -1598,6 +1613,18 @@ mod tests {
         assert_eq!(parse_wait_budget(Some("invalid")), None);
         assert_eq!(parse_wait_budget(Some("8")), Some(Duration::from_millis(8)));
         assert_eq!(parse_wait_budget(Some(" 12 ")), Some(Duration::from_millis(12)));
+    }
+
+    #[test]
+    fn parse_max_drops_defaults_to_one_and_clamps_values() {
+        assert_eq!(parse_max_drops(None), 1);
+        assert_eq!(parse_max_drops(Some("")), 1);
+        assert_eq!(parse_max_drops(Some("0")), 1);
+        assert_eq!(parse_max_drops(Some("-3")), 1);
+        assert_eq!(parse_max_drops(Some("invalid")), 1);
+        assert_eq!(parse_max_drops(Some("24")), 24);
+        assert_eq!(parse_max_drops(Some(" 12 ")), 12);
+        assert_eq!(parse_max_drops(Some("999")), u8::MAX);
     }
 
     #[test]
