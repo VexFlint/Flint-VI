@@ -1,22 +1,24 @@
-# larp (Community Enhanced Fork)
+# Flint-VI
 
-[![CI](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/gamingwithhomie/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/gamingwithhomie/larp?label=latest%20stable)](https://github.com/gamingwithhomie/larp/releases/latest)
+[![CI](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml/badge.svg)](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-A modified version of [VIctory](https://github.com/Marvisak/VIctory), a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies.
+**Flint-VI** is a Linux/Proton & AMD RADV-focused fork of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) (derived from [VIctory](https://github.com/Marvisak/VIctory)), an open-source compatibility layer (`GPL-3.0-or-later`) that runs an Xbox Series title from files supplied by the user.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+> [!IMPORTANT]
+> **No proprietary or copyrighted files are included.** This repository contains **only open-source code**. It hosts **no** game files, assets, keys, cracks, Windows/Xbox system DLLs, or proprietary GPU vendor binaries (`amd_fidelityfx_*.dll`, `nvngx_dlss*.dll`, `d3dcompiler_47.dll`, `SDL3.dll`). You must supply your own lawfully obtained copy and runtime libraries. This project is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, or NVIDIA.
 
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/gamingwithhomie/larp/discussions/909)**.
->
-> **Codeberg Mirror (backup if GitHub is unavailable):** **[https://codeberg.org/gamingwithhomie/larp](https://codeberg.org/gamingwithhomie/larp)** — mirror of code, branches, tags, and release ZIPs.
+### What Flint-VI adds over upstream `larp` (`linux-test`)
+- **External `LARP_FSR_PATH` pre-loading (`ffx.rs`):** pre-loads sibling `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` so Proton setups work without symlinking DLLs beside `larp.exe`.
+- **FSR version & exposure overrides (`fsr.rs`):** supports `LARP_FSR_VERSION`, `LARP_FSR_AUTO_EXPOSURE=0`, and `LARP_FSR_PRE_EXPOSURE`.
+- **Linux / CachyOS / Proton ergonomics (`linux/common.sh`, `linux/run.sh`):** auto-discovers Proton's bundled 64-bit `SDL3.dll` (`files/share/xalia`), detects `Proton-CachyOS*` installs, and avoids false `LARP_RESOLUTION` warnings on patched Series X UI pool sizes (`2560x1440`, `3440x1440`, `1920x1080`, etc.).
+- **AMD RADV sparse tiled resources (`sparse.rs`):** keeps D3D12 Tier 4 reserved/sparse buffers active on AMD GPUs under Wine/Proton (avoiding the NVIDIA-only Wine VA crash workaround).
+
+---
+
+*Upstream `larp` documentation below:*
+
+> **Questions, Saves & Setup Help (upstream):** **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or **[Fluxer](https://fluxer.gg/AIsq2bg7)**.
 
 ---
 
