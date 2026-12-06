@@ -14,6 +14,17 @@
 - **Linux / CachyOS / Proton ergonomics (`linux/common.sh`, `linux/run.sh`):** auto-discovers Proton's bundled 64-bit `SDL3.dll` (`files/share/xalia`), detects `Proton-CachyOS*` installs, and avoids false `LARP_RESOLUTION` warnings on patched Series X UI pool sizes (`2560x1440`, `3440x1440`, `1920x1080`, etc.).
 - **AMD RADV sparse tiled resources (`sparse.rs`):** keeps D3D12 Tier 4 reserved/sparse buffers active on AMD GPUs under Wine/Proton (avoiding the NVIDIA-only Wine VA crash workaround).
 
+### Reference Test Hardware (Verified)
+All Linux/Proton fixes and PortWatch Lab tests in this repository were developed and verified on the maintainer's primary machine:
+- **OS:** CachyOS Linux (Arch-based, `ntsync` enabled)
+- **CPU:** AMD Ryzen 7 5700X3D
+- **GPU:** AMD Radeon RX 9070 XT (16 GB VRAM, `RADV` Vulkan driver, `LARP_WINE_NO_SPARSE=0`)
+- **RAM:** 32 GB DDR4
+- **Proton:** Valve `Proton - Experimental` (via `umu-launcher`)
+- **Verified Modes:**
+  - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR Quality, Frame Generation `off`, Series X Ray Tracing `On` (~31–32 FPS in open world, ~11.2 GB VRAM, 0 crashes)
+  - **Daily Play (`1440p`):** `2560x1440`, FSR 4.1.1 Quality + FSR Frame Generation `2x`
+
 ---
 
 *Upstream `larp` documentation below:*
