@@ -2610,3 +2610,131 @@ pub fn speech(blake3_hex: &str, base: usize) {
         }
     }
 }
+
+static POOL_COALESCE_BASE: AtomicUsize = AtomicUsize::new(0);
+
+#[repr(C)]
+struct PoolNode {
+    prev: i16,
+    next: i16,
+    f04: i16,
+    f06: u16,
+    f08: u32,
+    size: u32,
+    f10: u32,
+}
+
+const _: () = assert!(std::mem::size_of::<PoolNode>() == 20);
+
+/// Safe replacement for `title+0xad52f0` (`RETAIL_BUILD`): mirrors the
+/// 20-byte doubly-linked pool coalesce routine while guarding against `-1`
+/// (`0xffff`) sentinel node indices before indexing `nodes`, preventing
+/// zero-extended 32-bit OOB writes (crash `title+0xad533c`).
+unsafe fn coalesce_nodes(nodes: *mut PoolNode, limit: u16, cx: u16, dx: u16) {
+    if nodes.is_null() {
+        return;
+    }
+    // SAFETY: caller guarantees `cx` and `dx` are valid indices in `nodes`.
+    let r9 = unsafe { nodes.add(cx as usize) };
+    let r8 = unsafe { nodes.add(dx as usize) };
+    if limit > cx {
+        unsafe {
+            (*r8).size = (*r8).size.wrapping_add((*r9).size);
+            (*r8).f08 = (*r9).f08;
+            (*r9).size = 0;
+            let next = (*r9).next;
+            (*r8).next = next;
+            if next >= 0 {
+                (*nodes.add(next as usize)).prev = dx as i16;
+            }
+            r9.cast::<u64>().write(u64::MAX);
+        }
+    } else {
+        unsafe {
+            (*r9).size = (*r9).size.wrapping_add((*r8).size);
+            (*r8).size = 0;
+            let prev = (*r8).prev;
+            (*r9).prev = prev;
+            if prev >= 0 {
+                (*nodes.add(prev as usize)).next = cx as i16;
+            }
+            if limit <= dx {
+                let f04 = (*r8).f04;
+                (*r9).f04 = f04;
+                if f04 >= 0 {
+                    (*nodes.add(f04 as usize)).f06 = cx;
+                }
+            }
+            r8.cast::<u64>().write(u64::MAX);
+        }
+    }
+}
+
+extern "system" fn safe_pool_coalesce(cx: u16, dx: u16) {
+    let base = POOL_COALESCE_BASE.load(Ordering::Acquire);
+    if base == 0 {
+        return;
+    }
+    // SAFETY: `RETAIL_BUILD` globals at `base + 0x908f020` and `base + 0x908f02e`.
+    unsafe {
+        let nodes = (base + 0x908f020) as *const *mut PoolNode;
+        let limit = (base + 0x908f02e) as *const u16;
+        coalesce_nodes(nodes.read(), limit.read(), cx, dx);
+    }
+}
+
+/// Guards `title+0xad52f0` on `RETAIL_BUILD` against `-1` sentinel OOB writes
+/// observed during mission/respawn block coalescing (`title+0xad533c`).
+pub fn pool_sentinel_guard(blake3_hex: &str, base: usize) {
+    if blake3_hex != RETAIL_BUILD {
+        return;
+    }
+    const ENTRY_RVA: usize = 0xad52f0;
+    const EXPECTED: [u8; 12] = [0x48, 0x8b, 0x05, 0x29, 0x9d, 0x5b, 0x08, 0x44, 0x0f, 0xb7, 0xd9, 0x44];
+    POOL_COALESCE_BASE.store(base, Ordering::Release);
+    let target = (safe_pool_coalesce as *const () as usize as u64).to_le_bytes();
+    let mut detour = [0u8; 12];
+    detour[0] = 0x48;
+    detour[1] = 0xb8;
+    detour[2..10].copy_from_slice(&target);
+    detour[10] = 0xff;
+    detour[11] = 0xe0;
+    // SAFETY: `RETAIL_BUILD` image is mapped at `base` and no title code runs yet.
+    match unsafe { larp_loader::callhook::patch_bytes(base + ENTRY_RVA, &EXPECTED, &detour) } {
+        Ok(()) => tracing::info!("hook: pool sentinel guard placed at title+{ENTRY_RVA:#x}"),
+        Err(e) => tracing::warn!("hook: pool sentinel guard at title+{ENTRY_RVA:#x} not placed: {e}"),
+    }
+}
+
+#[cfg(test)]
+mod pool_guard_tests {
+    use super::*;
+
+    fn node(prev: i16, next: i16, f04: i16, size: u32) -> PoolNode {
+        PoolNode { prev, next, f04, f06: 0, f08: 0, size, f10: 0 }
+    }
+
+    #[test]
+    fn coalesce_nodes_skips_negative_sentinel_links_without_oob() {
+        let mut nodes = [
+            node(10, 20, 30, 100),
+            node(-1, -1, -1, 50),
+            node(0, 0, 0, 25),
+        ];
+        // `limit (1) <= cx (1)`: merges `r8` (idx 1, with `-1` sentinels) into `r9` (idx 1 -> use idx 2).
+        // Test merging idx 1 (with `-1` prev/f04) into idx 2 when limit == 1.
+        unsafe { coalesce_nodes(nodes.as_mut_ptr(), 1, 2, 1) };
+        assert_eq!(nodes[2].size, 75);
+        assert_eq!(nodes[2].prev, -1);
+        assert_eq!(nodes[2].f04, -1);
+        assert_eq!(nodes[1].size, 0);
+
+        // `limit (2) > cx (0)`: merges idx 0 into idx 1 when `nodes[0].next == -1`.
+        nodes[0] = node(5, -1, 0, 40);
+        nodes[1] = node(0, 0, 0, 60);
+        unsafe { coalesce_nodes(nodes.as_mut_ptr(), 2, 0, 1) };
+        assert_eq!(nodes[1].size, 100);
+        assert_eq!(nodes[1].next, -1);
+    }
+}
+
