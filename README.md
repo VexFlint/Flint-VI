@@ -48,28 +48,26 @@ All Linux/Proton fixes and PortWatch Lab tests in this repository were developed
 
 ## Original Stock Source vs. Enhanced Fork
 
-Both the **untouched original `larp` release (`1c2a608`)** and our **Community Enhanced Fork** are preserved in this repository:
-
-| Version | Branch / Release | Direct Source ZIP |
+| Version | Branch / Release | Source ZIP |
 |---|---|---|
-| **Enhanced Fork (Recommended)** | [`main`](https://github.com/gamingwithhomie/larp/tree/main) / [**Latest Release**](https://github.com/gamingwithhomie/larp/releases/latest) | [Download Enhanced Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/heads/main.zip) |
-| **Original Stock `larp` (`1c2a608`)** | [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/gamingwithhomie/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
+| **Flint-VI (`main`)** | [`main`](https://github.com/VexFlint/Flint-VI/tree/main) / [**Latest Release**](https://github.com/VexFlint/Flint-VI/releases/latest) | [Download Source (.zip)](https://github.com/VexFlint/Flint-VI/archive/refs/heads/main.zip) |
+| **Upstream `larp`** | [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) | — |
 
 ---
 
-## 5-Step Quick Start
+## Quick Start
 
-> **Easiest:** Download the **FULL** zip from [**Releases**](https://github.com/gamingwithhomie/larp/releases/latest) (e.g. `larp-v1.1.8-windows-nvidia-FULL.zip`, or `-linux-proton-FULL.zip`; AMD users use the latest `-amd` pre-release) — it is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). No separate base/CNF package needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder (it replaces `bin\larp.exe` and launchers).
+> **Clean Releases:** Download `Flint-VI-<tag>-linux-proton.zip` (Linux) or `Flint-VI-<tag>-windows.zip` (Windows) from [**Releases**](https://github.com/VexFlint/Flint-VI/releases/latest) — these contain only open-source binaries (`bin\flint-vi.exe`, `bin\shader-replace\`), scripts, and docs (zero proprietary/game DLLs; supply your own game files and optional FSR/DLSS DLLs).
 
-1. **Extract the FULL release zip** (or, if updating, extract the UPDATE zip over your existing `Larp\` folder).
-2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
+1. **Linux / Proton:** run `./linux/setup.sh` once, place optional AMD FSR DLLs in `~/.local/share/larp/fsr/`, and launch with `./linux/run.sh`.
+2. **Windows:** point `LARP_GAME_EXE` / `larp.toml` at your local `game_scarlett_master.exe` and run `bin\flint-vi.exe run "<path>\game_scarlett_master.exe" --execute`.
 3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
    ```powershell
-   & "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048
+   & "C:\path\to\Flint-VI\bin\flint-vi.exe" nv-profile --mb 2048
    ```
    *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
+4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe`, and set it to **High Performance** (your dedicated GPU).
+5. **Wait for shader compilation** at the top of the window to reach 100% — keyboard, mouse, and controller input are intentionally held until compilation finishes.
 
 ---
 
@@ -79,27 +77,27 @@ Both the **untouched original `larp` release (`1c2a608`)** and our **Community E
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, use `series-s.cmd` and set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Replace `Larp\bin\larp.exe` with [**v2+**](https://github.com/gamingwithhomie/larp/releases/latest) AND **delete the entire `Larp\cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and set `stream_budget = 2000` in `options.ini`. |
+| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `bin\flint-vi.exe nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, set `stream_budget = 2500` in `options.ini`. |
+| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Update `bin\flint-vi.exe` AND **delete the `cache` folder** before launching so broken cached DXIL is rebuilt. |
+| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `flint-vi.exe` to **High Performance** in Windows Graphics Settings, or set `stream_budget = 2000` in `options.ini`. |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/gamingwithhomie/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
-| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | **Fixed in [v5+](https://github.com/gamingwithhomie/larp/releases/latest)** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
+| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** Fixed for `2560x1440`, `1920x1080`, `1664x936`, `1280x720` via legacy UI layout + 2 MiB-aligned UI pool sizing. |
+| **`Error: no replacement shaders: none of these folders exists`** | Place `flint-vi.exe` inside **`bin\`** next to `shader-replace\` (or set `LARP_SHADER_REPLACE`). |
+| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** if they hijack the controller. |
+| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
+| **Missing voice audio on phone calls** | Fixed via `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). |
 
 ---
 
-## Reporting Bugs (`larp zip-logs`)
+## Reporting Bugs (`flint-vi zip-logs`)
 
 If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
 
 ```powershell
-& "C:\path\to\Larp\bin\larp.exe" zip-logs
+& "C:\path\to\Flint-VI\bin\flint-vi.exe" zip-logs
 ```
 
-Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/gamingwithhomie/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
+Attach the generated `logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and config in **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)**.
 
 ---
 
