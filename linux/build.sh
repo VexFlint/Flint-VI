@@ -140,7 +140,7 @@ cd "$REPO_ROOT"
 "${build_cmd[@]}"
 
 profile_dir="$PROFILE"
-exe_path="$REPO_ROOT/target/x86_64-pc-windows-msvc/$profile_dir/larp.exe"
+exe_path="$REPO_ROOT/target/x86_64-pc-windows-msvc/$profile_dir/flint-vi.exe"
 dxil_count="$(find "$REPO_ROOT/target/shader-replace" -maxdepth 1 -type f -name '*.dxil' 2>/dev/null | wc -l)"
 
 if [[ ! -f "$exe_path" ]]; then
