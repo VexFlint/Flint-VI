@@ -98,6 +98,7 @@ larp_load_config() {
   export LARP_LINUX_DATA
   export LARP_LINUX_CACHE
   export LARP_LINUX_DLSS_DIR="${LARP_LINUX_DLSS_DIR:-$LARP_LINUX_DATA/dlss}"
+  export LARP_LINUX_FSR_DIR="${LARP_LINUX_FSR_DIR:-$LARP_LINUX_DATA/fsr}"
   export LARP_LINUX_LOG="${LARP_LINUX_LOG:-$LARP_LINUX_DATA/play.log}"
 }
 
@@ -159,7 +160,7 @@ larp_find_proton() {
         printf '%s\n' "$cand"
         return 0
       fi
-    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
+    done < <(compgen -G "$root/compatibilitytools.d/GE-Proton*" "$root/compatibilitytools.d/Proton-CachyOS*" "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null | sort -r)
   done
 
   while IFS= read -r cand; do

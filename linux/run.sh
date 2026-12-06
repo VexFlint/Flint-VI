@@ -165,7 +165,12 @@ elif ! larp_has_native_d3dcompiler; then
 fi
 
 if [[ -n "${LARP_RESOLUTION:-}" ]]; then
-  printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on lower resolutions.\n' "$LARP_RESOLUTION" >&2
+  case "$LARP_RESOLUTION" in
+    3840x2160|3440x1440|2560x1440|1920x1080|1664x936|1280x720) ;;
+    *)
+      printf 'warning: LARP_RESOLUTION=%s is not a patched Series X UI pool preset; standard presets are 3840x2160, 3440x1440, 2560x1440, 1920x1080, 1664x936, and 1280x720.\n' "$LARP_RESOLUTION" >&2
+      ;;
+  esac
 fi
 
 GPU_VENDOR="$(larp_detect_gpu)"
@@ -180,6 +185,11 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
+# Auto-discover Proton's bundled 64-bit SDL3.dll for DualSense/DS4/SDL gamepads when not beside larp.exe.
+if [[ -z "${LARP_SDL_PATH:-}" && ! -f "$(dirname "$LARP_EXE")/SDL3.dll" && -f "$PROTON_DIR/files/share/xalia/SDL3.dll" ]]; then
+  export LARP_SDL_PATH
+  LARP_SDL_PATH="$(larp_to_wine_path "$PROTON_DIR/files/share/xalia")"
+fi
 # When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
