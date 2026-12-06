@@ -1,0 +1,95 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+    inputs:
+      tag:
+        description: 'Release tag (e.g. v0.1.0)'
+        required: true
+        type: string
+
+permissions:
+  contents: write
+
+jobs:
+  build-and-release:
+    name: Build & Publish Release
+    runs-on: windows-latest
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Determine release tag
+        id: tag
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
+            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          else
+            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Install stable Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+      - name: Build release binary and replacement shaders
+        run: cargo build --release --locked -p larp
+
+      - name: Stage release packages (clean GPL-3.0 only, no proprietary DLLs)
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${{ steps.tag.outputs.name }}"
+          STAGE="dist/stage"
+          rm -rf dist
+          mkdir -p "$STAGE/bin/shader-replace"
+
+          cp target/release/flint-vi.exe "$STAGE/bin/flint-vi.exe"
+          cp -r target/shader-replace/. "$STAGE/bin/shader-replace/"
+          cp LICENSE README.md "$STAGE/"
+          [ -d docs ] && cp -r docs "$STAGE/"
+
+          # Windows package: binary, shaders, docs, license
+          mkdir -p "dist/Flint-VI-${TAG}-windows"
+          cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
+
+          # Linux / Proton package: adds linux/ launcher scripts
+          mkdir -p "dist/Flint-VI-${TAG}-linux-proton"
+          cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-linux-proton/"
+          cp -r linux "dist/Flint-VI-${TAG}-linux-proton/"
+          chmod +x "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
+
+          # Safety check: verify zero proprietary/game DLLs are packaged
+          if find dist -type f \( -iname '*.dll' -o -iname '*.xvd' -o -iname '*.iso' \) | grep -q .; then
+            echo "::error::Forbidden binary/DLL found in release staging!"
+            find dist -type f \( -iname '*.dll' -o -iname '*.xvd' -o -iname '*.iso' \)
+            exit 1
+          fi
+
+          (
+            cd dist
+            7z a -tzip "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-linux-proton"
+            7z a -tzip "Flint-VI-${TAG}-windows.zip" "Flint-VI-${TAG}-windows"
+            sha256sum "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-windows.zip" > SHA256SUMS.txt
+          )
+
+      - name: Create GitHub Release
+        uses: softprops/action-gh-release@v2
+        with:
+          tag_name: ${{ steps.tag.outputs.name }}
+          name: Flint-VI ${{ steps.tag.outputs.name }}
+          generate_release_notes: true
+          files: |
+            dist/Flint-VI-*.zip
+            dist/SHA256SUMS.txt

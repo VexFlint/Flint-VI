@@ -139,14 +139,18 @@ fi
 GAME_EXE="$(larp_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
-LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
-if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
+LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/flint-vi.exe"
+if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/flint-vi.exe" ]]; then
   # Release package layout: prebuilt binary beside the linux/ folder.
+  LARP_EXE="$REPO_ROOT/bin/flint-vi.exe"
+elif [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe" ]]; then
+  LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
+elif [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
   LARP_EXE="$REPO_ROOT/bin/larp.exe"
 fi
 if [[ ! -f "$LARP_EXE" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  printf 'error: flint-vi.exe not found at %s\n' "$LARP_EXE" >&2
+  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/flint-vi.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
   exit 1
 fi
 
