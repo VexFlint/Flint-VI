@@ -3306,7 +3306,11 @@ fn create() -> windows::core::Result<Host> {
             .is_some_and(|d| d.VendorId == 0x1002);
         larp_shader::emit::set_host_amd(amd);
         if amd {
-            tracing::info!(wine = on_wine(), "host device: AMD card (the translation's amdxc64 workarounds apply under Windows only)");
+            tracing::info!(
+                wine = on_wine(),
+                heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                "host device: AMD card (the translation's amdxc64 workarounds apply under Windows only)"
+            );
         }
         if nvidia && larp_shader::emit::host_float_bits() != 0 {
             tracing::info!(

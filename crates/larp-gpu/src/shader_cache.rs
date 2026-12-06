@@ -77,10 +77,14 @@ fn build() -> &'static [u8; 32] {
         // And whether the host is NVIDIA's, whose graphics stages read user
         // data at rows the driver cannot know (`larp_shader::emit::USER_ZERO`).
         hash.update(&[u8::from(larp_shader::emit::host_nvidia())]);
-        // And the switches whose default differs under Wine (`LARP_LOOP_EXIT`,
-        // `LARP_JOIN_EDGES`): their names in `SWITCHES` below see only what
+        // And the switches whose default differs under Wine or by card (`LARP_LOOP_EXIT`,
+        // `LARP_JOIN_EDGES`, `LARP_HEAP_FIRST_LANE`): their names in `SWITCHES` below see only what
         // the environment says.
-        hash.update(&[u8::from(larp_shader::emit::loop_exit()), u8::from(larp_shader::emit::join_edges())]);
+        hash.update(&[
+            u8::from(larp_shader::emit::loop_exit()),
+            u8::from(larp_shader::emit::join_edges()),
+            u8::from(larp_shader::emit::heap_first_lane_enabled()),
+        ]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
