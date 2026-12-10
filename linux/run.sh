@@ -223,6 +223,17 @@ if [[ -z "$PROTON_DIR" ]]; then
   exit 1
 fi
 
+if [[ -z "${LARP_SDL_PATH:-}" ]]; then
+  for sdl_dir in "$PROTON_DIR/files/share/xalia" "$PROTON_DIR/dist/share/xalia"; do
+    if [[ -f "$sdl_dir/SDL3.dll" ]]; then
+      export LARP_SDL_PATH
+      LARP_SDL_PATH="$(larp_to_wine_path "$sdl_dir")"
+      break
+    fi
+  done
+fi
+export NO_COLOR="${NO_COLOR:-1}"
+
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 elif larp_has_old_d3dcompiler; then
@@ -446,8 +457,9 @@ if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "
 fi
 
 set +e
-umu-run cmd /c "$BATCH_WIN"
-UMU_RC=$?
+umu-run cmd /c "$BATCH_WIN" 2>&1 \
+  | grep --line-buffered -vE '^(\[Gamescope WSI\]|  (pApplicationName|applicationVersion|pEngineName|engineVersion|apiVersion):|WARNING: radv is not a conformant|WARNING: Executable not found: cmd|Proton: Error: unable to use parent for game drive|ATTENTION: default value of option vk_wsi)'
+UMU_RC="${PIPESTATUS[0]}"
 set -e
 
 sleep 0.2
