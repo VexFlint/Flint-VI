@@ -51,6 +51,13 @@ pub(super) enum Item {
     Heap,
     /// One of `super::extra::STARTS`.
     Start(usize),
+    /// Writes every F10 setting to a shareable `.ini` (`super::share`).
+    Export,
+    /// Reads such a file, chosen in a dialog, and applies it.
+    Import,
+    /// The recommended settings for this PC, reviewed before anything changes
+    /// (`super::recommend`).
+    Recommend,
     /// Starts the game again (two presses).
     Restart,
     /// Keyboard driving (takes effect after a restart).
@@ -75,9 +82,13 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
         &[
             ("look.section.output", &["*console", "+display_mode", "resolution", "frame_rate", "sync_interval"]),
             ("look.section.image", &["gamma", "exposure"]),
+            ("look.section.hdr", &["hdr", "hdr_paper_white", "hdr_peak_nits"]),
+            ("look.section.effects", &["vignette", "film_grain", "lens_flares"]),
+            ("look.section.fov", &["fov_third_on_foot", "fov_third_vehicle", "fov_first_on_foot", "fov_first_vehicle"]),
             ("look.section.language", &["language"]),
+            ("look.section.weather", &["weather_fix"]),
             ("look.section.output", &["+stretch"]),
-            ("look.section.menu", &["*style", "*see", "*text", "*restart"]),
+            ("look.section.menu", &["*style", "*see", "*text", "*export", "*import", "*recommend", "*restart"]),
         ],
     ),
     (
@@ -86,12 +97,19 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
             ("look.section.mouse", &["+sensitivity", "+invert_y", "+wheel_invert"]),
             ("look.section.camera", &["first_person", "+vehicle_auto_center"]),
             ("look.section.vehicle", &["*keyboard_driving"]),
-            ("look.section.pad", &["+prompts", "+ds_triggers"]),
+            ("look.section.pad", &["+controls", "+prompts", "+ds_triggers", "+ds_trigger_strength", "+ds_lightbar", "+ds_haptics", "+haptics_gain"]),
         ],
     ),
     (
         "look.tab.hud",
-        &[("look.section.indicators", &["+perf_overlay", "+advisor"])],
+        &[
+            ("look.section.indicators", &["+advisor"]),
+            (
+                "look.section.panels",
+                &["+panel_shown", "+perf_overlay", "+panel_corner", "+panel_scale", "+panel_opacity", "+panel_color"],
+            ),
+            ("look.section.panel_small", &["+panel_small_detail"]),
+        ],
     ),
     (
         "look.tab.memory",
@@ -107,9 +125,9 @@ const LAYOUT: &[(&str, &[(&str, &[&str])])] = &[
     (
         "look.tab.frames",
         &[
-            ("look.section.generation", &["frame_generation", "frame_generator"]),
+            ("look.section.generation", &["frame_generation", "frame_generator", "+fg_backend"]),
             ("look.section.compat", &["+mfg_unlocker"]),
-            ("look.section.latency", &["reflex"]),
+            ("look.section.latency", &["reflex", "antilag2"]),
             ("look.section.blur", &["motion_blur", "motion_blur_limit", "motion_blur_scale"]),
         ],
     ),
@@ -129,6 +147,7 @@ fn untested_tab(key: &str) -> usize {
         || key.contains("mip")
         || key.contains("cull")
         || key.contains("decoration")
+        || key == "object_detail_distance"
     {
         2
     } else {
@@ -163,8 +182,17 @@ fn tabs(s: &State) -> Vec<Tab> {
                             if k == "*heap" {
                                 return Some(Item::Heap);
                             }
+                            if k == "*recommend" {
+                                return Some(Item::Recommend);
+                            }
                             if k == "*restart" {
                                 return Some(Item::Restart);
+                            }
+                            if k == "*export" {
+                                return Some(Item::Export);
+                            }
+                            if k == "*import" {
+                                return Some(Item::Import);
                             }
                             if k == "*keyboard_driving" {
                                 return Some(Item::KeyboardDriving);
@@ -267,7 +295,7 @@ fn set_to(s: &mut State, item: Item, to: usize) {
             }
         }
         Item::KeyboardDriving => menu::set_keyboard_driving(s, to != 0),
-        Item::Restart => {}
+        Item::Restart | Item::Export | Item::Import | Item::Recommend => {}
     }
 }
 
@@ -334,6 +362,21 @@ pub(super) fn act_on(s: &mut State, act: u32) {
     } else if act & (LEFT | RIGHT | CONFIRM | RESET) != 0 {
         let back = act & LEFT != 0;
         match list.get(at) {
+            Some(Item::Export) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::export(s));
+                }
+            }
+            Some(Item::Import) => {
+                if act & CONFIRM != 0 {
+                    s.menu.note = Some(super::share::start_import(s));
+                }
+            }
+            Some(Item::Recommend) => {
+                if act & CONFIRM != 0 {
+                    super::recommend::open(s, false);
+                }
+            }
             Some(Item::Restart) => {
                 if act & CONFIRM != 0 {
                     if !armed {
@@ -493,6 +536,16 @@ fn text_size(s: &State) -> (&'static str, &'static str, f32) {
     TEXTS.iter().copied().find(|t| Some(t.0) == kept.as_deref()).unwrap_or(TEXTS[0])
 }
 
+/// The text size kept in the menu's file, by its name (`small` when none).
+pub(super) fn text_name(s: &State) -> &'static str {
+    text_size(s).0
+}
+
+/// The names of the text sizes, the default first.
+pub(super) fn text_names() -> Vec<&'static str> {
+    TEXTS.iter().map(|t| t.0).collect()
+}
+
 fn heap_name(mb: Option<u32>) -> String {
     match mb {
         Some(mb) => format!("{mb} MiB"),
@@ -528,6 +581,30 @@ fn view(s: &State) -> View {
                     label: t("look.menu_style.label").to_owned(),
                     value: style_words[usize::from(menu::classic(s))].clone(),
                     values: style_words.to_vec(),
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Export => Line::Row {
+                    label: t("look.share.export.label").to_owned(),
+                    value: t("look.share.export.value").to_owned(),
+                    values: vec![t("look.share.export.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Import => Line::Row {
+                    label: t("look.share.import.label").to_owned(),
+                    value: t("look.share.import.value").to_owned(),
+                    values: vec![t("look.share.import.value").to_owned()],
+                    control: Control::Choice,
+                    dim: false,
+                    pending: false,
+                },
+                Item::Recommend => Line::Row {
+                    label: t("recommend.row.label").to_owned(),
+                    value: t("recommend.row.value").to_owned(),
+                    values: vec![t("recommend.row.value").to_owned()],
                     control: Control::Choice,
                     dim: false,
                     pending: false,
@@ -651,6 +728,24 @@ fn view(s: &State) -> View {
             vec![(style_words[0].clone(), !menu::classic(s)), (style_words[1].clone(), menu::classic(s))],
             Vec::new(),
         ),
+        Some(Item::Export) => (
+            t("look.share.export.label").to_owned(),
+            larp_core::i18n::format("look.share.export.about", &[&super::share::FILE_NAME]),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Import) => (
+            t("look.share.import.label").to_owned(),
+            t("look.share.import.about").to_owned(),
+            Vec::new(),
+            vec![t("look.share.effect").to_owned()],
+        ),
+        Some(Item::Recommend) => (
+            t("recommend.row.label").to_owned(),
+            t("recommend.row.about").to_owned(),
+            Vec::new(),
+            Vec::new(),
+        ),
         Some(Item::Restart) => (
             t("look.restart.label").to_owned(),
             t("look.restart.about").to_owned(),
@@ -691,7 +786,16 @@ fn view(s: &State) -> View {
         Some(&Item::Start(i)) => {
             let o = &super::extra::STARTS[i];
             let at = super::extra::current(s, i);
-            let mut notes = if matches!(o.key, "display_mode" | "graphics_preset") {
+            let mut notes = if matches!(
+                o.key,
+                "display_mode"
+                    | "graphics_preset"
+                    | "ds_trigger_strength"
+                    | "ds_lightbar"
+                    | "haptics_gain"
+            ) || o.key.starts_with("panel_")
+                || (o.key == "ds_haptics" && crate::modules::gameinput::dualsense_haptics_live())
+            {
                 Vec::new()
             } else {
                 vec![t("look.console.next").to_owned()]
@@ -1670,8 +1774,36 @@ mod tests {
         assert_eq!(untested_tab("shadow_soft_shadows"), 1);
         assert_eq!(untested_tab("rt_local_shadows"), 1);
         assert_eq!(untested_tab("water_quality"), 3);
-        assert_eq!(untested_tab("tex_lod_scale_hd"), 2);
+        assert_eq!(untested_tab("texture_distance_hd_models"), 2);
+        assert_eq!(untested_tab("object_detail_distance"), 2);
         assert_eq!(untested_tab("lighting_quality"), 0);
+    }
+
+    #[test]
+    fn the_display_tab_has_the_hdr_and_screen_effect_rows_and_each_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = |title: &str| display.1.iter().find(|(t, _)| *t == title).map(|(_, keys)| *keys);
+        assert_eq!(section("look.section.hdr"), Some(&["hdr", "hdr_paper_white", "hdr_peak_nits"][..]));
+        assert_eq!(section("look.section.effects"), Some(&["vignette", "film_grain", "lens_flares"][..]));
+        for key in ["hdr", "hdr_paper_white", "hdr_peak_nits", "vignette", "film_grain", "lens_flares", "motion_blur"] {
+            assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == key), "{key} is no option");
+            assert!(
+                LAYOUT.iter().flat_map(|(_, sections)| sections.iter()).any(|(_, keys)| keys.contains(&key)),
+                "{key} has no row"
+            );
+        }
+    }
+
+    #[test]
+    fn the_display_tab_has_the_weather_fix_row_and_it_is_an_option() {
+        let display = LAYOUT.iter().find(|(tab, _)| *tab == "look.tab.display").expect("display tab");
+        let section = display.1.iter().find(|(title, _)| *title == "look.section.weather").map(|(_, keys)| *keys);
+        assert_eq!(section, Some(&["weather_fix"][..]));
+        assert!(larp_game::settings::SETTINGS.iter().any(|s| s.key == "weather_fix"), "weather_fix is no option");
+        // Its strings are in the catalog (every locale has every English key: `larp_core::i18n`).
+        for key in ["look.section.weather", "setting.weather_fix.label", "setting.weather_fix.about"] {
+            assert_ne!(larp_core::i18n::text(key), key, "{key} has no text");
+        }
     }
 
     #[test]
