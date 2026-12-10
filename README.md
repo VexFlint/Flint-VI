@@ -9,8 +9,10 @@
 > **No proprietary or copyrighted files are included.** This repository contains **only open-source code**. It hosts **no** game files, assets, keys, cracks, Windows/Xbox system DLLs, or proprietary GPU vendor binaries (`amd_fidelityfx_*.dll`, `nvngx_dlss*.dll`, `d3dcompiler_47.dll`, `SDL3.dll`). You must supply your own lawfully obtained copy and runtime libraries. This project is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, or NVIDIA.
 
 ### What Flint-VI adds over upstream `larpcity/larp` (`v1.3.1-linux-rc.3`)
-- **Dedicated `flint-vi.exe` binary & clean GPL-3.0 GitHub Releases:** builds `flint-vi.exe` + compiled DXIL replacement shaders only (zero proprietary DLLs).
-- **Linux / CachyOS / Proton ergonomics (`linux/run.sh`):** defaults `LARP_DSTORAGE_STAGING_MB=512`, registers Wine Win11 `AppDefaults` for `flint-vi.exe`, and silences false `LARP_RESOLUTION` warnings on patched presets (`2560x1440`, `3440x1440`, `1920x1080`, etc.).
+- **Dedicated `flint-vi.exe` binary & clean GPL-3.0 GitHub Releases:** builds `flint-vi.exe` + compiled DXIL replacement shaders only (zero proprietary DLLs, zero game files, zero licensing bypasses).
+- **Surgical Rust + AVX2 CPU Recompilation (`crates/larp-recomp`, `LARP_RECOMP=1` default):** replaces 52 hot pure-CPU title routines (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`) with native Rust/AVX2 implementations, plus AVX2 `BCPack` texture unpacking, shader bitcode optimization passes, and improved VRAM residency & NVIDIA/AMD RT stability.
+- **`F9` Metrics HUD Scaling Fix (`overlay.rs`):** scales the `F9` medium performance panel by `(dpi / 96).max(client_height / 1080) * stretch * panel_scale`, keeping it legible under Linux/Wine + `gamescope` supersampling (where Wine reports `96 DPI` at `3840x2160`) without double-scaling on Windows 4K 200% DPI displays.
+- **Linux / CachyOS / Proton ergonomics (`linux/run.sh`):** `--hd` (`1080p`), `--2k` (`1440p`), and `--4k` (`2160p`) flags with automatic display-aware `gamescope` supersampling, benign `gamescope`/`umu-run` log noise filtering, Proton `SDL3.dll` auto-discovery, `LARP_DSTORAGE_STAGING_MB=512`, and symmetric `quality` upscaling + `0.2` sharpening defaults for AMD FSR & NVIDIA DLSS.
 
 ### Reference Test Hardware (Verified)
 All Linux/Proton fixes and PortWatch Lab tests in this repository were developed and verified on the maintainer's primary machine:
@@ -18,10 +20,11 @@ All Linux/Proton fixes and PortWatch Lab tests in this repository were developed
 - **CPU:** AMD Ryzen 7 5700X3D
 - **GPU:** AMD Radeon RX 9070 XT (16 GB VRAM, `RADV` Vulkan driver, `LARP_WINE_NO_SPARSE=0`)
 - **RAM:** 64 GB DDR4
+- **Display:** `1920x1080` @ 144 Hz
 - **Proton:** Valve `Proton - Experimental` (via `umu-launcher`)
 - **Verified Modes:**
+  - **4K 2:1 Supersampling (`./linux/run.sh --4k`):** `gamescope -w 3840 -h 2160 -W 1920 -H 1080 -f`, FSR 4.1.2 Quality (`1440p -> 4K -> 1080p`), `LARP_SHARPENING=0.2`, Frame Generation `off`, Series X Ray Tracing `On` (~36 FPS open world, 40–48 FPS indoors, 0 dropped pipelines, 0 crashes)
   - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR 4.1.2 Quality, Frame Generation `off`, Series X Ray Tracing `On`
-  - **Daily Play (`1440p`):** `2560x1440`, FSR 4.1.2 Quality, `LARP_SHARPENING=0.2`, Frame Generation `off` (~37–45 FPS in open world, ~9.4 GB VRAM, 0 crashes)
 
 ---
 

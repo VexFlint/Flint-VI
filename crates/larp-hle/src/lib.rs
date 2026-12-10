@@ -39,8 +39,8 @@ mod registry;
 pub mod rainrange;
 pub mod runtime;
 pub mod mapmouse;
+pub mod ultrawide;
 pub mod settings;
-pub mod weather;
 pub mod spatial_fallback;
 pub mod vehicle;
 
@@ -61,7 +61,7 @@ pub use larp_gpu::copyback;
 pub use larp_gpu::descriptor::translate_as_host;
 pub use larp_gpu::on_wine;
 pub use larp_gpu::reflex;
-pub use larp_gpu::antilag;
+pub use larp_gpu::{fence::wait_on_address, opt_fence_wait};
 pub use modules::xmem::alias_pool_pages;
 pub use larp_gpu::title_wc_heap;
 pub use larp_gpu::wcdemand;

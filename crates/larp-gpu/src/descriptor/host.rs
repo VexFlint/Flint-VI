@@ -75,6 +75,9 @@ pub(crate) struct HostHeap {
     /// title's ([`HostHeap::title_null`]).
     dynamic_base: u32,
     sampler: bool,
+    /// Sampler heaps: how many slots of the static sampler lists
+    /// ([`sampler_list`]) it holds, from [`SAMPLER_LISTS_BASE`] on.
+    lists_written: std::sync::atomic::AtomicU32,
     /// View heaps: the title memory the raw view at the first dynamic slot
     /// shows, its first address and its end (both 0: no view), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
@@ -103,8 +106,7 @@ pub(crate) struct HostHeap {
     /// given back (changed under `next`'s lock; `u32::MAX`: none). Until
     /// something is given back the free runs only shrink, so a run of that
     /// length or longer is refused without the search, which walks the
-    /// whole ring under the lock every taker needs. (A free run that lies
-    /// across the place the search starts from is seen by neither.)
+    /// whole ring under the lock every taker needs ([`free_run`]).
     too_long: std::sync::atomic::AtomicU32,
     /// View heaps: the bytes per element of the buffer view at each title
     /// slot, for shaders that pick a buffer by an index they compute
@@ -310,54 +312,10 @@ pub(crate) fn probe_view_limit() {
                         NodeMask: 0,
                     })
             };
-            if let Err(error) = &made {
-                let mut options = D3D12_FEATURE_DATA_D3D12_OPTIONS::default();
-                // SAFETY: options is the correctly sized writable options structure.
-                let reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS,
-                        (&raw mut options).cast(),
-                        size_of_val(&options) as u32,
-                    )
-                };
-                let mut limits = D3D12_FEATURE_DATA_D3D12_OPTIONS19::default();
-                // SAFETY: limits is the correctly sized writable options19 structure.
-                let limits_reported = unsafe {
-                    host.device.CheckFeatureSupport(
-                        D3D12_FEATURE_D3D12_OPTIONS19,
-                        (&raw mut limits).cast(),
-                        size_of_val(&limits) as u32,
-                    )
-                };
-                tracing::info!(
-                    views = count,
-                    hresult = format_args!("{:#010x}", error.code().0 as u32),
-                    resource_binding_tier = ?reported.ok().map(|_| options.ResourceBindingTier.0),
-                    max_view_descriptors = ?limits_reported.ok().map(|_| limits.MaxViewDescriptorHeapSize),
-                    "host shader-visible descriptor heap allocation failed"
-                );
-            }
             made.is_ok()
         };
-        // Port of iceboerg00/larp-amd (45cc4f60): replacement shaders (`shader-replace`)
-        // have `PORTABLE_VIEWS` (1,000,000) slot indices built in (null slot 999,999, title
-        // end 606,782, heap view 606,783). Giving AMD `UNCAPPED_VIEWS` (2,097,152) shifted
-        // those slots so lighting & RT shadows read garbage and rendered pitch black!
-        // `LARP_VIEW_HEAP=uncapped` opts back into the larger heap if needed.
-        let uncapped = std::env::var("LARP_VIEW_HEAP")
-            .is_ok_and(|v| v.trim().eq_ignore_ascii_case("uncapped"));
-        // Other vendors keep the larger heap when every replacement has its
-        // variant for it (as before the port).
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let wide_ok = missing_wide_variants == 0 && !host.is_amd();
-        if uncapped && missing_wide_variants > 0 {
-            tracing::warn!(
-                missing_wide_variants,
-                "LARP_VIEW_HEAP=uncapped: {missing_wide_variants} replacement shaders have no variant for the larger heap; \
-                 lighting can render wrong with them"
-            );
-        }
-        let views = if (uncapped || wide_ok) && fits(UNCAPPED_VIEWS) {
+        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
             UNCAPPED_VIEWS
         } else {
             PORTABLE_VIEWS
@@ -460,7 +418,8 @@ impl HostHeap {
             // it. Under vkd3d-proton that stopped the card (an MMU fault in
             // the draw of PS_DecorationBlend, whose title heap has 128
             // samplers; its breadcrumbs named the draw). The slots past the
-            // title's hold a plain sampler.
+            // title's hold a plain sampler, from SAMPLER_LISTS_BASE on the static
+            // sampler lists once a bind reads them (`HostHeap::sampler_list_gpu`).
             let size = count.max(SAMPLERS);
             match make(size) {
                 Ok(heap) => {
@@ -580,6 +539,7 @@ impl HostHeap {
             dynamic,
             dynamic_base,
             sampler,
+            lists_written: Default::default(),
             heap_view: Default::default(),
             made_locks: (0..stripes.len()).map(|_| MadeStripe(Mutex::new(()))).collect(),
             stripes,
@@ -616,10 +576,11 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Every title slot
+        // starts null instead (a sampler heap keeps the linear samplers
+        // written past the title's slots above).
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
+        if let Err(e) = h.fill_null(kind, null_fill_count(sampler, count, size)) {
             tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
         }
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
@@ -637,14 +598,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -657,14 +621,14 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
             let mut done = 0;
             while done < total {
-                let n = BLOCK.min(total - done);
+                let n = block_size.min(total - done);
                 host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
                 done += n;
             }
@@ -677,6 +641,19 @@ impl HostHeap {
     fn null_sampler(&self, index: u32) {
         null_sampler(self.cpu(index));
     }
+}
+
+/// How many slots from the first `fill_null` makes null: a view heap's
+/// every slot; a sampler heap's title slots only, as `count..size` already
+/// holds the linear samplers written when the heap is made.
+fn null_fill_count(sampler: bool, count: u32, size: u32) -> u32 {
+    if sampler { count.min(size) } else { size }
+}
+
+/// The slots of `fill_null`'s CPU-side block: at most 64K, and no more than
+/// it fills (a 2,048-slot sampler heap gets a 2,048-slot block).
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
 }
 
 /// A plain point sampler at `at`.
@@ -693,6 +670,111 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     };
     // SAFETY: a slot of a sampler heap of ours.
     unsafe { host.device.CreateSampler(&desc, at) };
+}
+
+/// Where the static sampler lists start in every host sampler heap: the
+/// static samplers of our root signatures are read through tables at a run
+/// of slots from here on (`crate::pipeline::host`), not given to the host as
+/// static samplers. Under vkd3d-proton's descriptor heap those are embedded
+/// samplers, which the NVIDIA driver places anew for each pipeline and
+/// compiles the address of into its code: such a pipeline never matched what
+/// an earlier run had cached of it (2026-12-09: 1,140 of the 1,666 compute
+/// pipelines with static samplers missed at every start, none of the 1,016
+/// without), and was compiled and written to the driver's cache again.
+pub(crate) const SAMPLER_LISTS_BASE: u32 = 256;
+
+/// The lists' samplers slot by slot from [`SAMPLER_LISTS_BASE`], and the
+/// first slot of each list by its samplers.
+type SamplerLists = (Vec<D3D12_SAMPLER_DESC>, std::collections::HashMap<Vec<u32>, u32>);
+static SAMPLER_LISTS: std::sync::LazyLock<Mutex<SamplerLists>> = std::sync::LazyLock::new(Mutex::default);
+
+/// The first slot of the list `samplers` in every host sampler heap,
+/// registered at its first sight (and written into a heap when a bind reads
+/// it there, [`HostHeap::sampler_list_gpu`]); `None` when the lists' slots
+/// are full (the root signature then keeps them as static samplers).
+pub(crate) fn sampler_list(samplers: &[D3D12_STATIC_SAMPLER_DESC]) -> Option<u32> {
+    // Only one of the three float border colours has a D3D12_SAMPLER_DESC
+    // equal: any other stays a static sampler.
+    if samplers.iter().any(|s| {
+        ![D3D12_STATIC_BORDER_COLOR_TRANSPARENT_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK, D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE]
+            .contains(&s.BorderColor)
+    }) {
+        return None;
+    }
+    let key: Vec<u32> = samplers
+        .iter()
+        .flat_map(|s| {
+            [
+                s.Filter.0 as u32,
+                s.AddressU.0 as u32,
+                s.AddressV.0 as u32,
+                s.AddressW.0 as u32,
+                s.MipLODBias.to_bits(),
+                s.MaxAnisotropy,
+                s.ComparisonFunc.0 as u32,
+                s.BorderColor.0 as u32,
+                s.MinLOD.to_bits(),
+                s.MaxLOD.to_bits(),
+            ]
+        })
+        .collect();
+    let mut lists = SAMPLER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+    let (slots, starts) = &mut *lists;
+    if let Some(&at) = starts.get(&key) {
+        return Some(at);
+    }
+    let at = SAMPLER_LISTS_BASE + slots.len() as u32;
+    // The last slot keeps its plain sampler: shaders that pick a sampler by
+    // an index they compute clamp it there (`larp_shader::emit`), so a wild
+    // index reads a plain sampler rather than a list's.
+    if at + samplers.len() as u32 > SAMPLERS - 1 {
+        static FULL: std::sync::Once = std::sync::Once::new();
+        FULL.call_once(|| {
+            tracing::warn!(lists = starts.len(), "static sampler lists: no slots left, further ones stay static samplers")
+        });
+        return None;
+    }
+    slots.extend(samplers.iter().map(|s| D3D12_SAMPLER_DESC {
+        Filter: s.Filter,
+        AddressU: s.AddressU,
+        AddressV: s.AddressV,
+        AddressW: s.AddressW,
+        MipLODBias: s.MipLODBias,
+        MaxAnisotropy: s.MaxAnisotropy,
+        ComparisonFunc: s.ComparisonFunc,
+        BorderColor: match s.BorderColor {
+            D3D12_STATIC_BORDER_COLOR_OPAQUE_BLACK => [0.0, 0.0, 0.0, 1.0],
+            D3D12_STATIC_BORDER_COLOR_OPAQUE_WHITE => [1.0; 4],
+            _ => [0.0; 4],
+        },
+        MinLOD: s.MinLOD,
+        MaxLOD: s.MaxLOD,
+    }));
+    starts.insert(key, at);
+    Some(at)
+}
+
+/// Whether static samplers are read through the lists: only under
+/// vkd3d-proton's descriptor heap, where they would be embedded samplers that
+/// the NVIDIA driver's cache never serves across runs. With
+/// `no_descriptor_heap` (the launcher's default on AMD and other cards) they
+/// are immutable samplers, which cache fine and are cheaper to read, so they
+/// stay static samplers there.
+pub(crate) fn sampler_lists_wanted() -> bool {
+    static WANTED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *WANTED.get_or_init(|| {
+        let config = std::env::var("VKD3D_CONFIG").unwrap_or_default();
+        let wanted = !config.split([',', ';', ' ']).any(|o| o.trim() == "no_descriptor_heap");
+        tracing::info!(wanted, "static samplers: read through sampler lists in the heap (vkd3d-proton's descriptor heap)");
+        wanted
+    })
+}
+
+/// A sampler heap of ours with nothing but the plain sampler and the static
+/// sampler lists, bound where the title's heaps hold no sampler heap.
+pub(crate) fn lists_heap() -> Option<&'static HostHeap> {
+    static HEAP: std::sync::OnceLock<Option<HostHeap>> = std::sync::OnceLock::new();
+    HEAP.get_or_init(|| HostHeap::new(true, 0)).as_ref()
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -1053,6 +1135,13 @@ pub(crate) mod drawstat {
     }
 }
 
+/// Whether the `failures`-th dynamic-slot refusal is worth a warning line:
+/// the first, and every 1024th after — exhaustion that persists stays
+/// visible in the log without a line per refused take.
+fn dynamic_refusal_due(failures: u64) -> bool {
+    failures == 1 || failures % 1024 == 0
+}
+
 impl HostHeap {
     /// `n` consecutive free dynamic slots (view heaps only), taken until
     /// [`HostHeap::release`]: the first's index.
@@ -1070,29 +1159,16 @@ impl HostHeap {
         let enough = self.free.load(std::sync::atomic::Ordering::Relaxed) >= n
             && n < self.too_long.load(std::sync::atomic::Ordering::Relaxed);
         let n = n as usize;
-        // Search from `next` on, then from the start.
-        let starts = (*next as usize..self.dynamic as usize).chain(0..*next as usize);
-        let mut run = 0;
-        let mut found = None;
-        let mut last = usize::MAX;
-        for at in starts.take(if enough { self.dynamic as usize } else { 0 }) {
-            // A run cannot wrap past the end.
-            if at != last.wrapping_add(1) {
-                run = 0;
-            }
-            last = at;
-            run = if taken[at] { 0 } else { run + 1 };
-            if run == n {
-                found = Some(at + 1 - n);
-                break;
-            }
-        }
+        let found = if enough { free_run(taken, *next as usize, n) } else { None };
         let Some(first) = found else {
             if enough {
                 self.too_long.fetch_min(n as u32, std::sync::atomic::Ordering::Relaxed);
             }
-            static ONCE: std::sync::Once = std::sync::Once::new();
-            ONCE.call_once(|| tracing::warn!(n, "dynamic descriptor slots: no free run, what asked for it is not made"));
+            static REFUSED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+            let failures = REFUSED.fetch_add(1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dynamic_refusal_due(failures) {
+                tracing::warn!(n, failures, "dynamic descriptor slots: no free run, what asked for it is not made");
+            }
             #[cfg(feature = "diagnostics")]
             {
                 use crate::copystat::{C, add};
@@ -1657,6 +1733,36 @@ impl HostHeap {
             )
         };
         crate::shows::wrote(self.cpu(index), None, "null");
+    }
+
+    /// Whether this is a sampler heap.
+    pub(crate) fn samplers(&self) -> bool {
+        self.sampler
+    }
+
+    /// The shader-visible handle of the static sampler list that starts at
+    /// slot `at` ([`sampler_list`]), with the lists registered since this
+    /// heap last looked written into it first (slots nothing reads yet).
+    /// `None` in a view heap, and in a sampler heap whose title slots reach
+    /// the lists'.
+    pub(crate) fn sampler_list_gpu(&self, at: u32) -> Option<u64> {
+        use std::sync::atomic::Ordering::{Acquire, Release};
+        // ponytail: one region for every sampler heap; a title heap of more than
+        // SAMPLER_LISTS_BASE samplers has no room for the lists (this title's has 128).
+        if !self.sampler || self.count > SAMPLER_LISTS_BASE {
+            return None;
+        }
+        if self.lists_written.load(Acquire) <= at - SAMPLER_LISTS_BASE {
+            let host = host()?;
+            let lists = SAMPLER_LISTS.lock().unwrap_or_else(|e| e.into_inner());
+            let written = self.lists_written.load(Acquire) as usize;
+            for (i, desc) in lists.0.iter().enumerate().skip(written) {
+                // SAFETY: a slot of a live sampler heap of ours, past the title's.
+                unsafe { host.device.CreateSampler(desc, self.cpu(SAMPLER_LISTS_BASE + i as u32)) };
+            }
+            self.lists_written.store(lists.0.len() as u32, Release);
+        }
+        Some(self.gpu_handle(at).ptr)
     }
 
     /// The shader-visible handle of slot `index`.
@@ -3741,17 +3847,17 @@ pub(super) fn make(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) -> Option<(Kept
         }
         View::Sampler(words) => {
             // SAFETY: 13 words in the host's layout.
-            let desc = unsafe {
+            let desc = crate::mip_bias::adjust(unsafe {
                 std::ptr::from_ref(words)
                     .cast::<D3D12_SAMPLER_DESC>()
                     .read_unaligned()
-            };
+            });
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
         }
         View::ConsoleSampler(words) => {
-            let desc = crate::sampler::console(words);
+            let desc = crate::mip_bias::adjust(crate::sampler::console(words));
             // SAFETY: a slot of our sampler heap.
             unsafe { device.CreateSampler(&desc, at) };
             Some((None, 0))
@@ -4046,8 +4152,20 @@ pub(crate) mod texture_check {
 /// cannot make: unordered access (to a buffer or a 2D texture) or a shader
 /// view. Writes to it are dropped, reads give zeros.
 pub(super) fn null_for(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE) {
+    write_null(view, at, |r| crate::resource::buffer_bytes(*r as crate::object::This).is_some());
+}
+
+/// The title object may already have been freed when its staging slot retires.
+/// Consult the host resource still owned by the slot if its view needs the dimension.
+pub(super) fn null_for_retired(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, resource: &ID3D12Resource) {
+    write_null(view, at, |_| {
+        // SAFETY: the staging slot retains this host reference through the descriptor write.
+        unsafe { resource.GetDesc().Dimension == D3D12_RESOURCE_DIMENSION_BUFFER }
+    });
+}
+
+fn write_null(view: &View, at: D3D12_CPU_DESCRIPTOR_HANDLE, is_buffer: impl Fn(&usize) -> bool) {
     let Some(host) = host() else { return };
-    let is_buffer = |r: &usize| crate::resource::buffer_bytes(*r as crate::object::This).is_some();
     // Unordered views: whether a buffer, and the title's view dimension.
     let (buffer, dimension) = match view {
         View::Unordered(r, _, desc) => (
@@ -4391,6 +4509,16 @@ mod tests {
         // keeps the title's count (and is refused as past the end).
         assert_eq!(elements_inside(182452224 / 4, 16, 4, 182452224), 16);
         assert_eq!(elements_inside(182452224 / 4 - 1, 16, 4, 182452224), 1);
+    }
+
+    #[test]
+    fn dynamic_slot_refusals_warn_first_and_every_1024th() {
+        assert!(dynamic_refusal_due(1));
+        assert!(!dynamic_refusal_due(2));
+        assert!(!dynamic_refusal_due(1023));
+        assert!(dynamic_refusal_due(1024));
+        assert!(!dynamic_refusal_due(1025));
+        assert!(dynamic_refusal_due(2048));
     }
 
     /// Typed buffer views of integer formats are marked in the table of
@@ -5475,5 +5603,132 @@ mod tests {
             assert!(buffer_view_ok(DXGI_FORMAT_R32_TYPELESS, 0, 16, 0, true, 4096, uav));
             assert!(buffer_view_ok(DXGI_FORMAT_UNKNOWN, 0, 16, 16, false, 4096, uav));
         }
+    }
+
+    /// A sampler heap's null fill stops at the title's slots, leaving the
+    /// linear samplers after them; a view heap's covers it all. The block is
+    /// no larger than the fill.
+    #[test]
+    fn null_fill_keeps_sampler_fallbacks_and_caps_the_block() {
+        assert_eq!(null_fill_count(true, 128, 2048), 128);
+        assert_eq!(null_fill_count(true, 0, 2048), 0);
+        assert_eq!(null_fill_count(false, 1024, 131_072), 131_072);
+
+        assert_eq!(null_fill_block_size(0), 0);
+        assert_eq!(null_fill_block_size(128), 128);
+        assert_eq!(null_fill_block_size(2048), 2048);
+        assert_eq!(null_fill_block_size(1_000_000), 1 << 16);
+    }
+
+    /// Sampler heaps of fewer title slots than the host's size (the linear
+    /// samplers after them), of exactly that size, and with no title slot,
+    /// made with the debug layer on: the null fill of the title slots says
+    /// nothing to the layer. Run alone: the host is made with the layer on.
+    #[test]
+    #[ignore = "requires D3D12 with the debug layer (Graphics Tools); run alone"]
+    fn sampler_heaps_null_fill_their_title_slots_without_validation_messages() {
+        // SAFETY: set before the host is made, on the one test thread that uses it.
+        unsafe { std::env::set_var("LARP_D3D12_DEBUG", "1") };
+        let host = host().expect("a D3D12 host");
+        let _ = host.log_messages();
+        for count in [128, SAMPLERS, 0] {
+            let heap = HostHeap::new(true, count).expect("a host sampler heap");
+            assert_eq!(host.log_messages(), None, "sampler heap of {count} title slots");
+            drop(heap);
+        }
+        // SAFETY: the device made above.
+        assert!(unsafe { host.device.GetDeviceRemovedReason() }.is_ok());
+    }
+}
+
+/// The first of `n` free slots in a row in `taken`, searched from `next`
+/// round the ring (a run does not wrap past the end).
+fn free_run(taken: &[bool], next: usize, n: usize) -> Option<usize> {
+    let len = taken.len();
+    if n == 0 || n > len {
+        return None;
+    }
+    let (mut run, mut last) = (0, usize::MAX);
+    for at in search_order(len, next, n) {
+        if at != last.wrapping_add(1) {
+            run = 0;
+        }
+        last = at;
+        run = if taken[at] { 0 } else { run + 1 };
+        if run == n {
+            return Some(at + 1 - n);
+        }
+    }
+    None
+}
+
+/// The slots [`free_run`] looks at, in order: from `next` to the end, then
+/// from the start up to `n - 1` slots past `next`, so a free run that lies
+/// across `next` is found too. From `next == 0` the first part is the whole
+/// ring and there is nothing before `next` to come back for. `n` is at
+/// least 1 ([`free_run`] returns before it otherwise).
+fn search_order(len: usize, next: usize, n: usize) -> impl Iterator<Item = usize> {
+    let next = next.min(len);
+    let back = if next == 0 { 0 } else { (next + n - 1).min(len) };
+    (next..len).chain(0..back)
+}
+
+#[cfg(test)]
+mod free_run_tests {
+    use super::{free_run, search_order};
+
+    fn ring(taken: &str) -> Vec<bool> {
+        taken.bytes().map(|b| b == b'x').collect()
+    }
+
+    #[test]
+    fn finds_the_first_run_from_next() {
+        let t = ring("x..x...x");
+        assert_eq!(free_run(&t, 0, 2), Some(1));
+        assert_eq!(free_run(&t, 3, 2), Some(4));
+        assert_eq!(free_run(&t, 3, 3), Some(4));
+    }
+
+    #[test]
+    fn wraps_to_the_start() {
+        let t = ring("..xxxx.x");
+        assert_eq!(free_run(&t, 4, 2), Some(0));
+    }
+
+    /// The case the search missed: a free run across `next`.
+    #[test]
+    fn finds_a_run_across_next() {
+        let t = ring("xx....xx");
+        assert_eq!(free_run(&t, 4, 4), Some(2));
+        assert_eq!(free_run(&t, 3, 3), Some(3));
+        // The run starts before `next` and ends at its last slot, `next + n - 2`:
+        // the second part of the search must reach that far.
+        assert_eq!(free_run(&t, 3, 4), Some(2));
+    }
+
+    #[test]
+    fn a_run_does_not_wrap_past_the_end() {
+        let t = ring("..xxxx..");
+        assert_eq!(free_run(&t, 6, 3), None);
+        assert_eq!(free_run(&t, 6, 2), Some(6));
+    }
+
+    /// From 0 each slot is looked at once: a failed search on a fragmented
+    /// ring does not go over its first slots again under the lock.
+    #[test]
+    fn from_zero_each_slot_is_looked_at_once() {
+        assert!(search_order(8, 0, 3).eq(0..8));
+        assert_eq!(free_run(&ring(".x.x.x.x"), 0, 3), None);
+        // From elsewhere the search comes back n - 1 slots past `next`.
+        assert!(search_order(8, 5, 3).eq((5..8).chain(0..7)));
+        assert!(search_order(8, 9, 3).eq(0..8));
+    }
+
+    #[test]
+    fn nothing_free_or_too_long() {
+        assert_eq!(free_run(&ring("xxxx"), 1, 1), None);
+        assert_eq!(free_run(&ring("...."), 0, 5), None);
+        assert_eq!(free_run(&ring("...."), 0, 0), None);
+        assert_eq!(free_run(&ring("...."), 9, 4), Some(0));
     }
 }

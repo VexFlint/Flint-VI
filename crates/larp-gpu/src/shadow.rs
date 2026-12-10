@@ -92,6 +92,10 @@ pub(crate) struct Shadow {
     /// A number no other copy has had. Its address is no name for a copy:
     /// one let go and another made may share it.
     id: u64,
+    /// Frame stamp (`frame + 1`) when an unwatched copy was last refreshed
+    /// whole by `draw::State::heap_buffers`; `0` means never refreshed
+    /// ([`Shadow::whole_due`], [`advance_whole_stamp`]).
+    whole_at: AtomicU64,
     /// With [`cards`], for a big title buffer: `buffer` is in the card's
     /// own memory, and this is the rest of the copy.
     card: Option<Card>,
@@ -120,6 +124,9 @@ pub(crate) struct Shadow {
     /// up to it at its making and at each range the title announces
     /// written; what shaders write stays in it.
     fed: bool,
+    /// Persistent CPU write pointer into a `D3D12_HEAP_TYPE_GPU_UPLOAD` fed
+    /// heap (`0` when using the default staging + copy-queue path).
+    pub(crate) fed_mapped: usize,
     /// Of the fed heap: the host heap `buffer` is placed over, for buffers
     /// of the same bytes on another element grid ([`Shadow::on_element`]).
     lines: Option<Lines>,
@@ -1773,6 +1780,16 @@ unsafe impl Send for Shadow {}
 // SAFETY: as above.
 unsafe impl Sync for Shadow {}
 
+/// Advances a monotonic frame gate where `0` means never run and `frame + 1`
+/// stamps `frame`, admitting only strictly newer frames even under
+/// out-of-order concurrent arrivals (e.g. `11, 10, 11`).
+/// `saturating_add(1)` gives both `u64::MAX - 1` and `u64::MAX` the stamp
+/// `u64::MAX`, which is admitted once.
+fn advance_whole_stamp(whole_at: &AtomicU64, frame: u64) -> bool {
+    let stamp = frame.saturating_add(1);
+    whole_at.fetch_max(stamp, Ordering::Relaxed) < stamp
+}
+
 impl Shadow {
     /// The host GPU address of a title address inside the buffer.
     pub(crate) fn gpu(&self, address: u64) -> u64 {
@@ -1809,7 +1826,16 @@ impl Shadow {
         self.watched.load(Ordering::Relaxed) == NOT_WATCHED
     }
 
+    /// Whether this unwatched copy is due for its once-per-frame whole refresh
+    /// at `frame`, atomically advancing its monotonic stamp when admitted.
+    /// Reserving `0` for "never refreshed" admits frame `0` once while
+    /// rejecting stale and duplicate frames.
+    pub(crate) fn whole_due(&self, frame: u64) -> bool {
+        advance_whole_stamp(&self.whole_at, frame)
+    }
+
     /// The copy's own number (see the field).
+    #[allow(dead_code)]
     pub(crate) fn id(&self) -> u64 {
         self.id
     }
@@ -1979,6 +2005,7 @@ impl Shadow {
                 static NEXT: AtomicU64 = AtomicU64::new(1);
                 NEXT.fetch_add(1, Ordering::Relaxed)
             },
+            whole_at: AtomicU64::new(0),
             card: None,
             seen: AtomicU64::new(u64::MAX),
             window: false,
@@ -1987,6 +2014,7 @@ impl Shadow {
             taken: false,
             pieces: false,
             fed: false,
+            fed_mapped: 0,
             lines: None,
             uploaded: None,
             readback: None,
@@ -2102,7 +2130,24 @@ impl Shadow {
     /// the copies of memory the GPU owns.
     fn fed_copy(start: u64, len: u64) -> Option<Shadow> {
         let size = len.next_multiple_of(1 << 16);
-        let (buffer, heap) = host()?.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+        let host = host()?;
+        // `LARP_REBAR_FED_HEAP`: back the fed graphics heap in ReBAR
+        // `D3D12_HEAP_TYPE_GPU_UPLOAD` VRAM and write directly on the CPU,
+        // eliminating staging allocations and copy-queue submits for heapfeed.
+        // Enabled by default when the adapter supports `GPUUploadHeapSupported`
+        // (falls back to `DEFAULT` automatically); set `LARP_REBAR_FED_HEAP=0` to disable.
+        let rebar = !matches!(
+            std::env::var("LARP_REBAR_FED_HEAP").ok().as_deref().map(str::trim),
+            Some("0" | "off" | "false")
+        );
+        let (buffer, heap, fed_mapped) = if rebar
+            && let Some((b, h, ptr)) = host.uav_buffer_in_gpu_upload_heap(crate::hostmem::Pool::FedHeap, size, LEAD)
+        {
+            (b, h, ptr as usize)
+        } else {
+            let (b, h) = host.uav_buffer_in_heap(crate::hostmem::Pool::FedHeap, size, LEAD)?;
+            (b, h, 0)
+        };
         crate::host::name(&buffer, || format!("the title's graphics heap {start:#x}+{len:#x}, fed in the card's memory"));
         // SAFETY: a live buffer.
         let gpu = unsafe { buffer.GetGPUVirtualAddress() };
@@ -2110,6 +2155,7 @@ impl Shadow {
         *shadow.watched.get_mut() = NOT_WATCHED;
         shadow.owned = true;
         shadow.fed = true;
+        shadow.fed_mapped = fed_mapped;
         shadow.lines = Some(Lines { heap, bytes: size, made: Mutex::new(Vec::new()) });
         Some(shadow)
     }
@@ -5108,6 +5154,27 @@ mod tests {
             }
             assert_eq!(changed_runs(&a, &b), changed_runs_scalar(&a, &b));
         }
+    }
+
+    #[test]
+    fn whole_due_admits_frame_zero_and_rejects_stale_or_duplicate_frames() {
+        let whole_at = AtomicU64::new(0);
+        let frames = [0u64, 0, 11, 10, 11, 12];
+        let admitted: Vec<bool> = frames.iter().map(|&f| advance_whole_stamp(&whole_at, f)).collect();
+        assert_eq!(admitted, vec![true, false, true, false, false, true]);
+        assert_eq!(whole_at.load(Ordering::Relaxed), 13);
+
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 2));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX - 1);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert_eq!(whole_at.load(Ordering::Relaxed), u64::MAX);
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, 0));
+
+        let whole_at = AtomicU64::new(0);
+        assert!(advance_whole_stamp(&whole_at, u64::MAX));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX - 1));
+        assert!(!advance_whole_stamp(&whole_at, u64::MAX));
     }
 }
 

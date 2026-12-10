@@ -583,13 +583,25 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`].
+/// its high bits in [`SHAPE_INDEX`]. Uses 2 independent 64-bit lanes over
+/// paired u32 words to cut serial multiply latency ~4x vs word-by-word.
+#[inline]
 fn shape_hash(shape: &Shape) -> u64 {
-    let mut h = u64::from(shape.0);
-    for &word in shape.1.iter().chain(&shape.2) {
-        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
-        h ^= h >> 29;
+    const K: u64 = 0x9E37_79B9_7F4A_7C15;
+    let mut h0 = u64::from(shape.0);
+    let mut h1 = K;
+    let mut i = 0;
+    while i < 14 {
+        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
+        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
+        h0 = (h0 ^ w0).wrapping_mul(K);
+        h1 = (h1 ^ w1).wrapping_mul(K);
+        h0 ^= h0 >> 29;
+        h1 ^= h1 >> 29;
+        i += 2;
     }
+    let mut h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K);
+    h ^= h >> 29;
     h
 }
 
@@ -608,7 +620,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 11;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -1294,18 +1306,23 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Spin iterations in [`read_record`] before sleeping 1 ms.
+/// Times [`read_record`] reads again before it sleeps 1 ms between reads.
 ///
-/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
-/// on ordinary, unpreempted writes to other slots in the same stripe, producing
-/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
-/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
-/// still backing off to 1 ms when a writer is genuinely preempted.
+/// A write is a few stores, so a reader that finds one under way for longer
+/// than this (tens of microseconds) meets a writer that is not running: one
+/// preempted between its count and its stores. Spinning on then can keep
+/// the writer's core taken, and a yield gives it only to threads ready on
+/// the reader's own processor, so the reader sleeps and lets the writer
+/// finish. 32 was too few: ordinary writes to other slots of the stripe
+/// then put recording threads to sleep, frame-time spikes of 50 to 100 ms
+/// (as measured on Windows).
 const READ_SPINS: u32 = 2048;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
-/// ([`Stripe`]).
+/// ([`Stripe`]). Reads again while a write of the stripe is under way, at
+/// most [`READ_SPINS`] times while the stripe's count stays the same, then
+/// 1 ms apart.
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
@@ -1314,10 +1331,18 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
+    let mut seen = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
+        // The stripe moved since the last look: a writer is running, so
+        // the next write it meets gets the spins anew. Only a count that
+        // stays put (a writer stopped mid-write) runs them out.
+        if seen != Some(before) {
+            seen = Some(before);
+            spins_left = READ_SPINS;
+        }
         if before.is_multiple_of(STRIPE_DONE) {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.

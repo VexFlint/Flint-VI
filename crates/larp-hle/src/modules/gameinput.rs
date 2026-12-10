@@ -251,6 +251,58 @@ impl PadState {
     }
 }
 
+/// The kind of device the player used last, for prompts that follow it
+/// (`LARP_PROMPTS=auto`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum LastInput {
+    /// A key, a mouse button or a mouse movement.
+    KeyboardMouse,
+    /// A host pad read through XInput or SDL, which do not say what it is.
+    Pad,
+    /// A DualSense or DualShock 4 read over native HID.
+    PlayStationPad,
+}
+
+/// [`LastInput`] as a number; 0 until anything is used.
+static LAST_INPUT: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+impl LastInput {
+    const fn code(self) -> u8 {
+        match self {
+            Self::KeyboardMouse => 1,
+            Self::Pad => 2,
+            Self::PlayStationPad => 3,
+        }
+    }
+
+    const fn from_code(code: u8) -> Option<Self> {
+        match code {
+            1 => Some(Self::KeyboardMouse),
+            2 => Some(Self::Pad),
+            3 => Some(Self::PlayStationPad),
+            _ => None,
+        }
+    }
+}
+
+fn note_input(input: LastInput) {
+    LAST_INPUT.store(input.code(), Ordering::Relaxed);
+}
+
+/// The kind of device the player used last; `None` until any is used.
+pub fn last_input() -> Option<LastInput> {
+    LastInput::from_code(LAST_INPUT.load(Ordering::Relaxed))
+}
+
+#[cfg(test)]
+#[test]
+fn each_last_device_kind_reads_back_and_nothing_used_reads_as_none() {
+    for input in [LastInput::Pad, LastInput::KeyboardMouse, LastInput::PlayStationPad] {
+        assert_eq!(LastInput::from_code(input.code()), Some(input));
+    }
+    assert_eq!(LastInput::from_code(0), None);
+}
+
 /// A pad of the host's (not the script, not the keyboard) has pressed
 /// something since the start.
 static HOST_PAD_USED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
@@ -351,6 +403,9 @@ impl Packets {
             self.down[slot] = down;
         }
         ACTIVITY.observe(slot, pad, now());
+        if pad.pressed() {
+            note_input(LastInput::Pad);
+        }
         if !HOST_PAD_USED.load(Ordering::Relaxed) && pad.pressed() {
             HOST_PAD_USED.store(true, Ordering::Relaxed);
             tracing::debug!(slot, "input: first activity on a host pad");
@@ -463,6 +518,18 @@ fn record_keys(mut keys: Vec<KeyState>) -> Vec<KeyState> {
         }
     }
     keys.retain(|k| !KEYS.iter().zip(taken).any(|(&key, taken)| taken && k.virtual_key == key));
+    keys
+}
+
+/// F12 saves a full-resolution PNG screenshot of the next presented frame.
+fn screenshot_key(mut keys: Vec<KeyState>) -> Vec<KeyState> {
+    const VK_F12: u8 = 0x7B;
+    static HELD: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let held = keys.iter().any(|k| k.virtual_key == VK_F12);
+    if HELD.swap(held, Ordering::Relaxed) != held && held {
+        larp_gpu::capture::screenshot_key();
+    }
+    keys.retain(|k| k.virtual_key != VK_F12);
     keys
 }
 
@@ -949,6 +1016,7 @@ impl Hub {
         #[cfg(feature = "diagnostics")]
         let keys = record_keys(keys);
         let keys = perf_key(keys);
+        let keys = screenshot_key(keys);
         // Neutralise mapped mouse buttons as well as host keys/pads while
         // the settings overlay or pipeline prewarm owns input.
         let blocked = menu_input(&pads, &keys) || larp_gpu::pipeline::holding_input();
@@ -1005,6 +1073,9 @@ impl State {
         if blocked {
             pads = pads.map(|p| p.map(|_| PadState::default()));
             keys.clear();
+        }
+        if !keys.is_empty() {
+            note_input(LastInput::KeyboardMouse);
         }
         let any_pad = pads.iter().any(Option::is_some);
         let mapped = !blocked && maps_keys();
@@ -1821,6 +1892,9 @@ mod host {
             if let Some(&(ps_id, ps_pad)) = self.ps_cache.get(empty_before) {
                 ps_slot(slot, ps_id);
                 ACTIVITY.observe(slot, &ps_pad, now());
+                if ps_pad.pressed() {
+                    note_input(LastInput::PlayStationPad);
+                }
                 return Some(ps_pad);
             }
             ps_slot(slot, u64::MAX);

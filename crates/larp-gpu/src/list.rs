@@ -316,24 +316,31 @@ fn spare_state() -> crate::draw::State {
     SPARE_STATES.lock().unwrap_or_else(|e| e.into_inner()).pop().unwrap_or_default()
 }
 
-/// A host list that has run and was given back ([`IDLE`]), if one is kept.
-fn idle_list() -> Option<crate::host::HostList> {
+fn want_compute(title_kind: u32) -> bool {
+    title_kind == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE.0 as u32
+        && crate::queues::async_compute()
+}
+
+/// A host list that has run and was given back ([`IDLE`]), if one matching
+/// `compute` (`DIRECT` vs `COMPUTE`) is kept.
+fn idle_list_for(compute: bool) -> Option<crate::host::HostList> {
     let mut idle = IDLE.lock().unwrap_or_else(|e| e.into_inner());
-    let Idle(list, bytes) = idle.0.pop()?;
+    let pos = idle.0.iter().rposition(|Idle(l, _)| l.is_compute() == compute)?;
+    let Idle(list, bytes) = idle.0.swap_remove(pos);
     idle.1 -= bytes;
     Some(list)
 }
 
 /// A host list open for recording on one of this thread's allocators (for
 /// the part after a cut): one that has run, or a new one.
-fn fresh_list() -> Option<crate::host::HostList> {
-    match idle_list() {
+fn fresh_list_for(title_kind: u32) -> Option<crate::host::HostList> {
+    match idle_list_for(want_compute(title_kind)) {
         Some(list) => {
             list.open();
             Some(list)
         }
         None => crate::host::host().and_then(|h| {
-            let mut list = h.new_list().ok()?;
+            let mut list = h.new_list_for_kind(title_kind).ok()?;
             list.mark_title();
             Some(list)
         }),
@@ -344,10 +351,10 @@ fn fresh_list() -> Option<crate::host::HostList> {
 /// submission takes: the title's next call on its list is a reset, which
 /// opens it on the thread that records ([`reset`]). One that has run, or a
 /// new one.
-fn spare_list() -> Option<crate::host::HostList> {
-    idle_list().or_else(|| {
+fn spare_list_for(title_kind: u32) -> Option<crate::host::HostList> {
+    idle_list_for(want_compute(title_kind)).or_else(|| {
         crate::host::host().and_then(|h| {
-            let mut list = h.new_closed_list().ok()?;
+            let mut list = h.new_closed_list_for_kind(title_kind).ok()?;
             list.mark_title();
             Some(list)
         })
@@ -469,7 +476,13 @@ pub(crate) fn recycle(lists: Vec<Detached>, ran: &[usize]) {
 /// list too ([`end_at_write`]), so that a waiter goes behind what was
 /// recorded before the write and nothing after it.
 fn cut(this: This, wait: ValueWait) {
-    cut_with(this, wait, crate::pix::forward_enabled(), fresh_list);
+    let title_kind = if this.is_null() {
+        0
+    } else {
+        // SAFETY: title list pointer; `kind` is immutable after creation.
+        unsafe { (*this.cast::<List>()).kind }
+    };
+    cut_with(this, wait, crate::pix::forward_enabled(), || fresh_list_for(title_kind));
 }
 
 fn cut_with(
@@ -571,13 +584,19 @@ fn waited(address: u64, bytes: usize) -> bool {
 /// places. Without a new host list the write stays in the host list it was
 /// recorded in and counts when that one has run (said once, counted).
 fn end_at_write(this: This, address: u64, what: Written, bytes: usize) {
+    let title_kind = if this.is_null() {
+        0
+    } else {
+        // SAFETY: title list pointer; `kind` is immutable after creation.
+        unsafe { (*this.cast::<List>()).kind }
+    };
     end_at_write_with(
         this,
         address,
         what,
         bytes,
         crate::pix::forward_enabled(),
-        fresh_list,
+        || fresh_list_for(title_kind),
     );
 }
 
@@ -701,12 +720,12 @@ pub(crate) fn detach_parts(lists: &[This]) -> Parts {
             }
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list_for(list.kind) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -796,12 +815,12 @@ pub(crate) fn detach(lists: &[This]) -> (Vec<Detached>, Vec<usize>) {
             order.extend_from_slice(places);
             continue;
         }
-        let Some(fresh) = spare_list() else {
-            continue;
-        };
         // SAFETY: one of our lists, closed and submitted: nothing records
         // into it until the title resets it.
         let list = unsafe { &mut *this.cast_mut().cast::<List>() };
+        let Some(fresh) = spare_list_for(list.kind) else {
+            continue;
+        };
         let Some(host) = list.host.replace(fresh) else {
             continue;
         };
@@ -911,7 +930,7 @@ fn new_list(
         pipeline_shadow: [0; 8],
         newer: [0; 256],
         uploads: Default::default(),
-        host: crate::host::host().and_then(|h| match h.new_list() {
+        host: crate::host::host().and_then(|h| match h.new_list_for_kind(kind) {
             Ok(mut list) => {
                 list.mark_title();
                 Some(list)
@@ -1015,62 +1034,111 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
+enum LegacyBarrierHost<T, H> {
+    Null,
+    Owned(This, H),
+    Twin(This, T),
+}
+
+/// Resolves a legacy aliasing (`kind == 1`) or UAV (`kind == 2`) barrier to
+/// host resource pointers and commits list retention (`hold_twin` / `hold_owned`)
+/// only if every non-null resource on the barrier resolves.
+fn resolve_legacy_barrier<T, H>(
+    b: &Barrier,
+    mut resolve: impl FnMut(This, bool) -> Option<LegacyBarrierHost<T, H>>,
+    mut hold_twin: impl FnMut(T),
+    mut hold_owned: impl FnMut(H),
+) -> Option<Barrier> {
+    let mut commit = |resolved: Option<LegacyBarrierHost<T, H>>, fallback: This| -> This {
+        match resolved {
+            None => fallback,
+            Some(LegacyBarrierHost::Null) => std::ptr::null(),
+            Some(LegacyBarrierHost::Owned(ptr, owned)) => {
+                hold_owned(owned);
+                ptr
+            }
+            Some(LegacyBarrierHost::Twin(ptr, twin)) => {
+                hold_twin(twin);
+                ptr
+            }
+        }
+    };
+    match b.kind {
+        1 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, false)?) };
+            let second = if b.second == 0 { None } else { Some(resolve(b.second as This, false)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                second: commit(second, std::ptr::null()) as u64,
+                ..*b
+            })
+        }
+        2 => {
+            let first = if b.first.is_null() { None } else { Some(resolve(b.first, true)?) };
+            Some(Barrier {
+                first: commit(first, b.first),
+                ..*b
+            })
+        }
+        _ => None,
+    }
+}
+
 /// The barrier on host resources, or `None` if it names a resource the host
 /// GPU does not have (buffers so far), or is a transition of a texture:
 /// recorded here as the texture barrier it stands for
 /// (`crate::barriers::title_transition`).
 fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
+    if b.kind == 0 {
+        // A split barrier's first half: its second half transitions.
+        const BEGIN_ONLY: u32 = 1;
+        if b.flags & BEGIN_ONLY != 0 {
+            return None;
+        }
+        if crate::resource::host_side(b.first).is_some() {
+            let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+            crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
+        }
+        return None;
+    }
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
-    // resource on the host, which is every resource. A texture of the
-    // layer's own (an object at a loaded handle) is named as it is.
-    let host = |r: This| -> Option<This> {
-        let (copy, _) = crate::resource::host_side(r)?;
-        Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
-    };
-    match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
+    // resource on the host. A texture of the layer's own (an object at a
+    // loaded handle) or a depth texture's colour twin is retained on the
+    // host list until reset so the host resource outlives any title release.
+    let resolve = |r: This, prefer_twin: bool| -> Option<
+        LegacyBarrierHost<
+            std::sync::Arc<crate::resource::Twin>,
+            std::sync::Arc<crate::resource::HostTexture>,
+        >,
+    > {
+        let (copy, twin) = crate::resource::host_side(r)?;
+        if prefer_twin
+            && let Some(twin) = twin
+        {
+            #[cfg(feature = "diagnostics")]
+            let _ = crate::resource::twin_resource(r);
+            return Some(LegacyBarrierHost::Twin(
+                twin.colour.texture.as_raw().cast_const().cast(),
+                twin,
+            ));
         }
-        1 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                host(b.first)?
-            },
-            second: if b.second == 0 {
-                0
-            } else {
-                host(b.second as This)? as u64
-            },
-            ..*b
-        }),
-        2 => Some(Barrier {
-            first: if b.first.is_null() {
-                b.first
-            } else {
-                // A depth texture's unordered access is its colour twin's
-                // (the host gives the depth texture none): the barrier is
-                // on the texture shaders write, one of the layer's own.
-                match crate::resource::twin_resource(b.first) {
-                    Some(twin) => twin.as_raw().cast_const().cast(),
-                    None => host(b.first)?,
-                }
-            },
-            ..*b
-        }),
-        _ => None,
-    }
+        if copy.rest().is_some() {
+            Some(LegacyBarrierHost::Owned(
+                copy.texture.as_raw().cast_const().cast(),
+                copy,
+            ))
+        } else {
+            Some(LegacyBarrierHost::Null)
+        }
+    };
+    resolve_legacy_barrier(
+        b,
+        resolve,
+        |twin| list.holds_twin(&twin),
+        |copy| list.hold(Box::new(copy)),
+    )
 }
 
 /// An unordered access barrier on every resource: earlier shader writes
@@ -1637,8 +1705,24 @@ pub(crate) fn copy_into_block(
     footprint: windows::Win32::Graphics::Direct3D12::D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) -> bool {
     use windows::Win32::Graphics::Direct3D12::*;
-    let (Some(list), Some(texture)) = (host_list(this), crate::resource::host_resource(resource)) else {
+    let (Some(list), Some(copy)) = (host_list(this), crate::resource::host_copy(resource)) else {
         return false;
+    };
+    let texture = &copy.texture;
+    // The title's `gctx_copy_from_texture_memory_q` uses `CopyMemoryToMemoryX`
+    // on the console and may not transition the texture into a copy-source
+    // layout first. For title-managed textures (`rest().is_none()`), bracket
+    // with a layout transition to `COPY_SOURCE` (and back) when the texture's
+    // current layout does not allow copy reads, or emit a copy-before barrier
+    // otherwise so prior GPU writes (and DCC on AMD) are visible to
+    // `CopyTextureRegion`. Layer-owned textures (`rest().is_some()`) are
+    // transitioned by `uses` via `own_use`.
+    let bracket = if copy.rest().is_none() {
+        list.layout_of_now(&copy, subresource)
+            .filter(|&l| !crate::barriers::holds(l, crate::barriers::ACCESS_COPY_SOURCE))
+            .map(|l| crate::barriers::around(texture, [subresource, 0, 0, 0, 0, 0], l, crate::barriers::ACCESS_COPY_SOURCE))
+    } else {
+        None
     };
     #[cfg(feature = "diagnostics")]
     if crate::texture::title_written(texture) {
@@ -1647,6 +1731,11 @@ pub(crate) fn copy_into_block(
     uses(list, resource, COPY_SOURCE);
     #[cfg(feature = "diagnostics")]
     list.note_op(|| format!("copy of {resource:?} sub {subresource} into a readback item's block"));
+    if let Some([to_barrier, _]) = bracket {
+        crate::barriers::record_textures(&list.list, &[to_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyBefore);
+    }
     // SAFETY: an open list; a live texture and our buffer, which the list
     // keeps until it is reset; the footprint lies in the buffer.
     unsafe {
@@ -1661,6 +1750,11 @@ pub(crate) fn copy_into_block(
             Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 { SubresourceIndex: subresource },
         };
         list.list.CopyTextureRegion(&to, 0, 0, 0, &from, None);
+    }
+    if let Some([_, from_barrier]) = bracket {
+        crate::barriers::record_textures(&list.list, &[from_barrier]);
+    } else if copy.rest().is_none() {
+        crate::barriers::wait(list, crate::barriers::Wait::CopyAfter);
     }
     list.keep(buffer);
     true
@@ -1794,6 +1888,7 @@ extern "system" fn clear_rtv(
         uses(list, record.resource, RENDER_TARGET);
         list.list.ClearRenderTargetView(rtv, color, rects);
     }
+    crate::world_marker::clear(host, list, texture, rects);
 }
 
 /// `ClearDepthStencilView(handle, flags, depth, stencil, count, rects)`;
@@ -3219,5 +3314,163 @@ mod pix_table_tests {
             .count();
         assert_eq!(begins, MAX_LIST_EVENT_DEPTH + 1);
         assert_eq!(begins, ends);
+    }
+}
+
+#[cfg(test)]
+mod legacy_barrier_tests {
+    use super::{Barrier, LegacyBarrierHost, This, resolve_legacy_barrier};
+    use std::sync::Arc;
+
+    #[test]
+    fn uav_barrier_on_depth_twin_retains_twin_and_rewrites_pointer() {
+        let twin = Arc::new(10u32);
+        let title_depth = 0x1000usize as This;
+        let host_twin_ptr = 0x2000usize as This;
+        let b = Barrier { kind: 2, flags: 0, first: title_depth, second: 0, last: 0 };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &b,
+            |r, prefer_twin| {
+                assert_eq!(r, title_depth);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Twin(host_twin_ptr, Arc::clone(&twin)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved UAV barrier");
+
+        assert_eq!(out.first, host_twin_ptr);
+        assert_eq!(held_twins.len(), 1);
+        assert!(held_owned.is_empty());
+
+        let weak = Arc::downgrade(&twin);
+        drop(twin);
+        assert!(weak.upgrade().is_some(), "twin must remain alive while list holds it");
+        held_twins.clear();
+        assert!(weak.upgrade().is_none(), "twin must drop once list clears");
+    }
+
+    #[test]
+    fn uav_and_aliasing_barriers_on_owned_textures_retain_owners() {
+        let owned_a = Arc::new(1u32);
+        let owned_b = Arc::new(2u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let host_b = 0xB000usize as This;
+
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_alias = resolve_legacy_barrier(
+            &alias,
+            |r, prefer_twin| {
+                assert!(!prefer_twin);
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    Some(LegacyBarrierHost::Owned(host_b, Arc::clone(&owned_b)))
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved aliasing barrier");
+
+        assert_eq!(out_alias.first, host_a);
+        assert_eq!(out_alias.second, host_b as u64);
+        assert!(held_twins.is_empty());
+        assert_eq!(held_owned.len(), 2);
+
+        let uav = Barrier { kind: 2, flags: 0, first: title_a, second: 0, last: 0 };
+        let out_uav = resolve_legacy_barrier(
+            &uav,
+            |r, prefer_twin| {
+                assert_eq!(r, title_a);
+                assert!(prefer_twin);
+                Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("resolved owned UAV barrier");
+
+        assert_eq!(out_uav.first, host_a);
+        assert_eq!(Arc::strong_count(&owned_a), 3);
+        assert_eq!(Arc::strong_count(&owned_b), 2);
+    }
+
+    #[test]
+    fn aliasing_barrier_rejecting_second_resource_retains_nothing() {
+        let owned_a = Arc::new(1u32);
+        let title_a = 0x1000usize as This;
+        let title_b = 0x2000usize as This;
+        let host_a = 0xA000usize as This;
+        let alias = Barrier {
+            kind: 1,
+            flags: 0,
+            first: title_a,
+            second: title_b as u64,
+            last: 0,
+        };
+
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out = resolve_legacy_barrier(
+            &alias,
+            |r, _| {
+                if r == title_a {
+                    Some(LegacyBarrierHost::Owned(host_a, Arc::clone(&owned_a)))
+                } else {
+                    None
+                }
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        );
+
+        assert!(out.is_none());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
+        assert_eq!(Arc::strong_count(&owned_a), 1);
+    }
+
+    #[test]
+    fn null_and_title_managed_barriers_retain_nothing() {
+        let null_uav = Barrier { kind: 2, flags: 0, first: std::ptr::null(), second: 0, last: 0 };
+        let mut held_twins: Vec<Arc<u32>> = Vec::new();
+        let mut held_owned: Vec<Arc<u32>> = Vec::new();
+        let out_null = resolve_legacy_barrier(
+            &null_uav,
+            |_, _| -> Option<LegacyBarrierHost<Arc<u32>, Arc<u32>>> {
+                panic!("null barrier should not resolve")
+            },
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("null UAV barrier");
+        assert!(out_null.first.is_null());
+
+        let title_uav = Barrier { kind: 2, flags: 0, first: 0x3000usize as This, second: 0, last: 0 };
+        let out_title = resolve_legacy_barrier(
+            &title_uav,
+            |_, _| Some(LegacyBarrierHost::<Arc<u32>, Arc<u32>>::Null),
+            |t| held_twins.push(t),
+            |o| held_owned.push(o),
+        )
+        .expect("title-managed UAV barrier");
+        assert!(out_title.first.is_null());
+        assert!(held_twins.is_empty());
+        assert!(held_owned.is_empty());
     }
 }

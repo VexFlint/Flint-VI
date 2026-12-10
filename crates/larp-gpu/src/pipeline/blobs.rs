@@ -426,29 +426,13 @@ pub(crate) fn removal_note() -> String {
 }
 
 /// A pipeline's name on disk: the hash of what its host
-/// description holds. The serialized root signature `root` and its static
-/// samplers' places (`super::samplers::places`) are one part.
-pub(crate) fn name(
-    kind: &str,
-    root: &[u8],
-    places: &super::samplers::Places,
-    code: &[&[u8]],
-    state: &str,
-) -> String {
+/// description holds.
+pub(crate) fn name(kind: &str, root: &[u8], code: &[&[u8]], state: &str) -> String {
     let mut h = blake3::Hasher::new();
-    let mut part = |bytes: &[&[u8]]| {
-        let len: usize = bytes.iter().map(|b| b.len()).sum();
-        h.update(&(len as u64).to_le_bytes());
-        for b in bytes {
-            h.update(b);
-        }
-    };
-    part(&[kind.as_bytes()]);
-    part(&[root, places.bytes()]);
-    for c in code {
-        part(&[c]);
+    for part in [kind.as_bytes(), root].into_iter().chain(code.iter().copied()).chain([state.as_bytes()]) {
+        h.update(&(part.len() as u64).to_le_bytes());
+        h.update(part);
     }
-    part(&[state.as_bytes()]);
     h.finalize().to_hex()[..32].to_owned()
 }
 
@@ -710,7 +694,7 @@ fn pipeline_in<T>(
     cached_blob: impl FnOnce(&T) -> windows::core::Result<Arc<[u8]>>,
 ) -> windows::core::Result<T> {
     LAST_NAME.with(|last| *last.borrow_mut() = Some(name.to_owned()));
-    if WARMING.get().0 && kind != "compute" && store.is_some_and(|store| store.on_disk(name)) {
+    if WARMING.get().0 && store.is_some_and(|store| store.on_disk(name)) {
         WARMING.set((true, true));
         return Err(windows::core::Error::from(windows::Win32::Foundation::E_ABORT));
     }

@@ -371,6 +371,26 @@ pub(crate) struct Input {
     pub(crate) per_instance: bool,
 }
 
+/// Keep per-vertex inputs contiguous by slot so rectangle draws can borrow
+/// each slot's inputs without rebuilding a filtered heap vector. D3D12 limits
+/// input layouts to 32 elements, so compact byte ranges are sufficient.
+fn input_layout(mut inputs: Vec<Input>) -> (Arc<[Input]>, [(u8, u8); 32]) {
+    inputs.retain(|input| !input.per_instance);
+    inputs.sort_by_key(|input| input.slot);
+
+    let mut ranges = [(0, 0); 32];
+    let mut cursor = 0;
+    for (slot, range) in ranges.iter_mut().enumerate() {
+        let start = cursor;
+        while cursor < inputs.len() && inputs[cursor].slot == slot as u32 {
+            cursor += 1;
+        }
+        *range = (start as u8, cursor as u8);
+    }
+
+    (inputs.into(), ranges)
+}
+
 /// The console's own primitive topology types.
 const RECTANGLES: i32 = 19;
 const QUADS: i32 = 32;
@@ -395,6 +415,10 @@ pub(crate) struct Stage {
     pub(crate) heap_structures: bool,
     /// The stage runs its program's quad mask variant (`Shader::quad_translated`).
     pub(crate) quad: bool,
+    /// The root parameter of the table its static samplers are read through,
+    /// and the list's first slot in host sampler heaps
+    /// (`crate::descriptor::host::sampler_list`).
+    pub(crate) sampler_table: Option<(u32, u32)>,
     /// What a bind reads of the stage's program ([`Plan`]).
     pub(crate) plan: Plan,
 }
@@ -563,7 +587,8 @@ pub(crate) struct HostPipeline {
     pub(crate) stages: Vec<Stage>,
     /// The vertex buffer slots it reads (bit per slot).
     pub(crate) slots: u32,
-    pub(crate) inputs: Vec<Input>,
+    pub(crate) inputs: Arc<[Input]>,
+    pub(crate) input_ranges: [(u8, u8); 32],
     /// Has the geometry stage that completes the console's rectangles
     /// (`larp_shader::emit::rect_list_gs`): its rectangle draws go out
     /// as the title gives them, three vertices a rectangle.
@@ -703,9 +728,12 @@ impl HostPipeline {
         // signature is made.
         let mut ranges: Vec<Box<D3D12_DESCRIPTOR_RANGE1>> = Vec::new();
         let mut samplers = Vec::new();
+        // Each stage's static samplers (stage, visibility, samplers): a table
+        // or static samplers, chosen once the other parameters are known.
+        let mut stage_samplers = Vec::new();
         let mut bound = Vec::new();
-        // Each stage's static samplers, for their places (`super::samplers`).
-        let mut sampled: Vec<&[larp_shader::emit::StaticSampler]> = Vec::new();
+        // Where the driver keeps the static samplers (`super::samplers`).
+        let mut places = Vec::new();
         for &(shader, visibility, quad) in &stages {
             let translated = translation(shader, quad)?;
             let t = &translated.host;
@@ -719,6 +747,7 @@ impl HostPipeline {
                     && u64::from_str_radix(&shader.hash, 16).is_ok_and(larp_shader::emit::sites::listed),
                 heap_structures: crate::shader_replace::heap_structures(&shader.hash),
                 quad,
+                sampler_table: None,
                 plan: Plan::of(translated),
             };
             let dwords = t.user_data_dwords();
@@ -813,9 +842,9 @@ impl HostPipeline {
                     });
                 }
             }
-            sampled.push(&t.static_samplers);
+            let mut these = Vec::new();
             for (n, s) in t.static_samplers.iter().enumerate() {
-                samplers.push(D3D12_STATIC_SAMPLER_DESC {
+                these.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
                     AddressV: D3D12_TEXTURE_ADDRESS_MODE(s.address[1] as i32),
@@ -831,19 +860,62 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if !these.is_empty() {
+                stage_samplers.push((bound.len(), visibility, these, t.static_samplers.as_slice()));
+            }
             bound.push(stage);
         }
-        // Where the driver keeps the static samplers: a part of the blobs'
-        // names beside the root signature.
-        let places = super::samplers::places(&host.device, &sampled);
-        let (root, root_blob) =
-            match root_signature(&host.device, &params, &samplers, compute.is_some()) {
-                Ok(root) => root,
-                Err(e) => {
-                    tracing::warn!(error = %e, ?shaders, "host root signature: refused");
-                    return None;
-                }
+        // Static samplers are read through a table at their list in the host
+        // sampler heap (`crate::descriptor::host::SAMPLER_LISTS_BASE`: under
+        // vkd3d-proton's descriptor heap a static sampler's address is
+        // compiled into the pipeline anew in each run, so the driver's cache
+        // never serves it), one root dword a stage, so where the 64 are
+        // taken (or the lists' slots are) they stay static samplers.
+        let cost: u32 = params
+            .iter()
+            .map(|p| match p.ParameterType {
+                // SAFETY: the union's member of that parameter type.
+                D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS => unsafe { p.Anonymous.Constants.Num32BitValues },
+                D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE => 1,
+                _ => 2,
+            })
+            .sum();
+        let tables = !stage_samplers.is_empty()
+            && crate::descriptor::host::sampler_lists_wanted()
+            && cost + stage_samplers.len() as u32 <= 64;
+        for (at_stage, visibility, these, raw_samplers) in stage_samplers {
+            let Some(at) = tables.then(|| crate::descriptor::host::sampler_list(&these)).flatten() else {
+                places.extend(super::samplers::places(&host.device, raw_samplers));
+                samplers.extend(these);
+                continue;
             };
+            ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER,
+                NumDescriptors: these.len() as u32,
+                BaseShaderRegister: 0,
+                RegisterSpace: SAMPLER_SPACE,
+                Flags: D3D12_DESCRIPTOR_RANGE_FLAG_NONE,
+                OffsetInDescriptorsFromTableStart: 0,
+            }));
+            let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+            bound[at_stage].sampler_table = Some((params.len() as u32, at));
+            params.push(D3D12_ROOT_PARAMETER1 {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 { NumDescriptorRanges: 1, pDescriptorRanges: range },
+                },
+                ShaderVisibility: visibility,
+            });
+        }
+        let (root, mut root_blob) = match root_signature(&host.device, &params, &samplers, compute.is_some()) {
+            Ok(root) => root,
+            Err(e) => {
+                tracing::warn!(error = %e, ?shaders, "host root signature: refused");
+                return None;
+            }
+        };
+        // Only names the cached blobs from here on.
+        root_blob.extend(places);
         let code = |i: usize| {
             stages.get(i).and_then(|&(s, _, quad)| translation(s, quad)).map_or(
                 D3D12_SHADER_BYTECODE::default(),
@@ -863,7 +935,7 @@ impl HostPipeline {
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &places, &[dxil(0)], "");
+            let name = super::blobs::name("compute", &root_blob, &[dxil(0)], "");
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -895,7 +967,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: 1,
@@ -928,13 +1001,7 @@ impl HostPipeline {
         let state = if quad { format!("{} quad mask", g.describe()) } else { g.describe() };
         if mesh.is_some() {
             // "triangles": the stream names its topology (`mesh_pipeline`).
-            let name = super::blobs::name(
-                "mesh triangles",
-                &root_blob,
-                &places,
-                &[dxil(0), dxil(1)],
-                &state,
-            );
+            let name = super::blobs::name("mesh triangles", &root_blob, &[dxil(0), dxil(1)], &state);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -958,7 +1025,8 @@ impl HostPipeline {
                 stages: bound,
                 name: format!("{shaders:?}"),
                 slots: 0,
-                inputs: Vec::new(),
+                inputs: Vec::new().into(),
+                input_ranges: [(0, 0); 32],
                 rects: false,
                 state: String::new(),
                 samples: g.samples.Count.max(1),
@@ -1016,16 +1084,8 @@ impl HostPipeline {
         // A pipeline with the geometry stage has a name of its own on
         // disk; the others keep theirs.
         let name = |gs: Option<&Vec<u8>>| match gs {
-            Some(gs) => super::blobs::name(
-                "graphics rectangles",
-                &root_blob,
-                &places,
-                &[dxil(0), dxil(1), &gs[..]],
-                &state,
-            ),
-            None => {
-                super::blobs::name("graphics", &root_blob, &places, &[dxil(0), dxil(1)], &state)
-            }
+            Some(gs) => super::blobs::name("graphics rectangles", &root_blob, &[dxil(0), dxil(1), &gs[..]], &state),
+            None => super::blobs::name("graphics", &root_blob, &[dxil(0), dxil(1)], &state),
         };
         let make = |desc: &D3D12_GRAPHICS_PIPELINE_STATE_DESC, name: &str| {
             if depth_bounds {
@@ -1085,6 +1145,7 @@ impl HostPipeline {
             cull = g.rasterizer.CullMode.0,
             "host pipeline: graphics state"
         );
+        let (inputs, input_ranges) = input_layout(g.elements());
         Some(HostPipeline {
             compute: false,
             mesh: false,
@@ -1093,7 +1154,8 @@ impl HostPipeline {
             stages: bound,
             name: format!("{shaders:?}"),
             slots: g.slots(),
-            inputs: g.elements(),
+            inputs,
+            input_ranges,
             rects: rect_gs.is_some(),
             samples: g.samples.Count.max(1),
             sample_mask: g.sample_mask,
@@ -1478,7 +1540,6 @@ mod cache_tests {
         };
         let root = [9u8, 8, 7];
         let gs = [5u8; 33];
-        let none = super::super::samplers::Places::none();
         for (kind, code, state) in [
             ("compute", vec![Some(&vs[..])], ""),
             ("graphics", vec![Some(&vs[..]), Some(&ps[..])], "state"),
@@ -1489,8 +1550,8 @@ mod cache_tests {
             let copies: Vec<Vec<u8>> = code.iter().map(|&c| copied(c)).collect();
             let copies: Vec<&[u8]> = copies.iter().map(|c| &c[..]).collect();
             assert_eq!(
-                super::super::blobs::name(kind, &root, &none, &borrowed, state),
-                super::super::blobs::name(kind, &root, &none, &copies, state),
+                super::super::blobs::name(kind, &root, &borrowed, state),
+                super::super::blobs::name(kind, &root, &copies, state),
                 "{kind}"
             );
             let mut with_gs = borrowed.clone();
@@ -1498,8 +1559,8 @@ mod cache_tests {
             let mut copies_gs = copies.clone();
             copies_gs.push(&gs);
             assert_eq!(
-                super::super::blobs::name(kind, &root, &none, &with_gs, state),
-                super::super::blobs::name(kind, &root, &none, &copies_gs, state),
+                super::super::blobs::name(kind, &root, &with_gs, state),
+                super::super::blobs::name(kind, &root, &copies_gs, state),
             );
         }
         assert!(code_slice(None).is_empty());
@@ -1626,5 +1687,54 @@ mod quad_mask_tests {
     fn the_default_state_does_not_take_the_quad_mask() {
         // Topology undefined and no depth format: not prewarmed.
         assert!(!GraphicsState::default().takes_quad_mask());
+    }
+}
+
+#[cfg(test)]
+mod input_layout_tests {
+    use super::{input_layout, Input};
+
+    #[test]
+    fn groups_per_vertex_inputs_by_slot_and_preserves_order() {
+        let (inputs, ranges) = input_layout(vec![
+            Input {
+                slot: 2,
+                offset: 20,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 0,
+                offset: 0,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 8,
+                format: 1,
+                per_instance: true,
+            },
+            Input {
+                slot: 2,
+                offset: 24,
+                format: 1,
+                per_instance: false,
+            },
+            Input {
+                slot: 1,
+                offset: 12,
+                format: 1,
+                per_instance: false,
+            },
+        ]);
+
+        assert_eq!(ranges[0], (0, 1));
+        assert_eq!(ranges[1], (1, 2));
+        assert_eq!(ranges[2], (2, 4));
+        assert_eq!(ranges[3], (4, 4));
+        let slot_two = usize::from(ranges[2].0);
+        assert_eq!(inputs[slot_two].offset, 20);
+        assert_eq!(inputs[slot_two + 1].offset, 24);
     }
 }

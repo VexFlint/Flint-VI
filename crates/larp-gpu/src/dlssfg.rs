@@ -118,8 +118,10 @@ const PICTURE_REST: D3D12_RESOURCE_STATES =
     D3D12_RESOURCE_STATES(D3D12_RESOURCE_STATE_COPY_SOURCE.0 | D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0);
 
 /// The state our copies of the planes over the picture are in between the
-/// lists that use them: the one they are drawn from.
-const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE;
+/// lists that use them: the ones they are drawn and split (a compute pass) from.
+const OVER_REST: D3D12_RESOURCE_STATES = D3D12_RESOURCE_STATES(
+    D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE.0 | D3D12_RESOURCE_STATE_NON_PIXEL_SHADER_RESOURCE.0,
+);
 
 /// Evaluations that fail in a row before a generator is given up for the
 /// run.
@@ -925,7 +927,7 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
     // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    if generated_each() == 0 && !((crate::slfg::live() || crate::xefg::live() || crate::fsrfg_sc::live()) && asked() != 0) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -1162,16 +1164,25 @@ fn ran_in_order(sent: impl Iterator<Item = u64>, finished: u64) -> Vec<usize> {
     ran.into_iter().map(|(_, place)| place).collect()
 }
 
+/// Our copy of a plane the title lays over its picture, the format it is
+/// read in, and our copy of its world-marker layer, if it has one.
+struct OverlayCopy {
+    texture: ID3D12Resource,
+    format: DXGI_FORMAT,
+    markers: Option<ID3D12Resource>,
+}
+
 /// The pictures of ours a frame goes through: the title's own, kept until
 /// it is shown, and the generated ones; and our copies of the planes the
-/// title lays over its picture, each with the format it is read in.
+/// title lays over its picture.
 struct Pictures {
     kept: ID3D12Resource,
     generated: Vec<ID3D12Resource>,
-    over: Vec<(ID3D12Resource, DXGI_FORMAT)>,
+    over: Vec<OverlayCopy>,
     made_for: (u32, u32, i32),
-    /// Width, height and format of each of the title's planes over it.
-    over_for: Vec<(u64, u32, i32)>,
+    /// Width, height and format of each of the title's planes over it, and
+    /// whether it has a world-marker layer.
+    over_for: Vec<((u64, u32, i32), bool)>,
 }
 
 /// What a generator's feature is made for: one is made again when any of
@@ -1262,6 +1273,42 @@ fn late_pacer_skips_only_superseded_generated_pictures() {
     assert!(q.is_empty());
 }
 
+/// Rolling median window of recent title frame intervals (FlipMeter-style
+/// outlier rejection): a single slow frame does not distort the cadence of the
+/// following frames, while real frame-rate transitions settle within ~5 frames.
+struct IntervalWindow {
+    samples: [Duration; 9],
+    len: usize,
+    next: usize,
+}
+
+impl IntervalWindow {
+    const fn new() -> Self {
+        Self {
+            samples: [Duration::from_micros(33_333); 9],
+            len: 0,
+            next: 0,
+        }
+    }
+
+    fn push(&mut self, step: Duration) -> Duration {
+        self.samples[self.next] = step;
+        self.next = (self.next + 1) % self.samples.len();
+        if self.len < self.samples.len() {
+            self.len += 1;
+        }
+        let mut sorted = self.samples;
+        let slice = &mut sorted[..self.len];
+        slice.sort_unstable();
+        slice[self.len / 2]
+    }
+}
+
+/// Precision spin margin for the FG pacer: sleep via `Condvar::wait_timeout`
+/// until `at - PACER_SPIN_MARGIN`, then spin-yield for the final <= 1.5 ms so
+/// generated and kept frames hit the swapchain without OS timer overshoot.
+const PACER_SPIN_MARGIN: Duration = Duration::from_micros(1_500);
+
 /// Everything the presenting side has, under one lock: the thread that
 /// presents the title's frames and [`pacer`] take turns.
 struct Presenting {
@@ -1282,9 +1329,11 @@ struct Presenting {
     retiring: Vec<(u64, Box<dyn std::any::Any + Send>)>,
     /// The pictures still to show of the title's last frame, with their times.
     waiting: VecDeque<(Instant, Shown)>,
+    ui: crate::hud_layout::Frame,
     /// The title's last present, and the time between its presents.
     last: Option<Instant>,
     interval: Duration,
+    interval_window: IntervalWindow,
     /// The last frame's camera, if the frame before this one was generated to.
     earlier: Option<View>,
     /// The next evaluation starts anew: the frame before it was not given
@@ -1371,8 +1420,10 @@ impl Presenting {
             refused: None,
             retiring: Vec::new(),
             waiting: VecDeque::new(),
+            ui: crate::hud_layout::Frame::default(),
             last: None,
             interval: Duration::from_micros(33_333),
+            interval_window: IntervalWindow::new(),
             earlier: None,
             anew: true,
             step: Duration::from_micros(33_333),
@@ -1490,10 +1541,8 @@ impl Presenting {
         };
         let Ok(back) = back else { return };
         let (size, format) = self.window;
-        // Copied where it has the window's size, drawn stretched where not.
-        let whole = [pictures.made_for.0, pictures.made_for.1] == size
-            && !crate::planes::exposure_active()
-            && crate::planes::aspect_viewport(size).is_none();
+        let ui = self.ui;
+        let whole = crate::planes::can_copy_scene([pictures.made_for.0, pictures.made_for.1], size, ui);
         // The layer's panel over the picture, if one shows: its buffer.
         let mut panel = None;
         let ran = self.run(host, CARD_SHOWN, |list, _| {
@@ -1516,10 +1565,13 @@ impl Presenting {
                 if !whole || !pictures.over.is_empty() {
                     to(&mut state, D3D12_RESOURCE_STATE_RENDER_TARGET);
                     if !whole {
-                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false);
+                        crate::planes::record(host, list, &back, size, format, source, DXGI_FORMAT(pictures.made_for.2), false, ui);
                     }
-                    for (plane, viewed) in &pictures.over {
-                        crate::planes::record(host, list, &back, size, format, plane, *viewed, true);
+                    for plane in &pictures.over {
+                        if let Some(markers) = &plane.markers {
+                            crate::planes::record_markers(host, list, &back, size, format, markers, plane.format);
+                        }
+                        crate::planes::record(host, list, &back, size, format, &plane.texture, plane.format, true, ui);
                     }
                 }
                 if crate::overlay::shown() {
@@ -1534,6 +1586,7 @@ impl Presenting {
             self.retire(Box::new(panel));
         }
         if ran {
+            crate::reflex::fg_frame_type(!matches!(shown, Shown::Kept));
             self.present();
             // The first generated picture is counted when the card has made it
             // (`ShownMeter::anchored`), where the pacer waits for that.
@@ -1590,9 +1643,19 @@ impl Presenting {
 
     /// Our pictures for a frame of this size and format, with `count`
     /// generated ones, and our copies for the planes `over` it.
-    fn pictures_for(&mut self, size: [u32; 2], format: DXGI_FORMAT, count: usize, over: &[Over]) -> Option<Arc<Pictures>> {
+    fn pictures_for(
+        &mut self,
+        size: [u32; 2],
+        format: DXGI_FORMAT,
+        count: usize,
+        over: &[Over],
+        markers: &[Option<ID3D12Resource>],
+    ) -> Option<Arc<Pictures>> {
         let key = (size[0], size[1], format.0);
-        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().map(|plane| describe(&plane.0.texture)).unzip();
+        let (over_descs, over_for): (Vec<_>, Vec<_>) = over.iter().enumerate().map(|(i, plane)| {
+            let (desc, key) = describe(&plane.0.texture);
+            (desc, (key, markers.get(i).is_some_and(Option::is_some)))
+        }).unzip();
         if let Some(p) =
             self.pictures.as_ref().filter(|p| p.made_for == key && p.generated.len() == count && p.over_for == over_for)
         {
@@ -1616,10 +1679,20 @@ impl Presenting {
         let over = over_descs
             .into_iter()
             .zip(over)
-            .map(|(mut desc, plane)| {
+            .enumerate()
+            .map(|(i, (mut desc, plane))| {
                 desc.Alignment = 0;
                 desc.Flags = D3D12_RESOURCE_FLAG_NONE;
-                Some((texture(&desc, OVER_REST)?, plane.1))
+                let markers = match markers.get(i).and_then(Option::as_ref) {
+                    Some(markers) => {
+                        let (mut desc, _) = describe(markers);
+                        desc.Alignment = 0;
+                        desc.Flags = D3D12_RESOURCE_FLAG_NONE;
+                        Some(texture(&desc, OVER_REST)?)
+                    }
+                    None => None,
+                };
+                Some(OverlayCopy { texture: texture(&desc, OVER_REST)?, format: plane.1, markers })
             })
             .collect::<Option<Vec<_>>>()?;
         let made = Arc::new(Pictures { kept, generated, over, made_for: key, over_for });
@@ -2191,10 +2264,10 @@ pub(crate) fn present(
     let now = Instant::now();
     if let Some(last) = p.last.replace(now) {
         p.step = now.duration_since(last);
-        // Half the last step and half the one before: one long frame does
-        // not double the next frame's steps.
+        // Rolling median over recent title intervals (FlipMeter-style outlier
+        // rejection) so one slow frame does not skew the next frames' cadence.
         let step = clamp_step(p.step);
-        p.interval = (p.interval + step) / 2;
+        p.interval = p.interval_window.push(step);
     }
     let inputs = held(&SUBMITTED).take();
     // Why this frame is presented as it is, if it is.
@@ -2254,7 +2327,13 @@ pub(crate) fn present(
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
-    let Some(pictures) = p.pictures_for(size, format, each as usize, over) else {
+    let ui = crate::hud_layout::frame();
+    let markers = if ui.canvas.is_some() {
+        over.iter().map(|plane| crate::world_marker::layer(&plane.0.texture)).collect::<Vec<_>>()
+    } else {
+        Vec::new()
+    };
+    let Some(pictures) = p.pictures_for(size, format, each as usize, over, &markers) else {
         give_up(
             generator,
             format_args!("no textures for the generated frames"),
@@ -2292,10 +2371,18 @@ pub(crate) fn present(
             crate::barriers::record_textures(list, &read);
             list.ResourceBarrier(&[transition(&pictures.kept, PICTURE_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
             list.CopyResource(&pictures.kept, &shown.texture);
-            for ((ours, _), plane) in pictures.over.iter().zip(over) {
-                list.ResourceBarrier(&[transition(ours, OVER_REST, D3D12_RESOURCE_STATE_COPY_DEST)]);
-                list.CopyResource(ours, &plane.0.texture);
-                list.ResourceBarrier(&[transition(ours, D3D12_RESOURCE_STATE_COPY_DEST, OVER_REST)]);
+            for (i, (ours, plane)) in pictures.over.iter().zip(over).enumerate() {
+                let copy_dest = D3D12_RESOURCE_STATE_COPY_DEST;
+                list.ResourceBarrier(&[transition(&ours.texture, OVER_REST, copy_dest)]);
+                list.CopyResource(&ours.texture, &plane.0.texture);
+                list.ResourceBarrier(&[transition(&ours.texture, copy_dest, OVER_REST)]);
+                if let Some((dest, source)) = ours.markers.as_ref().zip(markers.get(i).and_then(Option::as_ref)) {
+                    let copy_source = D3D12_RESOURCE_STATE_COPY_SOURCE;
+                    let render_target = D3D12_RESOURCE_STATE_RENDER_TARGET;
+                    list.ResourceBarrier(&[transition(dest, OVER_REST, copy_dest), transition(source, render_target, copy_source)]);
+                    list.CopyResource(dest, source);
+                    list.ResourceBarrier(&[transition(dest, copy_dest, OVER_REST), transition(source, copy_source, render_target)]);
+                }
             }
             crate::barriers::record_textures(list, &unread);
             list.ResourceBarrier(&[transition(
@@ -2420,7 +2507,7 @@ pub(crate) fn present(
         }
     });
     // What the list names, until it has run.
-    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone())));
+    p.retire(Box::new((pictures.clone(), inputs.copies.clone(), feature.clone(), hudless.clone(), markers)));
     match made {
         Some(Some(new)) => {
             if let Some(old) = p.feature.replace(new) {
@@ -2439,6 +2526,7 @@ pub(crate) fn present(
         );
         return aside(p, failed);
     }
+    p.ui = ui;
     if feature.is_none() || failure.is_some() {
         failed.fetch_add(1, Relaxed);
         if let Some(why) = failure {
@@ -2796,7 +2884,28 @@ fn pacer() {
             Some(at) => {
                 let now = Instant::now();
                 if at > now {
-                    WAITING.wait_timeout(presenting, at - now).unwrap_or_else(|e| e.into_inner()).0
+                    let remaining = at - now;
+                    if remaining > PACER_SPIN_MARGIN {
+                        WAITING
+                            .wait_timeout(presenting, remaining - PACER_SPIN_MARGIN)
+                            .unwrap_or_else(|e| e.into_inner())
+                            .0
+                    } else {
+                        // Precision spin-finish (<= 1.5 ms): drop the lock so
+                        // incoming presents are never blocked, and break early
+                        // if a new present signals `wake_event`.
+                        drop(presenting);
+                        while Instant::now() < at {
+                            if let Some(we) = wake_event {
+                                // SAFETY: live auto-reset wake event; 0 ms poll never blocks.
+                                if unsafe { WaitForSingleObject(we, 0) } == WAIT_OBJECT_0 {
+                                    break;
+                                }
+                            }
+                            std::hint::spin_loop();
+                        }
+                        held(&PRESENTING)
+                    }
                 } else {
                     if let Some(p) = presenting.as_mut()
                         && let Some((shown, skipped)) = take_due(&mut p.waiting, now)
@@ -2886,12 +2995,43 @@ pub(crate) struct ForStreamline {
     /// viewport record is the camera of the dispatch (#3838).
     camera: Option<StreamlineCamera>,
     jitter: [f32; 2],
-    vectors_scale: [f32; 2],
+    pub(crate) vectors_scale: [f32; 2],
     reset: bool,
     depth_inverted: bool,
     vectors_jittered: bool,
     /// Held until a later present (the copies the tags name).
     pub keep: Box<dyn std::any::Any + Send>,
+}
+
+/// Camera and motion-vector metadata extracted from [`ForStreamline`] for
+/// AMD's `FfxFrameInterpolationSwapChain` (`crate::fsrfg_sc`).
+pub(crate) struct FsrCameraInputs {
+    pub axes: [[f32; 3]; 4],
+    pub near: f32,
+    pub far: f32,
+    pub fov: f32,
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+}
+
+impl ForStreamline {
+    pub(crate) fn fsr_inputs(&self, output: [u32; 2]) -> Option<FsrCameraInputs> {
+        let cam = self.camera.as_ref()?;
+        Some(FsrCameraInputs {
+            axes: cam.view.axes(),
+            near: self.projection.near,
+            far: self.projection.far,
+            fov: self.projection.fov,
+            jitter: self.jitter,
+            reset: self.reset,
+            depth_inverted: self.depth_inverted,
+            vectors_jittered: self.vectors_jittered,
+            vectors_at_output: self.vectors_size == output,
+        })
+    }
 }
 
 /// The title's camera of a frame given to Streamline, and of the frame given
