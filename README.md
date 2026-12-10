@@ -23,7 +23,7 @@ All Linux/Proton fixes and PortWatch Lab tests in this repository were developed
 - **Display:** `1920x1080` @ 144 Hz
 - **Proton:** Valve `Proton - Experimental` (via `umu-launcher`)
 - **Verified Modes:**
-  - **4K 2:1 Supersampling (`./linux/run.sh --4k`):** `gamescope -w 3840 -h 2160 -W 1920 -H 1080 -f`, FSR 4.1.2 Quality (`1440p -> 4K -> 1080p`), `LARP_SHARPENING=0.2`, Frame Generation `off`, Series X Ray Tracing `On` (~36 FPS open world, 40–48 FPS indoors, 0 dropped pipelines, 0 crashes)
+  - **4K 2:1 Supersampling (`./linux/run.sh --4k`):** `gamescope -w 3840 -h 2160 -W 1920 -H 1080 -f`, FSR 4.1.2 Quality (`1440p -> 4K -> 1080p`), `LARP_SHARPENING=0.2`, Frame Generation `off`, Series X Ray Tracing `On` (~43–46 FPS open world / Grassrivers at 97–100% GPU load, 1% low 33 FPS, ~1.1 ms CPU prepare across 3.3k–6.3k draws/frame, 0 dropped pipelines, 0 crashes)
   - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR 4.1.2 Quality, Frame Generation `off`, Series X Ray Tracing `On`
 
 ---
