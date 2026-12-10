@@ -3,27 +3,25 @@
 [![CI](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml/badge.svg)](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Flint-VI** is a Linux/Proton & AMD RADV-focused fork of [gamingwithhomie/larp](https://github.com/gamingwithhomie/larp) (derived from [VIctory](https://github.com/Marvisak/VIctory)), an open-source compatibility layer (`GPL-3.0-or-later`) that runs an Xbox Series title from files supplied by the user.
+**Flint-VI** is a Linux/Proton & AMD RADV-focused fork of [larpcity/larp](https://github.com/larpcity/larp) (`v1.3.1-linux-rc.3` base, derived from [VIctory](https://github.com/Marvisak/VIctory)), an open-source compatibility layer (`GPL-3.0-or-later`) that runs an Xbox Series title from files supplied by the user.
 
 > [!IMPORTANT]
 > **No proprietary or copyrighted files are included.** This repository contains **only open-source code**. It hosts **no** game files, assets, keys, cracks, Windows/Xbox system DLLs, or proprietary GPU vendor binaries (`amd_fidelityfx_*.dll`, `nvngx_dlss*.dll`, `d3dcompiler_47.dll`, `SDL3.dll`). You must supply your own lawfully obtained copy and runtime libraries. This project is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, or NVIDIA.
 
-### What Flint-VI adds over upstream `larp` (`linux-test`)
-- **External `LARP_FSR_PATH` pre-loading (`ffx.rs`):** pre-loads sibling `amd_fidelityfx_upscaler_dx12.dll` and `amd_fidelityfx_framegeneration_dx12.dll` so Proton setups work without symlinking DLLs beside `larp.exe`.
-- **FSR version & exposure overrides (`fsr.rs`):** supports `LARP_FSR_VERSION`, `LARP_FSR_AUTO_EXPOSURE=0`, and `LARP_FSR_PRE_EXPOSURE`.
-- **Linux / CachyOS / Proton ergonomics (`linux/common.sh`, `linux/run.sh`):** auto-discovers Proton's bundled 64-bit `SDL3.dll` (`files/share/xalia`), detects `Proton-CachyOS*` installs, and avoids false `LARP_RESOLUTION` warnings on patched Series X UI pool sizes (`2560x1440`, `3440x1440`, `1920x1080`, etc.).
-- **AMD RADV sparse tiled resources (`sparse.rs`):** keeps D3D12 Tier 4 reserved/sparse buffers active on AMD GPUs under Wine/Proton (avoiding the NVIDIA-only Wine VA crash workaround).
+### What Flint-VI adds over upstream `larpcity/larp` (`v1.3.1-linux-rc.3`)
+- **Dedicated `flint-vi.exe` binary & clean GPL-3.0 GitHub Releases:** builds `flint-vi.exe` + compiled DXIL replacement shaders only (zero proprietary DLLs).
+- **Linux / CachyOS / Proton ergonomics (`linux/run.sh`):** defaults `LARP_DSTORAGE_STAGING_MB=512`, registers Wine Win11 `AppDefaults` for `flint-vi.exe`, and silences false `LARP_RESOLUTION` warnings on patched presets (`2560x1440`, `3440x1440`, `1920x1080`, etc.).
 
 ### Reference Test Hardware (Verified)
 All Linux/Proton fixes and PortWatch Lab tests in this repository were developed and verified on the maintainer's primary machine:
 - **OS:** CachyOS Linux (Arch-based, `ntsync` enabled)
 - **CPU:** AMD Ryzen 7 5700X3D
 - **GPU:** AMD Radeon RX 9070 XT (16 GB VRAM, `RADV` Vulkan driver, `LARP_WINE_NO_SPARSE=0`)
-- **RAM:** 32 GB DDR4
+- **RAM:** 64 GB DDR4
 - **Proton:** Valve `Proton - Experimental` (via `umu-launcher`)
 - **Verified Modes:**
-  - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR Quality, Frame Generation `off`, Series X Ray Tracing `On` (~31–32 FPS in open world, ~11.2 GB VRAM, 0 crashes)
-  - **Daily Play (`1440p`):** `2560x1440`, FSR 4.1.1 Quality + FSR Frame Generation `2x`
+  - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR 4.1.2 Quality, Frame Generation `off`, Series X Ray Tracing `On`
+  - **Daily Play (`1440p`):** `2560x1440`, FSR 4.1.2 Quality, `LARP_SHARPENING=0.2`, Frame Generation `off` (~37–45 FPS in open world, ~9.4 GB VRAM, 0 crashes)
 
 ---
 

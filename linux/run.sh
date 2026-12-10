@@ -108,7 +108,11 @@ fi
 if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
   larp_reexec_in_nix "$REPO_ROOT" "$SCRIPT_PATH" "${ORIG_ARGS[@]}" || true
   printf 'error: umu-run is required to launch larp under Proton.\n' >&2
-  printf 'Install umu-launcher or run: nix develop "path:%s"\n' "$REPO_ROOT" >&2
+  if [[ -f "$REPO_ROOT/flake.nix" ]]; then
+    printf 'Install umu-launcher or run: nix develop "%s"\n' "$REPO_ROOT" >&2
+  else
+    printf 'Install umu-launcher.\n' >&2
+  fi
   exit 1
 fi
 
@@ -168,14 +172,12 @@ elif ! larp_has_native_d3dcompiler; then
   printf 'warning: native d3dcompiler_47.dll is not installed in %s/pfx; host ray tracing will stay disabled until %s/setup.sh runs.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
 fi
 
-if [[ -n "${LARP_RESOLUTION:-}" ]]; then
-  case "$LARP_RESOLUTION" in
-    3840x2160|3440x1440|2560x1440|1920x1080|1664x936|1280x720) ;;
-    *)
-      printf 'warning: LARP_RESOLUTION=%s is not a patched Series X UI pool preset; standard presets are 3840x2160, 3440x1440, 2560x1440, 1920x1080, 1664x936, and 1280x720.\n' "$LARP_RESOLUTION" >&2
-      ;;
-  esac
-fi
+case "${LARP_RESOLUTION:-}" in
+  ""|3840x2160|2560x1440|3440x1440|1920x1080|1664x936|1280x720) ;;
+  *)
+    printf 'warning: LARP_RESOLUTION=%s is set; Xbox Series X builds allocate a fixed 64 MiB 4K backbuffer arena and can assert on unsupported resolutions.\n' "$LARP_RESOLUTION" >&2
+    ;;
+esac
 
 GPU_VENDOR="$(larp_detect_gpu)"
 CPUS="$(nproc 2>/dev/null || echo 8)"
@@ -189,11 +191,6 @@ DSTORAGE_DEFAULT="$(( (CPUS * 2) / 3 ))"
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
-# Auto-discover Proton's bundled 64-bit SDL3.dll for DualSense/DS4/SDL gamepads when not beside larp.exe.
-if [[ -z "${LARP_SDL_PATH:-}" && ! -f "$(dirname "$LARP_EXE")/SDL3.dll" && -f "$PROTON_DIR/files/share/xalia/SDL3.dll" ]]; then
-  export LARP_SDL_PATH
-  LARP_SDL_PATH="$(larp_to_wine_path "$PROTON_DIR/files/share/xalia")"
-fi
 # When LARP_PIPELINE_BLOBS=0 (#732 RADV/RDNA2 workaround), avoid forcing
 # vkd3d-proton's pipeline_library_app_cache unless the user set VKD3D_CONFIG.
 _blobs_lower="${LARP_PIPELINE_BLOBS:-1}"
@@ -221,8 +218,6 @@ export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-512}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
-export LARP_PIPELINE_WAIT_MS="${LARP_PIPELINE_WAIT_MS:-8}"
-export LARP_PIPELINE_MAX_DROPS="${LARP_PIPELINE_MAX_DROPS:-24}"
 
 dlss_symlinks=()
 case "$GPU_VENDOR" in
@@ -252,6 +247,21 @@ case "$GPU_VENDOR" in
     ;;
   amd)
     export AMD_VULKAN_ICD="${AMD_VULKAN_ICD:-RADV}"
+    # The glass prepass is left out for AMD's Windows compiler (amdxc64), which
+    # RADV is not: keep it.
+    export LARP_AMD_GLASS_PREPASS="${LARP_AMD_GLASS_PREPASS:-1}"
+    # FSR 4 in place of FSR 3.1, when this Proton can (larp_proton_has_fsr4).
+    if larp_proton_has_fsr4 "$PROTON_DIR"; then
+      export PROTON_FSR4_UPGRADE="${PROTON_FSR4_UPGRADE:-1}"
+    fi
+    if [[ -z "${LARP_FSR_PATH:-}" && -f "$LARP_LINUX_FSR_DIR/amd_fidelityfx_loader_dx12.dll" ]]; then
+      LARP_FSR_PATH="$(larp_to_wine_path "$LARP_LINUX_FSR_DIR")"
+      export LARP_FSR_PATH
+    elif [[ -z "${LARP_FSR_PATH:-}" && -f "$REPO_ROOT/bin/fsr/amd_fidelityfx_loader_dx12.dll" ]]; then
+      # Release package: the DLLs it ships.
+      LARP_FSR_PATH="$(larp_to_wine_path "$REPO_ROOT/bin/fsr")"
+      export LARP_FSR_PATH
+    fi
     if [[ "${LARP_RADV_TRANSFER_QUEUE:-0}" == "1" ]]; then
       case ",${RADV_EXPERIMENTAL:-}," in
         *,transfer_queue,*) ;;
@@ -306,8 +316,8 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
-LARP_PRELOAD_THREADS:         $LARP_PRELOAD_THREADS
-LARP_DSTORAGE_WORKERS:        $LARP_DSTORAGE_WORKERS
+LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
+LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
 LARP_EXE_WIN:                 $LARP_EXE_WIN
 GAME_EXE_WIN:                 $GAME_EXE_WIN
 LOG_WIN:                      $LOG_WIN
@@ -341,17 +351,37 @@ EOF
 
 TAIL_PID=""
 cleanup() {
+  larp_inhibit_idle_stop 2>/dev/null || true
   if [[ -n "$TAIL_PID" ]]; then
-    kill "$TAIL_PID" 2>/dev/null || true
+    kill -TERM "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
+    TAIL_PID=""
   fi
   rm -f "$BATCH_FILE"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
-  tail -n +1 -f "$LARP_LINUX_LOG" &
+  tail -n +1 -f "$LARP_LINUX_LOG" 2>/dev/null &
   TAIL_PID=$!
+fi
+
+if [[ "$DRY_RUN" -eq 0 ]]; then
+  larp_inhibit_idle_start || true
+fi
+
+# AMD's FidelityFX frame generation reads the Windows build and does not start on a Windows 10
+# build, which is what a Proton prefix reports ("the context could not be made (FidelityFX 6)").
+# Report Windows 11 to larp.exe only (Wine's per-program setting), once per prefix.
+# LARP_WIN11=0 leaves the prefix as it is.
+if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "${LARP_WIN11:-1}" != "0" ]]     && ! larp_has_win11_appdefault "$WINEPREFIX/pfx/user.reg"; then
+  printf 'Reporting Windows 11 to larp.exe for FSR frame generation (LARP_WIN11=0 skips this)...
+'
+  if ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\flint-vi.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 \
+    || ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1; then
+    printf 'warning: could not set Windows 11 for larp.exe: FSR frame generation may not start.
+' >&2
+  fi
 fi
 
 set +e
@@ -360,7 +390,11 @@ UMU_RC=$?
 set -e
 
 sleep 0.2
-LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX_LOG" | tail -n 1 | tr -d '\r')"
+LARP_RC="$(awk '/^\[larp exited with code [-0-9]+\]/ { sub(/^\[larp exited with code /, ""); sub(/\].*$/, ""); gsub(/\r/, ""); rc=$0 } END { print rc }' "$LARP_LINUX_LOG" 2>/dev/null || true)"
+
+# A run that ended before its first frame (#4000): say what is known and which
+# Proton to try, whatever the exit status was.
+larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"
