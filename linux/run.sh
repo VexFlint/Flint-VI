@@ -28,10 +28,38 @@ Options:
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
+  --hd, --HD               Run at 1920x1080 (Full HD)
+  --2k, --2K               Run at 2560x1440 (auto-uses gamescope if screen is smaller)
+  --4k, --4K               Run at 3840x2160 (auto-uses gamescope if screen is smaller)
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
 EOF
+}
+
+larp_detect_display_res() {
+  local res=""
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    res="$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/Geometry:/ { print $NF; exit }')"
+  fi
+  if [[ -z "$res" ]] && command -v xrandr >/dev/null 2>&1; then
+    res="$(xrandr --current 2>/dev/null | awk '/\*/ { print $1; exit }')"
+  fi
+  if [[ -z "$res" ]]; then
+    local f
+    for f in /sys/class/drm/card*-*/status; do
+      [[ -f "$f" ]] || continue
+      if [[ "$(cat "$f" 2>/dev/null)" == "connected" ]]; then
+        res="$(head -n 1 "${f%/status}/modes" 2>/dev/null || true)"
+        [[ "$res" =~ ^[0-9]+x[0-9]+$ ]] && break
+      fi
+    done
+  fi
+  if [[ "$res" =~ ^[0-9]+x[0-9]+$ ]]; then
+    printf '%s\n' "$res"
+  else
+    printf '1920x1080\n'
+  fi
 }
 
 ORIG_ARGS=("$@")
@@ -60,6 +88,18 @@ while [[ $# -gt 0 ]]; do
       fi
       export LARP_LINUX_GPU="$2"
       shift 2
+      ;;
+    --hd|--HD)
+      export LARP_RESOLUTION="1920x1080"
+      shift
+      ;;
+    --2k|--2K)
+      export LARP_RESOLUTION="2560x1440"
+      shift
+      ;;
+    --4k|--4K)
+      export LARP_RESOLUTION="3840x2160"
+      shift
       ;;
     --no-tail)
       NO_TAIL=1
@@ -100,6 +140,25 @@ case "$PROFILE" in
     exit 1
     ;;
 esac
+
+if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
+  && [[ "${LARP_RESOLUTION:-}" =~ ^([0-9]+)x([0-9]+)$ ]] \
+  && command -v gamescope >/dev/null 2>&1; then
+  TARGET_W="${BASH_REMATCH[1]}"
+  TARGET_H="${BASH_REMATCH[2]}"
+  DISPLAY_RES="$(larp_detect_display_res)"
+  DISPLAY_W="${DISPLAY_RES%x*}"
+  DISPLAY_H="${DISPLAY_RES#*x}"
+  if [[ "${LARP_LINUX_GAMESCOPE:-auto}" == "1" || "$TARGET_W" -gt "$DISPLAY_W" || "$TARGET_H" -gt "$DISPLAY_H" ]]; then
+    if [[ "$TARGET_W" -eq 2560 && "$TARGET_H" -eq 1440 && "$DISPLAY_W" -eq 1920 && "$DISPLAY_H" -eq 1080 ]]; then
+      printf 'note: 2560x1440 on a 1920x1080 display uses non-integer scaling; --4k (exact 2:1 supersampling) or --hd gives sharper HUD/text.\n' >&2
+    fi
+    printf 'Flint-VI: virtual %sx%s -> display %sx%s via gamescope\n' "$TARGET_W" "$TARGET_H" "$DISPLAY_W" "$DISPLAY_H"
+    export _LARP_IN_GAMESCOPE=1
+    exec gamescope -w "$TARGET_W" -h "$TARGET_H" -W "$DISPLAY_W" -H "$DISPLAY_H" -f -- "$SCRIPT_PATH" "${ORIG_ARGS[@]}" \
+      2> >(grep -vE '^(XIO:|\(EE\) failed to read Wayland|\[gamescope\] \[(Info|Warn)\]|\[gamescope\] \[Error\].*Failed to bind socket @/tmp/\.X11-unix/X0|\[gamescopereaper\] \[Info\]|\[Gamescope WSI\]|WARNING: radv|ATTENTION:|> Warning:|Errors from xkbcomp|The XKEYBOARD|      after [0-9]+ requests|  wl_surface|warning: queue 0x|No CAP_SYS_NICE|Performance will be affected)' >&2)
+  fi
+fi
 
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
@@ -159,6 +218,17 @@ if [[ -z "$PROTON_DIR" ]]; then
   printf 'error: no Steam Proton installation found. Set PROTONPATH=/path/to/proton.\n' >&2
   exit 1
 fi
+
+if [[ -z "${LARP_SDL_PATH:-}" ]]; then
+  for sdl_dir in "$PROTON_DIR/files/share/xalia" "$PROTON_DIR/dist/share/xalia"; do
+    if [[ -f "$sdl_dir/SDL3.dll" ]]; then
+      export LARP_SDL_PATH
+      LARP_SDL_PATH="$(larp_to_wine_path "$sdl_dir")"
+      break
+    fi
+  done
+fi
+export NO_COLOR="${NO_COLOR:-1}"
 
 if [[ ! -f "$WINEPREFIX/pfx/system.reg" ]]; then
   printf 'warning: Proton prefix %s is not initialized yet; run %s/setup.sh first for best results.\n' "$WINEPREFIX" "$SCRIPT_DIR" >&2
@@ -235,11 +305,11 @@ case "$GPU_VENDOR" in
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
       export LARP_UPSCALER="${LARP_UPSCALER:-dlss}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-quality}"
+      export LARP_SHARPENING="${LARP_SHARPENING:-0.2}"
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
         export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
         dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
@@ -274,7 +344,8 @@ case "$GPU_VENDOR" in
     fi
     if [[ -n "${LARP_FSR_PATH:-}" ]]; then
       export LARP_UPSCALER="${LARP_UPSCALER:-fsr}"
-      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+      export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-quality}"
+      export LARP_SHARPENING="${LARP_SHARPENING:-0.2}"
     fi
     ;;
 esac
@@ -318,6 +389,7 @@ LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
+LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
@@ -386,8 +458,9 @@ if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "
 fi
 
 set +e
-umu-run cmd /c "$BATCH_WIN"
-UMU_RC=$?
+umu-run cmd /c "$BATCH_WIN" 2>&1 \
+  | grep --line-buffered -vE '^(\[Gamescope WSI\]|  (pApplicationName|applicationVersion|pEngineName|engineVersion|apiVersion):|WARNING: radv is not a conformant|WARNING: Executable not found: cmd|Proton: Error: unable to use parent for game drive|ATTENTION: default value of option vk_wsi)'
+UMU_RC="${PIPESTATUS[0]}"
 set -e
 
 sleep 0.2
