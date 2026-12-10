@@ -1977,7 +1977,7 @@ mod pixel_discard_tests {
 }
 
 #[cfg(test)]
-mod tests {
+mod join_edges_tests {
     use super::*;
 
     #[test]
