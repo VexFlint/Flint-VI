@@ -9163,48 +9163,48 @@ impl<'a> Lower<'a> {
             // colour's alpha). (VIctory da82e444, by cool_fox 9a6c829d6.)
             let x = match numeric {
                 Numeric::Unorm => {
-                    if w <= 16 {
-                        let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
-                        let q = self.norm_scale(f, w);
-                        float(self, q)
+                    let top = (1u64 << w) - 1;
+                    let q = if w <= 16 {
+                        let q = self.norm_quotient(field, w);
+                        self.as_float(q)
                     } else {
-                        let top = (1u64 << w) - 1;
                         let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
-                        let q = self.s.m.bin(c, Bin::SDiv, f, max);
-                        let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
-                        let at_top = self.s.m.cmp(c, pred::EQ, field, high);
-                        let q = self.s.m.select(c, at_top, one, q);
-                        float(self, q)
-                    }
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
+                    let (high, one) = (self.s.m.i32(top as u32), self.s.m.f32(1.0f32.to_bits()));
+                    let at_top = self.s.m.cmp(c, pred::EQ, field, high);
+                    let q = self.s.m.select(c, at_top, one, q);
+                    float(self, q)
                 }
                 Numeric::Snorm => {
                     let s = signed(self);
                     let top = (1u32 << (w - 1)) - 1;
-                    if w <= 17 {
-                        // Clamp the lowest negative code `-2^(w-1)` to `-top`
-                        // (`-1.0`), then scale with exact double-float FMA.
-                        let low = self.s.m.i32(top.wrapping_neg());
-                        let i32t = self.s.t.i32;
-                        let clamped = self
-                            .s
-                            .op(c, "binary.i32", Attr::ReadNone, i32t, 37, &[s, low]);
-                        let f = self.s.m.cast(c, Cast::SiToFp, clamped, f32t);
-                        let q = self.norm_scale(f, w - 1);
-                        float(self, q)
+                    let q = if w <= 17 {
+                        // The magnitude's quotient, signed (codes at and
+                        // below -top are -1.0 below).
+                        let (zero, sign) = (self.s.m.i32(0), self.s.m.i32(0x8000_0000));
+                        let neg = self.s.m.cmp(c, pred::SLT, s, zero);
+                        let minus = self.s.m.bin(c, Bin::Sub, zero, s);
+                        let m = self.s.m.select(c, neg, minus, s);
+                        let q = self.norm_quotient(m, w - 1);
+                        let sign = self.s.m.select(c, neg, sign, zero);
+                        let q = self.s.m.bin(c, Bin::Or, q, sign);
+                        self.as_float(q)
                     } else {
                         let f = self.s.m.cast(c, Cast::SiToFp, s, f32t);
                         let max = self.s.m.f32((top as f32).to_bits());
-                        let q = self.s.m.bin(c, Bin::SDiv, f, max);
-                        let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
-                        let at_top = self.s.m.cmp(c, pred::SGE, s, high);
-                        let q = self.s.m.select(c, at_top, one, q);
-                        let low = self.s.m.i32(top.wrapping_neg());
-                        let minus_one = self.s.m.f32((-1.0f32).to_bits());
-                        let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
-                        let q = self.s.m.select(c, at_bottom, minus_one, q);
-                        float(self, q)
-                    }
+                        self.s.m.bin(c, Bin::SDiv, f, max)
+                    };
+                    // The lowest value is -1.0 too, as is the one above it.
+                    let (high, one) = (self.s.m.i32(top), self.s.m.f32(1.0f32.to_bits()));
+                    let at_top = self.s.m.cmp(c, pred::SGE, s, high);
+                    let q = self.s.m.select(c, at_top, one, q);
+                    let low = self.s.m.i32(top.wrapping_neg());
+                    let minus_one = self.s.m.f32((-1.0f32).to_bits());
+                    let at_bottom = self.s.m.cmp(c, pred::SLE, s, low);
+                    let q = self.s.m.select(c, at_bottom, minus_one, q);
+                    float(self, q)
                 }
                 Numeric::Uscaled => {
                     let f = self.s.m.cast(c, Cast::UiToFp, field, f32t);
@@ -9245,32 +9245,115 @@ impl<'a> Lower<'a> {
         Ok(out)
     }
 
-    /// Exact IEEE-754 nearest-even float for `f / d`, `d = 2^w - 1`, for every
-    /// integer `f` with `|f| <= d` and `1 <= w <= 16` (including the exact ends
-    /// `±d -> ±1.0`, zero -> `+0.0`, and every 8/10/11/12/16-bit code).
-    ///
-    /// Splitting `1 / d` in `f64` into two `f32` halves `(hi, lo)` gives ~48
-    /// bits of reciprocal precision, and `fma(f, hi, f * lo)` rounds once to
-    /// `f32`. Because `a / d` for odd `d <= 65535` stays at least `1 / (d * 2^25)
-    /// >= 2^-41` away from any `f32` midpoint, `fma(f, hi, f * lo)` is
-    /// bit-exact for all 131,085 codes across `w = 2..=16` (and `f * hi` alone
-    /// is exact for `w = 2`, while `w = 1` has `d = 1` so `f` is already exact).
-    fn norm_scale(&mut self, f: V, w: u32) -> V {
-        if w <= 1 {
-            return f;
+    /// The bits of the float nearest to `a / d`, `d = 2^w - 1`, for codes
+    /// `0 <= a < d` and `w <= 16`: what the console's buffer unit gives for
+    /// a normalized code. Because DXIL `FMad` (opcode 46) is not guaranteed
+    /// fused across D3D12 backends (WARP splits `mul` + `add` and drops 1 ULP),
+    /// compute the exact IEEE-754 quotient in integers so every host matches.
+    fn norm_quotient(&mut self, a: V, w: u32) -> V {
+        if matches!(w, 11 | 12) {
+            return self.exact_norm(a, w);
         }
-        let d = ((1u64 << w) - 1) as f64;
-        let inv = 1.0f64 / d;
-        let hi = inv as f32;
-        let hi_v = self.s.m.f32(hi.to_bits());
         let c = self.cur;
-        if w == 2 {
-            return self.s.m.bin(c, Bin::Mul, f, hi_v);
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, kv) = (k(self, 1), k(self, kk));
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        if r != 1 {
+            let (rv, dv) = (k(self, r), k(self, d));
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
         }
-        let lo = (inv - f64::from(hi)) as f32;
-        let lo_v = self.s.m.f32(lo.to_bits());
-        let prod_lo = self.s.m.bin(c, Bin::Mul, f, lo_v);
-        self.fmad(f, hi_v, prod_lo)
+        let k8 = k(self, 8);
+        let top = self.s.m.bin(c, Bin::LShr, q, k8);
+        let top = self.s.m.cast(c, Cast::UiToFp, top, self.s.t.f32);
+        let top = self.as_int(top);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::LShr, top, k23);
+        let bias = k(self, 127 + 15);
+        let shift = self.s.m.bin(c, Bin::Sub, e, bias);
+        let (zero, b24) = (k(self, 0), k(self, 1 << 24));
+        let fits = self.s.m.cmp(c, pred::IULT, q, b24);
+        let shift = self.s.m.select(c, fits, zero, shift);
+        let up = self.s.m.bin(c, Bin::Shl, q, one);
+        let up = self.s.m.bin(c, Bin::LShr, up, shift);
+        let up = self.s.m.bin(c, Bin::And, up, one);
+        let m = self.s.m.bin(c, Bin::LShr, q, shift);
+        let m = self.s.m.bin(c, Bin::Add, m, up);
+        let f = self.s.m.cast(c, Cast::UiToFp, m, self.s.t.f32);
+        let b95 = k(self, 127 - 32);
+        let scale = self.s.m.bin(c, Bin::Add, shift, b95);
+        let scale = self.s.m.bin(c, Bin::Shl, scale, k23);
+        let scale = self.as_float(scale);
+        let f = self.s.m.bin(c, Bin::Mul, f, scale);
+        self.as_int(f)
+    }
+
+    /// [`Self::norm_quotient`] in integers only, for any width up to 16.
+    fn exact_norm(&mut self, a: V, w: u32) -> V {
+        let c = self.cur;
+        let d = (1u64 << w) - 1;
+        let (kk, r) = ((1u64 << 32) / d, (1u64 << 32) % d);
+        let k = |l: &mut Self, v: u64| l.s.m.i32(v as u32);
+        let (one, zero, dv, k8) = (k(self, 1), k(self, 0), k(self, d), k(self, 8));
+        let kv = k(self, kk);
+        let mut q = self.s.m.bin(c, Bin::Mul, a, kv);
+        let mut rem = a;
+        if r != 1 {
+            let rv = k(self, r);
+            let t = self.s.m.bin(c, Bin::Mul, a, rv);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            q = self.s.m.bin(c, Bin::Add, q, more);
+            rem = self.s.m.bin(c, Bin::URem, t, dv);
+        }
+        let mut bias = k(self, 127 + 23 - 32);
+        if kk < 1 << 24 {
+            let t = self.s.m.bin(c, Bin::Shl, rem, k8);
+            let more = self.s.m.bin(c, Bin::UDiv, t, dv);
+            let rest = self.s.m.bin(c, Bin::URem, t, dv);
+            let wide = self.s.m.bin(c, Bin::Shl, q, k8);
+            let wide = self.s.m.bin(c, Bin::Or, wide, more);
+            let limit = k(self, 1 << 24);
+            let small = self.s.m.cmp(c, pred::IULT, q, limit);
+            q = self.s.m.select(c, small, wide, q);
+            rem = self.s.m.select(c, small, rest, rem);
+            let b40 = k(self, 127 + 23 - 40);
+            bias = self.s.m.select(c, small, b40, bias);
+        }
+        let mut shift = one;
+        for bit in 25..32 {
+            let at = k(self, 1 << bit);
+            let ge = self.s.m.cmp(c, pred::IUGE, q, at);
+            let add = self.s.m.select(c, ge, one, zero);
+            shift = self.s.m.bin(c, Bin::Add, shift, add);
+        }
+        let mant = self.s.m.bin(c, Bin::LShr, q, shift);
+        let below = self.s.m.bin(c, Bin::Sub, shift, one);
+        let half = self.s.m.bin(c, Bin::LShr, q, below);
+        let half = self.s.m.bin(c, Bin::And, half, one);
+        let low = self.s.m.bin(c, Bin::Shl, one, below);
+        let low = self.s.m.bin(c, Bin::Sub, low, one);
+        let low = self.s.m.bin(c, Bin::And, q, low);
+        let rest = self.s.m.bin(c, Bin::Or, low, rem);
+        let sticky = self.s.m.cmp(c, pred::NE, rest, zero);
+        let odd = self.s.m.bin(c, Bin::And, mant, one);
+        let tie = self.s.m.select(c, sticky, one, odd);
+        let up = self.s.m.bin(c, Bin::And, half, tie);
+        let mant = self.s.m.bin(c, Bin::Add, mant, up);
+        let k24 = k(self, 24);
+        let carry = self.s.m.bin(c, Bin::LShr, mant, k24);
+        let mant = self.s.m.bin(c, Bin::LShr, mant, carry);
+        let e = self.s.m.bin(c, Bin::Add, bias, shift);
+        let e = self.s.m.bin(c, Bin::Add, e, carry);
+        let k23 = k(self, 23);
+        let e = self.s.m.bin(c, Bin::Shl, e, k23);
+        let fraction = k(self, 0x7F_FFFF);
+        let m = self.s.m.bin(c, Bin::And, mant, fraction);
+        let bits = self.s.m.bin(c, Bin::Or, e, m);
+        let is_zero = self.s.m.cmp(c, pred::EQ, a, zero);
+        self.s.m.select(c, is_zero, zero, bits)
     }
 
     /// The byte offset a buffer descriptor built around a root descriptor adds
