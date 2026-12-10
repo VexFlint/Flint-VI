@@ -351,17 +351,18 @@ EOF
 
 TAIL_PID=""
 cleanup() {
-  larp_inhibit_idle_stop
+  larp_inhibit_idle_stop 2>/dev/null || true
   if [[ -n "$TAIL_PID" ]]; then
-    kill "$TAIL_PID" 2>/dev/null || true
+    kill -TERM "$TAIL_PID" 2>/dev/null || true
     wait "$TAIL_PID" 2>/dev/null || true
+    TAIL_PID=""
   fi
   rm -f "$BATCH_FILE"
 }
-trap cleanup EXIT
+trap cleanup EXIT INT TERM
 
 if [[ "$NO_TAIL" -eq 0 ]]; then
-  tail -n +1 -f "$LARP_LINUX_LOG" &
+  tail -n +1 -f "$LARP_LINUX_LOG" 2>/dev/null &
   TAIL_PID=$!
 fi
 
@@ -389,7 +390,7 @@ UMU_RC=$?
 set -e
 
 sleep 0.2
-LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX_LOG" | tail -n 1 | tr -d '\r')"
+LARP_RC="$(awk '/^\[larp exited with code [-0-9]+\]/ { sub(/^\[larp exited with code /, ""); sub(/\].*$/, ""); gsub(/\r/, ""); rc=$0 } END { print rc }' "$LARP_LINUX_LOG" 2>/dev/null || true)"
 
 # A run that ended before its first frame (#4000): say what is known and which
 # Proton to try, whatever the exit status was.
