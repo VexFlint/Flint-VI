@@ -28,10 +28,38 @@ Options:
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
+  --hd, --HD               Run at 1920x1080 (Full HD)
+  --2k, --2K               Run at 2560x1440 (auto-uses gamescope if screen is smaller)
+  --4k, --4K               Run at 3840x2160 (auto-uses gamescope if screen is smaller)
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
 EOF
+}
+
+larp_detect_display_res() {
+  local res=""
+  if command -v kscreen-doctor >/dev/null 2>&1; then
+    res="$(kscreen-doctor -o 2>/dev/null | sed 's/\x1b\[[0-9;]*m//g' | awk '/Geometry:/ { print $NF; exit }')"
+  fi
+  if [[ -z "$res" ]] && command -v xrandr >/dev/null 2>&1; then
+    res="$(xrandr --current 2>/dev/null | awk '/\*/ { print $1; exit }')"
+  fi
+  if [[ -z "$res" ]]; then
+    local f
+    for f in /sys/class/drm/card*-*/status; do
+      [[ -f "$f" ]] || continue
+      if [[ "$(cat "$f" 2>/dev/null)" == "connected" ]]; then
+        res="$(head -n 1 "${f%/status}/modes" 2>/dev/null || true)"
+        [[ "$res" =~ ^[0-9]+x[0-9]+$ ]] && break
+      fi
+    done
+  fi
+  if [[ "$res" =~ ^[0-9]+x[0-9]+$ ]]; then
+    printf '%s\n' "$res"
+  else
+    printf '1920x1080\n'
+  fi
 }
 
 ORIG_ARGS=("$@")
@@ -60,6 +88,18 @@ while [[ $# -gt 0 ]]; do
       fi
       export LARP_LINUX_GPU="$2"
       shift 2
+      ;;
+    --hd|--HD)
+      export LARP_RESOLUTION="1920x1080"
+      shift
+      ;;
+    --2k|--2K)
+      export LARP_RESOLUTION="2560x1440"
+      shift
+      ;;
+    --4k|--4K)
+      export LARP_RESOLUTION="3840x2160"
+      shift
       ;;
     --no-tail)
       NO_TAIL=1
@@ -100,6 +140,22 @@ case "$PROFILE" in
     exit 1
     ;;
 esac
+
+if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
+  && [[ "${LARP_RESOLUTION:-}" =~ ^([0-9]+)x([0-9]+)$ ]] \
+  && command -v gamescope >/dev/null 2>&1; then
+  TARGET_W="${BASH_REMATCH[1]}"
+  TARGET_H="${BASH_REMATCH[2]}"
+  DISPLAY_RES="$(larp_detect_display_res)"
+  DISPLAY_W="${DISPLAY_RES%x*}"
+  DISPLAY_H="${DISPLAY_RES#*x}"
+  if [[ "${LARP_LINUX_GAMESCOPE:-auto}" == "1" || "$TARGET_W" -gt "$DISPLAY_W" || "$TARGET_H" -gt "$DISPLAY_H" ]]; then
+    printf 'Flint-VI: virtual %sx%s -> display %sx%s via gamescope\n' "$TARGET_W" "$TARGET_H" "$DISPLAY_W" "$DISPLAY_H"
+    export _LARP_IN_GAMESCOPE=1
+    exec gamescope -w "$TARGET_W" -h "$TARGET_H" -W "$DISPLAY_W" -H "$DISPLAY_H" -f -- "$SCRIPT_PATH" "${ORIG_ARGS[@]}" \
+      2> >(grep -vE '^(XIO:|\(EE\) failed to read Wayland|\[gamescope|\[Gamescope|WARNING: radv|ATTENTION:|> Warning:|Errors from xkbcomp|The XKEYBOARD|      after [0-9]+ requests|  wl_surface|warning: queue 0x|No CAP_SYS_NICE|Performance will be affected)' >&2)
+  fi
+fi
 
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
   "$SCRIPT_DIR/setup.sh"
@@ -315,6 +371,7 @@ LARP_UPSCALER_SCALE:          ${LARP_UPSCALER_SCALE:-}
 LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
+LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
