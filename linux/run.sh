@@ -150,10 +150,13 @@ if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1
   DISPLAY_W="${DISPLAY_RES%x*}"
   DISPLAY_H="${DISPLAY_RES#*x}"
   if [[ "${LARP_LINUX_GAMESCOPE:-auto}" == "1" || "$TARGET_W" -gt "$DISPLAY_W" || "$TARGET_H" -gt "$DISPLAY_H" ]]; then
+    if [[ "$TARGET_W" -eq 2560 && "$TARGET_H" -eq 1440 && "$DISPLAY_W" -eq 1920 && "$DISPLAY_H" -eq 1080 ]]; then
+      printf 'note: 2560x1440 on a 1920x1080 display uses non-integer scaling; --4k (exact 2:1 supersampling) or --hd gives sharper HUD/text.\n' >&2
+    fi
     printf 'Flint-VI: virtual %sx%s -> display %sx%s via gamescope\n' "$TARGET_W" "$TARGET_H" "$DISPLAY_W" "$DISPLAY_H"
     export _LARP_IN_GAMESCOPE=1
     exec gamescope -w "$TARGET_W" -h "$TARGET_H" -W "$DISPLAY_W" -H "$DISPLAY_H" -f -- "$SCRIPT_PATH" "${ORIG_ARGS[@]}" \
-      2> >(grep -vE '^(XIO:|\(EE\) failed to read Wayland|\[gamescope|\[Gamescope|WARNING: radv|ATTENTION:|> Warning:|Errors from xkbcomp|The XKEYBOARD|      after [0-9]+ requests|  wl_surface|warning: queue 0x|No CAP_SYS_NICE|Performance will be affected)' >&2)
+      2> >(grep -vE '^(XIO:|\(EE\) failed to read Wayland|\[gamescope\] \[(Info|Warn)\]|\[gamescope\] \[Error\].*Failed to bind socket @/tmp/\.X11-unix/X0|\[gamescopereaper\] \[Info\]|\[Gamescope WSI\]|WARNING: radv|ATTENTION:|> Warning:|Errors from xkbcomp|The XKEYBOARD|      after [0-9]+ requests|  wl_surface|warning: queue 0x|No CAP_SYS_NICE|Performance will be affected)' >&2)
   fi
 fi
 
@@ -293,7 +296,6 @@ case "$GPU_VENDOR" in
       export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
         export LARP_FRAME_GENERATOR="${LARP_FRAME_GENERATOR:-dlss}"
         dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll")
       fi
