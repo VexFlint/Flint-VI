@@ -33,6 +33,7 @@ mod hostmem;
 mod poolheap;
 mod ownedslab;
 pub mod heapfeed;
+mod heapscatter;
 /// What ends the host's render passes, counted.
 #[cfg(feature = "diagnostics")]
 mod passes;
@@ -54,14 +55,16 @@ pub mod dlssfg;
 /// The programs of the title's depth of field, listed; nothing acts on them yet.
 pub mod dof;
 pub mod mfg;
+mod mip_bias;
 pub mod slfg;
+pub mod xefg;
 pub mod ffx;
 pub mod fsr;
 mod fsrfg;
+pub(crate) mod fsrfg_sc;
 mod mvfg;
 pub mod capture;
 pub mod console;
-pub mod antilag;
 pub mod copyback;
 #[cfg(feature = "diagnostics")]
 mod constcheck;
@@ -77,6 +80,7 @@ pub mod descriptor;
 pub mod device;
 mod draw;
 mod perf_flags;
+pub use perf_flags::opt_fence_wait;
 pub mod dxgi;
 pub mod fence;
 pub mod frame;
@@ -86,7 +90,6 @@ mod fillclose;
 mod formatviews;
 mod halves;
 pub mod hdr;
-pub mod hwinfo;
 pub(crate) mod hudless;
 mod host;
 pub mod nvapi;
@@ -102,6 +105,7 @@ mod primitive;
 pub mod query;
 pub mod queue;
 mod queues;
+mod record_stats;
 pub mod reflex;
 pub mod regions;
 mod residency;
@@ -226,3 +230,5 @@ pub fn host_is_uma() -> bool {
 }
 
 pub mod hud_layout;
+mod hud_plane;
+mod world_marker;

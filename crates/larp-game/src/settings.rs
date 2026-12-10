@@ -33,8 +33,6 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
-    /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
-    AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -79,9 +77,6 @@ pub enum Target {
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
-    /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
-    /// 1 on.
-    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -108,7 +103,6 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
-            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -117,7 +111,6 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
-            Target::WeatherFix => Some("off"),
         }
     }
 
@@ -128,7 +121,6 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
-            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -140,7 +132,6 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
-            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -429,7 +420,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Experimental radar placement on native ultrawide output.",
+        about: "Where the HUD sits on native ultrawide output: centered or at the screen edges. With the ultrawide HUD off it moves only the radar.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -439,7 +430,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "Experimental radar size, anchored at the bottom left.",
+        about: "HUD size on native ultrawide output. With the ultrawide HUD off it sizes only the radar, anchored at the bottom left.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -533,7 +524,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame generator",
         about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -546,16 +537,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
-    },
-    Setting {
-        key: "antilag2",
-        page: Page::Picture,
-        label: "AMD Anti-Lag 2",
-        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
-        target: Target::AntiLag2,
-        choices: &[c("off", 0.0), c("on", 1.0)],
-        when: When::Now,
-        env: Some("LARP_ANTILAG2"),
     },
     Setting {
         key: "texture_detail",
@@ -620,16 +601,6 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: None,
-    },
-    Setting {
-        key: "weather_fix",
-        page: Page::Picture,
-        label: "Weather fix",
-        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
-        target: Target::WeatherFix,
-        choices: SWITCH,
-        when: When::Start("the hook is placed once, before the title starts"),
-        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",
@@ -776,7 +747,12 @@ pub const SETTINGS: &[Setting] = &[
     untested("people_props_texture_limit", "People props texture limit", "Highest texture quality of people's props.", 0x580, Kind::I32, QUALITY, When::Now),
     untested("pom_quality", "Parallax occlusion quality", "Quality of parallax occlusion mapping.", 0x584, Kind::I32, QUALITY, When::Now),
     untested("rt_directional_shadows", "Ray-traced sun shadows", "Ray-traced shadows of the sun.", 0x588, Kind::I32, QUALITY, When::Now),
-    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Now),
+    // Not When::Now: the title's set takes the field (it is not on the
+    // title's restart list, so no frame reset is asked for), but the
+    // picture keeps the old level until the renderer's resources are
+    // made again. Seen on an RTX 5080: ultra set in the menu left the
+    // shadows as they were, ultra from the start drew them blocky.
+    untested("rt_local_shadows", "Ray-traced local shadows", "Ray-traced shadows of local lights.", 0x58c, Kind::I32, QUALITY, When::Start("the title takes the value while it runs, but draws with it only once its renderer's resources are made again")),
     untested("rt_lod_light_shadows", "Ray-traced distant lights", "Ray-traced shadows of distant lights.", 0x590, Kind::Bool, SWITCH, When::Now),
     untested("rt_dynamic_shadows", "Ray-traced moving shadows", "Ray-traced shadows of moving objects.", 0x591, Kind::Bool, SWITCH, When::Now),
     untested("shadow_alpha_shadow_quality", "See-through shadow quality", "Quality of shadows of see-through surfaces.", 0x59c, Kind::I32, QUALITY, When::Now),
@@ -867,19 +843,16 @@ mod picture_effect_tests {
 }
 
 #[cfg(test)]
-mod weather_fix_tests {
-    use super::{SETTINGS, Target, When};
+mod when_tests {
+    use super::{SETTINGS, When};
 
     #[test]
-    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
-        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
-        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("LARP_WEATHER_FIX")));
-        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
-        // The hook is placed before the title runs, or not at all.
-        assert!(matches!(s.when, When::Start(_)));
-        // The layer's own: nothing of it goes into the title's settings block.
-        assert!(!s.target.in_block());
-        assert!(s.target.layer_default().is_some());
+    fn ray_traced_local_shadows_do_not_claim_to_take_effect_at_once() {
+        // A change made in the menu did not reach the picture until a
+        // restart (or another row's frame reset), so the menu must not
+        // say "at once" for it.
+        let s = SETTINGS.iter().find(|s| s.key == "rt_local_shadows").expect("the option is there");
+        assert!(matches!(s.when, When::Start(_)), "{:?}", s.when);
     }
 }
 

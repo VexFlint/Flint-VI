@@ -142,6 +142,14 @@ pub(super) fn generation() -> (u32, &'static str, bool, bool) {
         let n = crate::slfg::shown_per_frame();
         return if n > 1 { (n, "DLSS", false, true) } else { (0, "", false, true) };
     }
+    if crate::xefg::live() {
+        let n = crate::xefg::shown_per_frame();
+        return if n > 1 { (n, "XeFG", false, true) } else { (0, "", false, true) };
+    }
+    if crate::fsrfg_sc::live() {
+        let n = crate::fsrfg_sc::shown_per_frame();
+        return if n > 1 { (n, "FSR", true, true) } else { (0, "", true, true) };
+    }
     match crate::dlssfg::running() {
         Some(g) => (
             crate::dlssfg::generated_each() + 1,
@@ -377,6 +385,7 @@ mod sampler {
             Pool::Bind => [80, 214, 214],
             Pool::FrameGen => [244, 124, 206],
             Pool::Sharpen => [140, 232, 176],
+            Pool::HudLayers => [236, 236, 236],
             Pool::Upload => [168, 196, 92],
             Pool::ReadBack => [204, 164, 126],
             Pool::Diagnostics => [164, 164, 196],

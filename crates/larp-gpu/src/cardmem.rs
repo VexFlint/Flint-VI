@@ -82,6 +82,7 @@ pub(crate) fn class(pool: Pool) -> Class {
         | Pool::RayTracing
         | Pool::FrameGen
         | Pool::Sharpen
+        | Pool::HudLayers
         | Pool::Upload
         | Pool::ReadBack
         | Pool::Diagnostics
@@ -100,6 +101,12 @@ pub fn ask(budget: Option<u64>) {
     if let Some(b) = budget {
         tracing::info!("card memory: budget {} MB (--card-budget); the lower of it and the system's holds", b >> 20);
     }
+}
+
+/// The launch's `--card-budget` override, if any.
+pub(crate) fn asked() -> Option<u64> {
+    let b = ASKED.load(Relaxed);
+    (b != 0).then_some(b)
 }
 
 /// The card's memory as the layer goes by it, in bytes.
@@ -186,6 +193,12 @@ pub(crate) fn figures() -> Option<Figures> {
     look().0
 }
 
+/// Last available sample for logging. Calling look here could refresh the
+/// budget and reset the allocation counters just to produce a report.
+pub(crate) fn last_figures() -> Option<Figures> {
+    LOOK.try_lock().ok()?.figures
+}
+
 /// The texture detail the player asked for (`larp_game` `settings.rs`
 /// `Target::TextureDetail`): how many levels below the title's choice every
 /// streamed texture is asked for, 0 to 2. The title's own band choice is
@@ -247,11 +260,14 @@ pub(crate) fn may_grow(bytes: u64) -> bool {
 /// counted with the use: a load makes many copies between two looks.
 pub(crate) fn may_place(bytes: u64) -> bool {
     let Some(f) = figures() else { return true };
-    let may = f.used + PLACED_SINCE.load(Relaxed) + bytes <= f.budget / 10 * 8;
-    if may {
-        PLACED_SINCE.fetch_add(bytes, Relaxed);
-    }
-    may
+    reserve_placement(&PLACED_SINCE, f.used, f.budget / 10 * 8, bytes)
+}
+
+fn reserve_placement(placed: &AtomicU64, used: u64, limit: u64, bytes: u64) -> bool {
+    placed.fetch_update(Relaxed, Relaxed, |current| {
+        let next = current.checked_add(bytes)?;
+        (next <= limit.checked_sub(used)?).then_some(next)
+    }).is_ok()
 }
 
 /// Whether the host copies of the title's alias pool share memory as the
@@ -339,7 +355,7 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
         format!(
             "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
-            mb(crate::texheap::BLOCK),
+            mb(crate::texheap::base_block()),
             mb(all.saturating_sub(pooled))
         )
     });
@@ -363,4 +379,27 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
         c[PLACED_SMALL],
         mb(c[PLACED_SMALL_SAVED]),
     )
+}
+
+#[cfg(test)]
+mod placement_budget_tests {
+    use super::*;
+
+    #[test]
+    fn only_one_racing_request_can_take_the_last_bytes() {
+        let placed = AtomicU64::new(0);
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|s| {
+            let workers: Vec<_> = (0..8).map(|_| s.spawn(|| {
+                barrier.wait();
+                reserve_placement(&placed, 16, 24, 8)
+            })).collect();
+            workers.into_iter().map(|w| usize::from(w.join().unwrap())).sum::<usize>()
+        });
+        assert_eq!(winners, 1);
+        assert_eq!(placed.load(Relaxed), 8);
+        assert!(!reserve_placement(&placed, 25, 24, 0));
+        assert!(!reserve_placement(&placed, 0, u64::MAX, u64::MAX));
+        assert_eq!(placed.load(Relaxed), 8);
+    }
 }

@@ -535,13 +535,36 @@ unsafe impl Send for Op {}
 
 static OPS: Mutex<Vec<Op>> = Mutex::new(Vec::new());
 
+static OPS_NONEMPTY: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
 fn queue(ops: impl IntoIterator<Item = Op>) {
-    OPS.lock().unwrap_or_else(|e| e.into_inner()).extend(ops);
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    let before = queued.len();
+    queued.extend(ops);
+    if queued.len() > before {
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+    }
 }
 
 /// What waits for the submission about to start, in order.
 pub(crate) fn take() -> Vec<Op> {
+    if !OPS_NONEMPTY.swap(false, std::sync::atomic::Ordering::AcqRel) {
+        return Vec::new();
+    }
     std::mem::take(&mut *OPS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// Prepends unprocessed ops back to the front of `OPS` in their original FIFO
+/// order when `Host::mips_send` defers the rest of a streaming burst to the
+/// next frame.
+pub(crate) fn put_back(mut rest: Vec<Op>) {
+    if rest.is_empty() {
+        return;
+    }
+    let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
+    rest.append(&mut *queued);
+    *queued = rest;
+    OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
 }
 
 /// The record of `handle`, or the premise its use breaks: not of a
@@ -1338,7 +1361,11 @@ fn detile(
         return d;
     };
     let mut copies = Vec::with_capacity(parts.len());
+    // Reuse per-slice scratch vectors for the whole read.
+    let mut these = Vec::new();
+    let mut detile_parts = Vec::new();
     let slices: BTreeSet<u32> = parts.iter().map(|p| p.1).collect();
+
     for slice in slices {
         // (The title's slice in the layout as it is; the one slice of a
         // relocated one.)
@@ -1351,12 +1378,12 @@ fn detile(
             relocated_layout = relocated(layout, slice, offset, len, &pieces, shift);
             (&relocated_layout, 0)
         };
-        let these: Vec<&(u32, u32, u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT, u32, u64)> =
-            parts.iter().filter(|p| p.1 == slice).collect();
-        let detile_parts: Vec<crate::texture::Part> = these
-            .iter()
-            .map(|&&(mip, _, _, footprint, rows, _)| crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows })
-            .collect();
+        these.clear();
+        these.extend(parts.iter().filter(|p| p.1 == slice));
+        detile_parts.clear();
+        detile_parts.extend(these.iter().map(|&&(mip, _, _, footprint, rows, _)| {
+            crate::texture::Part { mip: mip - shift, slice: in_layout, footprint, rows }
+        }));
         if !crate::texture::detile_into(r, bytes, data, &detile_parts) {
             add(NOT_DETILED, 1);
             continue;
@@ -1385,6 +1412,10 @@ fn detile(
         }
     }
     if !copies.is_empty() {
+        // Pre-create the host D3D12 placed texture on this background
+        // streaming/detile thread (unlocked) so `Host::mips_send` on the GPU
+        // submit thread never stalls on `CreatePlacedResource` / `CreateHeap`.
+        let _ = hosted.texture(crate::texevents::Maker::Thread);
         d.upload = Some(Op::Upload { into: hosted.clone(), buffer, copies });
         d.base = data.wrapping_sub(at as usize).cast_const();
     }
@@ -1527,12 +1558,91 @@ fn complete(store: &mut Store, handle: u64, r: &mut Record, c: Change) {
 /// behind the handle's entry until the drain that takes these ops has
 /// sent them (`crate::texevents::handle_shows`, `handle_sent`): that drain
 /// finds it waiting, as the registry has it before the ops are queued.
+/// Sends a `Hosted` texture whose D3D12 resource has not yet been created
+/// (`Op::Copy` / `Op::Shows` without a prior `Op::Upload`) to a single
+/// background worker so `Host::mips_send` on the submit thread hits the
+/// `OnceLock` cache instead of stalling on `CreatePlacedResource`.
+fn prewarm_texture(hosted: Arc<Hosted>) {
+    if crate::host::async_mips_record() || hosted.made().is_some() {
+        return;
+    }
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<Arc<Hosted>>> =
+        std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Arc<Hosted>>(256);
+        let _ = std::thread::Builder::new()
+            .name("larp-mips-make".into())
+            .spawn(move || {
+                while let Ok(h) = rx.recv() {
+                    let _ = h.texture(crate::texevents::Maker::Thread);
+                }
+            });
+        tx
+    });
+    let _ = tx.try_send(hosted);
+}
+
+/// Drops evicted `Stored` mip textures on a background reaper thread so
+/// `ID3D12Resource::Release` / vkd3d-proton `vkDestroyImage` never stalls the
+/// GPU submit thread or holds the `MIPS` lock.
+fn reap_stored(evicted: Vec<Stored>) {
+    if evicted.is_empty() {
+        return;
+    }
+    static TX: std::sync::OnceLock<std::sync::mpsc::SyncSender<Vec<Stored>>> =
+        std::sync::OnceLock::new();
+    let tx = TX.get_or_init(|| {
+        let (tx, rx) = std::sync::mpsc::sync_channel::<Vec<Stored>>(64);
+        let _ = std::thread::Builder::new()
+            .name("larp-mips-reaper".into())
+            .spawn(move || {
+                while let Ok(batch) = rx.recv() {
+                    drop(batch);
+                }
+            });
+        tx
+    });
+    if let Err(std::sync::mpsc::TrySendError::Full(batch) | std::sync::mpsc::TrySendError::Disconnected(batch)) =
+        tx.try_send(evicted)
+    {
+        drop(batch);
+    }
+}
+
+static OPS_WAKE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Wakes the background `larp-mips-record` thread when new mip ops are queued.
+pub(crate) fn notify_ops() {
+    let (lock, cv) = &OPS_WAKE;
+    if let Ok(mut ready) = lock.lock() {
+        *ready = true;
+        cv.notify_one();
+    }
+}
+
+/// Blocks until new mip ops are queued in `OPS` (used by `larp-mips-record`).
+pub(crate) fn wait_for_ops() {
+    let (lock, cv) = &OPS_WAKE;
+    let mut ready = lock.lock().unwrap_or_else(|e| e.into_inner());
+    while !*ready && !OPS_NONEMPTY.load(std::sync::atomic::Ordering::Acquire) {
+        ready = cv.wait(ready).unwrap_or_else(|e| e.into_inner());
+    }
+    *ready = false;
+}
+
 fn exchange(handle: u64, r: &Record, first: u32, shape: Arc<Shape>, hosted: Arc<Hosted>, mut ops: Vec<Op>) {
+    prewarm_texture(hosted.clone());
     ops.push(Op::Shows { handle, hosted: hosted.clone() });
     add(EXCHANGED, 1);
     let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
     crate::texevents::handle_shows(handle, r.key, first, shape, hosted);
     queued.extend(ops);
+    if !queued.is_empty() {
+        OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+        drop(queued);
+        notify_ops();
+    }
 }
 
 /// A plain image of a texture's level ([`cpu_image`]: level 0;
@@ -1673,7 +1783,9 @@ impl Store {
         self.kept.insert(self.tick, name);
         self.kept_bytes += bytes;
         add(KEPT_ENTERED, 1);
-        self.trim();
+        let mut evicted = Vec::new();
+        self.trim(&mut evicted);
+        reap_stored(evicted);
     }
 
     /// Drops kept textures, least recently kept first, until the host
@@ -1682,13 +1794,13 @@ impl Store {
     /// not have gone yet count as free). With no budget reported, nothing
     /// is kept. The card is queried once a frame. The ceiling is enforced
     /// at every keep because a frame can release tens of textures.
-    fn trim(&mut self) {
+    fn trim(&mut self, evicted: &mut Vec<Stored>) {
         if self.kept.is_empty() {
             return;
         }
         let frame = crate::frame::current();
         if self.looked == Some(frame) {
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         }
         self.looked = Some(frame);
@@ -1700,11 +1812,11 @@ impl Store {
                     .into()
             });
             self.limit = kept_limit(None, kept_cap());
-            self.trim_to_limit(frame);
+            self.trim_to_limit(frame, evicted);
             return;
         };
         self.limit = kept_limit(Some(f.target()), kept_cap());
-        self.trim_to_limit(frame);
+        self.trim_to_limit(frame, evicted);
         let going: u64 = self.going.iter().map(|g| g.2).sum();
         let asked = f.used.saturating_add(f.reserve()).saturating_sub(f.target());
         if asked == 0 {
@@ -1713,14 +1825,14 @@ impl Store {
         let Some([heaps, taken]) = crate::texheap::bytes() else { return };
         let mut free = heaps.saturating_sub(taken) + going;
         while free < asked {
-            let Some(bytes) = self.drop_oldest(frame) else { break };
+            let Some(bytes) = self.drop_oldest(frame, evicted) else { break };
             free += bytes;
         }
     }
 
-    fn trim_to_limit(&mut self, frame: u64) {
+    fn trim_to_limit(&mut self, frame: u64, evicted: &mut Vec<Stored>) {
         while self.limit == 0 || self.kept_bytes > self.limit {
-            if self.drop_oldest(frame).is_none() {
+            if self.drop_oldest(frame, evicted).is_none() {
                 break;
             }
         }
@@ -1728,16 +1840,18 @@ impl Store {
 
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
-    fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
+    fn drop_oldest(&mut self, frame: u64, evicted: &mut Vec<Stored>) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
         let s = self.by_name.remove(&name)?;
-        self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
-        self.going.push_back((crate::host::started(), frame, s.bytes));
+        let bytes = s.bytes;
+        self.kept_bytes = self.kept_bytes.saturating_sub(bytes);
+        self.going.push_back((crate::host::started(), frame, bytes));
         add(DROPPED, 1);
-        add(DROPPED_BYTES, s.bytes);
+        add(DROPPED_BYTES, bytes);
         crate::cardmem::add(crate::cardmem::KEPT_DROPPED, 1);
-        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, s.bytes);
-        Some(s.bytes)
+        crate::cardmem::add(crate::cardmem::KEPT_DROPPED_BYTES, bytes);
+        evicted.push(s);
+        Some(bytes)
     }
 }
 
@@ -1811,7 +1925,25 @@ pub(crate) fn kept_bytes() -> u64 {
 /// The store's look at the card's memory once a submission
 /// (`Host::mips_send`).
 pub(crate) fn submission() {
-    with_mips(|m| m.store.trim());
+    static LAST_TRIM_FRAME: AtomicU64 = AtomicU64::new(u64::MAX);
+    let frame = crate::frame::current();
+    if LAST_TRIM_FRAME.load(std::sync::atomic::Ordering::Relaxed) == frame {
+        return;
+    }
+    // Non-blocking try_lock: if a background texture-streaming thread holds
+    // `MIPS`, defer the once-per-frame trim to the next submission instead of
+    // stalling the GPU submit thread for several milliseconds.
+    let mut evicted = Vec::new();
+    {
+        let Ok(mut guard) = MIPS.try_lock() else {
+            return;
+        };
+        if let Some(m) = guard.as_mut() {
+            m.store.trim(&mut evicted);
+        }
+    }
+    LAST_TRIM_FRAME.store(frame, std::sync::atomic::Ordering::Relaxed);
+    reap_stored(evicted);
 }
 
 /// Diagnostics builds with `LARP_KEPT_CHECK=1` (read once): a change
@@ -1905,13 +2037,15 @@ struct Loading {
 /// A loaded handle's upload memory, kept until its upload is on the queue.
 struct Unsent {
     /// Keeps the memory mapped.
-    _buffer: ID3D12Resource,
+    buffer: ID3D12Resource,
     /// The mapping's start: the footprints' offsets are from there.
     base: *const u8,
     copies: Vec<(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
 }
-// SAFETY: the mapping of a live upload buffer the card only reads; it is
-// read under the handles' lock.
+// SAFETY: the mapping of a live upload buffer the card only reads, written
+// whole before the handle is handed out: a buffer of its own or a cut of an
+// arena that is only appended to, so its bytes do not change after that. It
+// is read after the handles' lock is let go ([`level_image`]).
 unsafe impl Send for Unsent {}
 
 thread_local! {
@@ -1989,7 +2123,7 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             if let Some(Op::Upload { buffer, copies, .. }) = &d.upload
                 && let Some(loading) = record.loaded.as_mut()
             {
-                loading.unsent = Some(Unsent { _buffer: buffer.clone(), base: d.base, copies: copies.clone() });
+                loading.unsent = Some(Unsent { buffer: buffer.clone(), base: d.base, copies: copies.clone() });
             }
             ops.extend(d.upload);
             ops.push(Op::Shows { handle: 0, hosted: hosted.clone() });
@@ -2016,6 +2150,9 @@ pub fn hand_out_loaded(l: &Loaded) -> u64 {
             let mut queued = OPS.lock().unwrap_or_else(|e| e.into_inner());
             crate::texevents::handle_shows(handle, key, 0, shape.clone(), hosted.clone());
             queued.extend(ops);
+            if !queued.is_empty() {
+                OPS_NONEMPTY.store(true, std::sync::atomic::Ordering::Release);
+            }
         }
         handle
     });
@@ -2278,7 +2415,7 @@ pub(crate) fn sent(handle: u64) {
 pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
     let _zone = larp_tracy::zone!("mips: a loaded level's image");
     enum Got {
-        Image(CpuImage),
+        Upload(ID3D12Resource, *const u8, Plan),
         Card(Arc<Hosted>, Plan),
     }
     let got = with_mips(|m| {
@@ -2304,28 +2441,19 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it has no texture"));
             return None;
         };
-        let Some(plan) = plan(&shape, &hosted, level) else {
+        let Some(mut plan) = plan(&shape, &hosted, level) else {
             premise(NOT_READ, || format!("level {level} of loaded handle {handle:#x} asked for: it does not hold it"));
             return None;
         };
         match &l.unsent {
             Some(u) => {
-                // Each piece where the detiling put it.
-                let mut at = Vec::with_capacity(plan.parts.len());
-                for &(sub, _) in &plan.parts {
-                    let Some(&(_, f)) = u.copies.iter().find(|c| c.0 == sub) else {
-                        premise(NOT_READ, || {
-                            format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
-                        });
-                        return None;
-                    };
-                    at.push((sub, f));
+                if let Err(sub) = upload_footprints(&mut plan.parts, &u.copies) {
+                    premise(NOT_READ, || {
+                        format!("level {level} of loaded handle {handle:#x} asked for: subresource {sub} was not detiled")
+                    });
+                    return None;
                 }
-                // SAFETY: the upload memory's mapping holds each footprint
-                // (the buffer is kept under the lock held here).
-                let bytes = unsafe { tight(u.base, &at, plan.rows, plan.row_bytes) };
-                add(IMAGES_UPLOAD, 1);
-                Some(Got::Image(plan.image(bytes)))
+                Some(Got::Upload(u.buffer.clone(), u.base, plan))
             }
             None if l.sent => Some(Got::Card(hosted, plan)),
             None => {
@@ -2335,7 +2463,18 @@ pub fn level_image(handle: u64, level: u32) -> Option<CpuImage> {
         }
     })?;
     let (hosted, plan) = match got {
-        Got::Image(image) => return Some(image),
+        Got::Upload(buffer, base, plan) => {
+            // SAFETY: the buffer's clone keeps the mapping alive with no
+            // lock held, also if the drain sends the upload or the handle is
+            // released meanwhile; the footprints name bytes of the cut that
+            // do not change (`Unsent`). Read with the lock let go: the
+            // mapping is upload memory, slow to read, and every other
+            // handle's lookup would wait for it.
+            let bytes = unsafe { tight(base, &plan.parts, plan.rows, plan.row_bytes) };
+            drop(buffer);
+            add(IMAGES_UPLOAD, 1);
+            return Some(plan.image(bytes));
+        }
         Got::Card(hosted, plan) => (hosted, plan),
     };
     let began = std::time::Instant::now();
@@ -2475,6 +2614,18 @@ fn plan(shape: &Shape, hosted: &Hosted, level: u32) -> Option<Plan> {
     })
 }
 
+/// The detiling's footprints (`copies`) in place of the pieces' of `parts`,
+/// in the order of `parts`; `Err` with a subresource not detiled.
+fn upload_footprints(
+    parts: &mut [(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+    copies: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)],
+) -> Result<(), u32> {
+    for (sub, footprint) in parts {
+        *footprint = copies.iter().find(|c| c.0 == *sub).ok_or(*sub)?.1;
+    }
+    Ok(())
+}
+
 /// The pieces `parts` (footprints from `base`) as one plain image: per
 /// piece, per depth slice, `rows` rows of `row_bytes`.
 ///
@@ -2492,6 +2643,28 @@ unsafe fn tight(base: *const u8, parts: &[(u32, D3D12_PLACED_SUBRESOURCE_FOOTPRI
         }
     }
     out
+}
+
+#[cfg(test)]
+mod upload_image_tests {
+    use super::*;
+
+    #[test]
+    fn unsent_image_uses_upload_footprints_in_level_order() {
+        let footprint = |offset, pitch| D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
+            Offset: offset,
+            Footprint: D3D12_SUBRESOURCE_FOOTPRINT { RowPitch: pitch, Depth: 1, ..Default::default() },
+        };
+        let mut level = [(2, footprint(0, 2)), (6, footprint(4, 2))];
+        let copies = [(6, footprint(0, 3)), (2, footprint(8, 4))];
+        upload_footprints(&mut level, &copies).unwrap();
+
+        let mapped = [21, 22, 0, 23, 24, 0, 0, 0, 11, 12, 0, 0, 13, 14];
+        // SAFETY: both remapped footprints are within `mapped`.
+        let image = unsafe { tight(mapped.as_ptr(), &level, 2, 2) };
+        assert_eq!(image, [11, 12, 13, 14, 21, 22, 23, 24]);
+        assert_eq!(upload_footprints(&mut level, &copies[..1]), Err(2));
+    }
 }
 
 /// At the end of a place on this thread (`crate::streamed::placed`, with

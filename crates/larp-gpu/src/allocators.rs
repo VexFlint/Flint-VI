@@ -21,21 +21,38 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
-/// The kinds of allocator: for direct lists (both host queues run them,
-/// `crate::queues::COMPUTE_TYPE`) and for the copy queue's.
+/// The kinds of allocator: for direct lists, for the copy queue's lists,
+/// and for compute lists when `LARP_ASYNC_COMPUTE=1`
+/// (`crate::queues::compute_type`).
 pub(crate) const DIRECT: usize = 0;
 pub(crate) const COPY: usize = 1;
-const KINDS: [D3D12_COMMAND_LIST_TYPE; 2] = [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY];
+#[allow(dead_code)]
+pub(crate) const COMPUTE: usize = 2;
+const KINDS: [D3D12_COMMAND_LIST_TYPE; 3] =
+    [D3D12_COMMAND_LIST_TYPE_DIRECT, D3D12_COMMAND_LIST_TYPE_COPY, D3D12_COMMAND_LIST_TYPE_COMPUTE];
+
+/// Allocator/list pool kind for host queue `queue` (`crate::queues::GRAPHICS`
+/// or `crate::queues::COMPUTE`): [`COMPUTE`] when `LARP_ASYNC_COMPUTE=1`,
+/// otherwise [`DIRECT`].
+#[allow(dead_code)]
+pub(crate) fn for_queue(queue: usize) -> usize {
+    if queue == crate::queues::COMPUTE && crate::queues::async_compute() {
+        COMPUTE
+    } else {
+        DIRECT
+    }
+}
 
 /// One allocator and what it is used for.
 struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -102,25 +119,101 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
 }
 
 /// Allocators reset, with no list recorded from them, by kind.
-static FREE: Mutex<[Vec<Arc<Pooled>>; 2]> = Mutex::new([Vec::new(), Vec::new()]);
+static FREE: Mutex<[Vec<Arc<Pooled>>; 3]> = Mutex::new([Vec::new(), Vec::new(), Vec::new()]);
 
-/// Resets an allocator no lease and no thread holds and keeps it for reuse.
-/// (Nothing else can reach it: no thread takes it, no list is on it.)
+/// `LARP_ALLOCATOR_FREE_CAP` (and `LARP_RAM_TRIM_FREE=1`): max idle command
+/// allocators kept per kind in `FREE`. Dropping excess idle allocators returns
+/// grown command-buffer IBs (RADV VRAM "named by no pool") instead of retaining
+/// burst allocations forever. Default: `32` under Wine/Proton (`16` with
+/// `LARP_RAM_TRIM_FREE=1`), `64` on native Windows (`0` = unlimited).
+fn free_cap() -> usize {
+    static CAP: OnceLock<usize> = OnceLock::new();
+    *CAP.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_ALLOCATOR_FREE_CAP")
+            && let Ok(n) = v.trim().parse::<usize>()
+        {
+            return n;
+        }
+        let trim = std::env::var("LARP_RAM_TRIM_FREE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if trim {
+            16
+        } else if crate::host::on_wine() {
+            32
+        } else {
+            64
+        }
+    })
+}
+
+/// `LARP_ALLOCATOR_MAX_RESETS`: retire and drop a command allocator after this
+/// many resets so RADV/vkd3d-proton command-buffer IBs cannot grow unbounded in
+/// VRAM over long sessions. Default: `1000` under Wine/Proton (`250` with
+/// `LARP_RAM_TRIM_FREE=1`), `0` (disabled) on native Windows.
+fn max_resets() -> u32 {
+    static MAX: OnceLock<u32> = OnceLock::new();
+    *MAX.get_or_init(|| {
+        if let Ok(v) = std::env::var("LARP_ALLOCATOR_MAX_RESETS")
+            && let Ok(n) = v.trim().parse::<u32>()
+        {
+            return n;
+        }
+        let trim = std::env::var("LARP_RAM_TRIM_FREE")
+            .ok()
+            .is_some_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"));
+        if trim {
+            250
+        } else if crate::host::on_wine() {
+            1000
+        } else {
+            0
+        }
+    })
+}
+
+fn should_retire(resets: u32, max: u32, free_len: usize, cap: usize) -> bool {
+    (max != 0 && resets >= max) || (cap != 0 && free_len >= cap)
+}
+
+/// Resets an allocator no lease and no thread holds and keeps it for reuse, or
+/// retires it once it hits the reset-age limit or idle pool cap so driver IB
+/// memory is reclaimed.
 fn free(pooled: Arc<Pooled>) {
+    let resets = pooled.resets.fetch_add(1, Relaxed) + 1;
+    let max = max_resets();
+    let cap = free_cap();
+    let kind = pooled.kind;
+    if max != 0 && resets >= max {
+        // Retire without resetting: no leases exist and dropping frees the D3D12
+        // command allocator and its driver-backed IB memory.
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
+    // Check idle cap before doing a wasted Reset().
+    if cap != 0 && FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].len() >= cap {
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     // SAFETY: every list recorded from it since its reset gave its lease
     // back: none is recording, and none the card may still run.
     if let Err(e) = unsafe { pooled.allocator.Reset() } {
         crate::host::fail(format_args!("a command allocator did not reset ({e})"));
     }
     COUNTS[RESET].fetch_add(1, Relaxed);
-    let kind = pooled.kind;
-    FREE.lock().unwrap_or_else(|e| e.into_inner())[kind].push(pooled);
+    let mut guard = FREE.lock().unwrap_or_else(|e| e.into_inner());
+    if should_retire(resets, max, guard[kind].len(), cap) {
+        drop(guard);
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
+    guard[kind].push(pooled);
 }
 
 /// A thread's allocators for the frame, by kind.
 struct Taken {
     frame: u64,
-    by_kind: [Vec<Arc<Pooled>>; 2],
+    by_kind: [Vec<Arc<Pooled>>; 3],
 }
 
 fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) {
@@ -148,6 +241,15 @@ mod tests {
         assert_eq!(allocators.as_ptr(), allocation);
         assert_eq!(allocators.capacity(), capacity);
     }
+
+    #[test]
+    fn allocator_retirement_enforces_reset_age_and_idle_cap() {
+        use super::should_retire;
+        assert!(!should_retire(10, 1000, 5, 32));
+        assert!(should_retire(1000, 1000, 0, 32));
+        assert!(should_retire(5, 1000, 32, 32));
+        assert!(!should_retire(5000, 0, 100, 0));
+    }
 }
 
 impl Taken {
@@ -174,7 +276,16 @@ impl Drop for Taken {
 }
 
 thread_local! {
-    static TAKEN: RefCell<Taken> = const { RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new()] }) };
+    static TAKEN: RefCell<Taken> = const {
+        RefCell::new(Taken { frame: 0, by_kind: [Vec::new(), Vec::new(), Vec::new()] })
+    };
+}
+
+/// Releases any command allocators currently held in this thread's `TAKEN`
+/// slot so they can be reset and returned to `FREE` while a background
+/// recorder thread sleeps.
+pub(crate) fn release_thread_allocators() {
+    let _ = TAKEN.try_with(|taken| taken.borrow_mut().let_go());
 }
 
 /// Opens a list on an allocator of `kind` of this thread's (`with` resets a
@@ -240,11 +351,16 @@ fn take(kind: usize, taken: bool) -> windows::core::Result<Arc<Pooled>> {
             let Some(host) = crate::host::host() else {
                 return Err(windows::core::Error::empty());
             };
-            crate::made::at(if kind == COPY { "copy command allocator" } else { "command allocator" }, 0);
+            let label = match kind {
+                COPY => "copy command allocator",
+                COMPUTE => "compute command allocator",
+                _ => "command allocator",
+            };
+            crate::made::at(label, 0);
             // SAFETY: plain object creation.
             let allocator: ID3D12CommandAllocator = unsafe { host.device.CreateCommandAllocator(KINDS[kind]) }?;
             COUNTS[ALIVE].fetch_add(1, Relaxed);
-            Arc::new(Pooled { allocator, kind, state: Mutex::default() })
+            Arc::new(Pooled { allocator, kind, resets: AtomicU32::new(0), state: Mutex::default() })
         }
     };
     lock(&pooled).taken = taken;
@@ -280,11 +396,12 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and allocators retired by cap/age.
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -307,7 +424,7 @@ pub(crate) fn skipped_untouched() {
 /// The report's line, per frame (every build, beside the host objects
 /// made).
 pub(crate) fn log(frames: f64) {
-    let [used, reset, lists, skipped] = [USED, RESET, LISTS, SKIPPED].map(|i| COUNTS[i].swap(0, Relaxed));
+    let [used, reset, lists, skipped, retired] = [USED, RESET, LISTS, SKIPPED, RETIRED].map(|i| COUNTS[i].swap(0, Relaxed));
     let free = FREE.lock().unwrap_or_else(|e| e.into_inner()).iter().map(Vec::len).sum::<usize>();
     #[cfg(feature = "diagnostics")]
     let untouched = format!(
@@ -318,7 +435,7 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {retired} retired; host lists not sent as they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
