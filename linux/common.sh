@@ -591,12 +591,12 @@ larp_has_native_d3dcompiler() {
   fi
   [[ "$size" -ge 1000000 ]]
 }
-# Whether the prefix's user.reg (arg 1) reports Windows 11 to larp.exe (Wine's per-program
+# Whether the prefix's user.reg (arg 1) reports Windows 11 to flint-vi.exe (Wine's per-program
 # AppDefaults "Version"), as linux/run.sh sets it on AMD for FSR frame generation.
 larp_has_win11_appdefault() {
   [[ -f "$1" ]] || return 1
   awk '
-    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+larp\.exe\]/) ; next }
+    /^\[/ { inside = (tolower($0) ~ /^\[software\\+wine\\+appdefaults\\+flint-vi\.exe\]/) ; next }
     inside && tolower($0) ~ /^"version"="win11"/ { found = 1 }
     END { exit found ? 0 : 1 }
   ' "$1"

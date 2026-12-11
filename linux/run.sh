@@ -202,14 +202,19 @@ fi
 GAME_EXE="$(larp_abspath "$GAME_EXE")"
 GAME_DIR="$(dirname "$GAME_EXE")"
 
-LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
-if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
+LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/flint-vi.exe"
+if [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/flint-vi.exe" ]]; then
+  # Release package layout: prebuilt binary beside the linux/ folder.
+  LARP_EXE="$REPO_ROOT/bin/flint-vi.exe"
+elif [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe" ]]; then
+  LARP_EXE="$REPO_ROOT/target/x86_64-pc-windows-msvc/$PROFILE/larp.exe"
+elif [[ ! -f "$LARP_EXE" && -f "$REPO_ROOT/bin/larp.exe" ]]; then
   # Release package layout: prebuilt binary beside the linux/ folder.
   LARP_EXE="$REPO_ROOT/bin/larp.exe"
 fi
 if [[ ! -f "$LARP_EXE" ]]; then
-  printf 'error: larp.exe not found at %s\n' "$LARP_EXE" >&2
-  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/larp.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
+  printf 'error: flint-vi.exe not found at %s\n' "$LARP_EXE" >&2
+  printf 'Build it first with: %s/build.sh%s, or use a release package (bin/flint-vi.exe).\n' "$SCRIPT_DIR" "$([[ "$PROFILE" == "release" ]] || printf ' --%s' "$PROFILE")" >&2
   exit 1
 fi
 
@@ -286,8 +291,12 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
 fi
 
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-# Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
-# RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
+# Flint-VI: at most 5 shader/pipeline workers. With more than 5, the async
+# path stops working (reported by Vex from play on the RX 9070 XT, 2026-12-11;
+# not yet measured here). 5 is below larp's RAM-aware default on every machine
+# it targets, so 16 GB systems stay protected (#456, #755). Set
+# LARP_PRELOAD_THREADS to override (it sets both the menu and in-game count).
+export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-5}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-512}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
@@ -447,13 +456,14 @@ fi
 
 # AMD's FidelityFX frame generation reads the Windows build and does not start on a Windows 10
 # build, which is what a Proton prefix reports ("the context could not be made (FidelityFX 6)").
-# Report Windows 11 to larp.exe only (Wine's per-program setting), once per prefix.
+# Report Windows 11 to flint-vi.exe (and larp.exe) only (Wine's per-program setting), once per prefix.
 # LARP_WIN11=0 leaves the prefix as it is.
 if [[ "$DRY_RUN" -eq 0 && "$GPU_VENDOR" == "amd" && -n "${LARP_FSR_PATH:-}" && "${LARP_WIN11:-1}" != "0" ]]     && ! larp_has_win11_appdefault "$WINEPREFIX/pfx/user.reg"; then
-  printf 'Reporting Windows 11 to larp.exe for FSR frame generation (LARP_WIN11=0 skips this)...
+  printf 'Reporting Windows 11 to flint-vi.exe for FSR frame generation (LARP_WIN11=0 skips this)...
 '
-  if ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1; then
-    printf 'warning: could not set Windows 11 for larp.exe: FSR frame generation may not start.
+  if ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\flint-vi.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1 \
+    || ! umu-run reg add 'HKCU\Software\Wine\AppDefaults\larp.exe' /v Version /t REG_SZ /d win11 /f >/dev/null 2>&1; then
+    printf 'warning: could not set Windows 11 for flint-vi.exe: FSR frame generation may not start.
 ' >&2
   fi
 fi
