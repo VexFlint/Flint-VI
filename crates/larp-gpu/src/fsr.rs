@@ -267,6 +267,36 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
+/// The upscaler version `LARP_FSR_VERSION` asks for (a name or a prefix such
+/// as `4.1` or `3.1.6`), when AMD's runtime offers one; `None` leaves the
+/// runtime's newest.
+fn upscaler_version_override(library: ffx::Library) -> Option<u64> {
+    if library != ffx::Library::Amd {
+        return None;
+    }
+    let requested = std::env::var("LARP_FSR_VERSION").ok()?;
+    let req = requested.trim();
+    if req.is_empty() {
+        return None;
+    }
+    let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+    match crate::fsrfg::newest_matching(req, &offered) {
+        Some((id, name)) => {
+            tracing::info!(requested = req, selected = %name, id, "FSR upscaler: LARP_FSR_VERSION selected provider");
+            Some(id)
+        }
+        None => {
+            let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
+            tracing::warn!(
+                requested = req,
+                offered = %list,
+                "FSR upscaler: LARP_FSR_VERSION matched no offered provider; using runtime default"
+            );
+            None
+        }
+    }
+}
+
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -292,6 +322,19 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
     if version.is_some() {
         backend.header.next = &mut version_desc.header;
+    }
+    // `LARP_FSR_VERSION` (AMD only): the upscaler offered under that name or
+    // prefix, chained after the title's version description.
+    let mut pinned = upscaler_version_override(library).map(|id| ffx::OverrideVersion {
+        header: Header::new(ffx::OVERRIDE_VERSION),
+        version: id,
+    });
+    if let Some(ov) = pinned.as_mut() {
+        if version.is_some() {
+            version_desc.header.next = &mut ov.header;
+        } else {
+            backend.header.next = &mut ov.header;
+        }
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },

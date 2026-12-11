@@ -434,6 +434,7 @@ larp_find_proton() {
     done < <(
       (compgen -G "$root/compatibilitytools.d/GE-Proton*" 2>/dev/null || true) | sort -Vr
       (compgen -G "$root/compatibilitytools.d/proton-cachyos*" 2>/dev/null || true) | sort -Vr
+      (compgen -G "$root/compatibilitytools.d/Proton-CachyOS*" 2>/dev/null || true) | sort -Vr
     )
   done
 

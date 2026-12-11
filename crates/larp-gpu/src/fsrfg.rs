@@ -426,12 +426,7 @@ fn resolve_fg_version_override(
         return None;
     }
     let req = requested.map(str::trim).filter(|s| !s.is_empty())?;
-    let best = offered
-        .iter()
-        .filter(|(_, name)| version_matches(req, name))
-        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
-        .cloned();
-    if let Some((id, name)) = best {
+    if let Some((id, name)) = newest_matching(req, offered) {
         tracing::info!(requested = req, selected = %name, id, "FSR frame generation: LARP_FSR_FG_VERSION selected provider");
         Some((id, name))
     } else {
@@ -443,6 +438,17 @@ fn resolve_fg_version_override(
         );
         None
     }
+}
+
+/// The newest offered version whose name is `req` or starts with `req`
+/// followed by a dot (`3.1` takes `3.1.6`, not `3.10.0`). Shared by the
+/// upscaler's `LARP_FSR_VERSION` and frame generation's `LARP_FSR_FG_VERSION`.
+pub(crate) fn newest_matching(req: &str, offered: &[(u64, String)]) -> Option<(u64, String)> {
+    offered
+        .iter()
+        .filter(|(_, name)| version_matches(req, name))
+        .max_by(|(_, a), (_, b)| parse_version_tuple(a).cmp(&parse_version_tuple(b)))
+        .cloned()
 }
 
 /// Returns older offered AMD FG providers in descending version order, skipping
