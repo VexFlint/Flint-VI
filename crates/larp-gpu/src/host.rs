@@ -3309,6 +3309,7 @@ fn create() -> windows::core::Result<Host> {
             tracing::info!(
                 wine = on_wine(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
+                bvh_fences = larp_shader::emit::bvh_fences_enabled(),
                 "host device: AMD card (the translation's amdxc64 workarounds apply under Windows only)"
             );
         }

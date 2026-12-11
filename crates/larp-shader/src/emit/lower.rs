@@ -2310,6 +2310,19 @@ pub(super) fn host_is_amd() -> bool {
     HOST_IS_AMD.load(std::sync::atomic::Ordering::Relaxed)
 }
 
+/// Whether the BVH builder's (`is_spilled`) atomic instructions emit a UAV device memory
+/// fence (`dx.op.barrier(2)`) before them: on by default on AMD under Windows (upstream larp
+/// 63a8adf4, from VIctory-Belobug-AMD `72e748ea` / Darner `builder_fences`), off on other
+/// cards and under Wine, where vkd3d-proton and RADV run it as before. `LARP_BVH_FENCES=0|1`
+/// says otherwise. Part of the translation: the shader cache keys on it.
+pub fn bvh_fences_enabled() -> bool {
+    match std::env::var("LARP_BVH_FENCES").ok().as_deref().map(str::trim) {
+        Some("1") => true,
+        Some("0") => false,
+        _ => host_is_amd() && !super::on_wine(),
+    }
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -7802,6 +7815,15 @@ impl<'a> Lower<'a> {
         if let Some(s) = super::sites::Synthetic::of(&inst.machine) {
             return self.synthetic(inst, b, i, s).map_err(|why| unsupported(offset, why));
         }
+        // AMD BVH structure builder atomic ordering (upstream larp 63a8adf4, from
+        // VIctory-Belobug-AMD 72e748ea / Darner builder_fences): leaf and node writes
+        // before an atomic are seen across thread groups. Windows AMD only.
+        if (name.starts_with("buffer_atomic") || name.starts_with("global_atomic"))
+            && crate::spill::is_spilled(self.x.native)
+            && bvh_fences_enabled()
+        {
+            self.memory_fence();
+        }
         let r = match &inst.fields {
             _ if self.made_of.evals.contains(&(b, i)) => self.make(inst, b, i),
             Fields::Sop { .. } => self.sop(inst),
@@ -7933,6 +7955,14 @@ impl<'a> Lower<'a> {
             }
         }
         Ok(())
+    }
+
+    /// UAV device memory fence (`dx.op.barrier` mode `2`): makes prior buffer
+    /// writes visible across all thread groups before subsequent accesses.
+    fn memory_fence(&mut self) {
+        let mode = self.s.m.i32(2);
+        let void = self.s.t.void;
+        self.s.op(self.cur, "barrier", Attr::NoDuplicate, void, 80, &[mode]);
     }
 
     /// The two host waves of a console wave meet (a group barrier with a shared-memory
