@@ -2564,6 +2564,15 @@ fn map_route(wheel_only: bool, message: u32) -> MapRoute {
     MapRoute { let_go: true, to_map }
 }
 
+/// Whether a `WM_SETCURSOR` with `lparam` (hit test in the low word) shows the arrow:
+/// over the client area, with the mouse not captured. Other hit tests (frame, edges)
+/// keep the default procedure's cursors.
+#[cfg(windows)]
+fn shows_arrow(lparam: isize, captured: bool) -> bool {
+    use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+    !captured && (lparam as u16) == wm::HTCLIENT as u16
+}
+
 #[cfg(windows)]
 fn should_hide_pad_cursor(message: u32, lparam: isize, foreground: bool) -> bool {
     use windows_sys::Win32::UI::WindowsAndMessaging as wm;
@@ -2669,6 +2678,14 @@ pub fn handle_window_message(
     }
 
     match message {
+        // The title's window class has no cursor (a console has none), so Windows leaves
+        // whatever cursor was last shown over it (the busy one from the start). Show the
+        // arrow over the client area while the mouse is not captured (captured, it is hidden).
+        wm::WM_SETCURSOR if shows_arrow(lparam, is_captured()) => {
+            // SAFETY: a system cursor; plain calls on this window's thread.
+            unsafe { wm::SetCursor(wm::LoadCursorW(std::ptr::null_mut(), wm::IDC_ARROW)) };
+            true
+        }
         wm::WM_SIZE | wm::WM_MOVE => {
             if owns_capture(target) {
                 os_clip_center(hwnd);
@@ -2731,7 +2748,9 @@ pub fn handle_window_message(
                 return false;
             }
             if !owns_capture(target) {
-                if super::maps_keys() && set_capture(hwnd, true) {
+                // Not while the title is held for its pipelines (it takes no input then):
+                // the capture's 1x1 clip would pin a cursor the title does not read.
+                if super::maps_keys() && !larp_gpu::pipeline::holding_input() && set_capture(hwnd, true) {
                     MENU_CAPTURE.store(MENU_CAP_IDLE, Ordering::Relaxed);
                     return true;
                 }
@@ -3503,6 +3522,16 @@ mod tests {
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTLEFT as isize, true));
         assert!(!should_hide_pad_cursor(wm::WM_SETCURSOR, wm::HTCLIENT as isize, false));
         assert!(!should_hide_pad_cursor(wm::WM_MOUSEMOVE, wm::HTCLIENT as isize, true));
+    }
+
+    #[test]
+    #[cfg(windows)]
+    fn keyboard_mouse_shows_the_arrow_only_over_the_client_area_when_not_captured() {
+        use windows_sys::Win32::UI::WindowsAndMessaging as wm;
+        assert!(shows_arrow(wm::HTCLIENT as isize, false));
+        assert!(!shows_arrow(wm::HTCLIENT as isize, true));
+        assert!(!shows_arrow(wm::HTCAPTION as isize, false));
+        assert!(!shows_arrow(wm::HTLEFT as isize, false));
     }
 
     fn ks(vk: u8) -> KeyState {
