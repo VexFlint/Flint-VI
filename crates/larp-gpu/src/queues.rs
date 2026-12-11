@@ -86,12 +86,17 @@ pub(crate) const COMPUTE_TYPE: D3D12_COMMAND_LIST_TYPE = D3D12_COMMAND_LIST_TYPE
 /// `LARP_ASYNC_COMPUTE`: run the title's compute queues on a true
 /// `D3D12_COMMAND_LIST_TYPE_COMPUTE` host queue (with its own compute command
 /// allocator/list pool and compute-legal barrier sanitization) instead of a
-/// second `DIRECT` queue. Enabled by default when unset (works on RDNA 2/3/4
-/// and NVIDIA, with safe fallback to `GRAPHICS` if any helper list is `DIRECT`);
-/// set `LARP_ASYNC_COMPUTE=0` to disable. Ignored when `LARP_ONE_QUEUE=1`.
-fn parse_async_compute(value: Option<&str>) -> bool {
+/// second `DIRECT` queue. Unset, `default`: on under Wine (vkd3d-proton, measured
+/// on RDNA 2/3/4 and NVIDIA there), off under Windows, where D3D12 removes the
+/// device for a graphics-only resource state on a compute list (an RX 9070 XT
+/// hung with `0x887A0006` on entering the world; VODKA 0.5.3 fixed the same
+/// removals by keeping such states off compute lists). `1` turns it on, `0`
+/// off. Ignored when `LARP_ONE_QUEUE=1`.
+fn parse_async_compute(value: Option<&str>, default: bool) -> bool {
     match value.map(str::trim) {
         Some("0") | Some("off") | Some("false") => false,
+        Some("1") => true,
+        None | Some("") => default,| Some("off") | Some("false") => false,
         Some("1") | None | Some("") => true,
         _ => false,
     }
@@ -100,7 +105,7 @@ fn parse_async_compute(value: Option<&str>) -> bool {
 pub(crate) fn async_compute() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
     *ON.get_or_init(|| {
-        let on = !one() && parse_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref());
+        let on = !one() && parse_async_compute(std::env::var("LARP_ASYNC_COMPUTE").ok().as_deref(), crate::host::on_wine());
         if on {
             tracing::info!(
                 "host queues: async compute (LARP_ASYNC_COMPUTE=1); the title's compute queues use D3D12_COMMAND_LIST_TYPE_COMPUTE"
@@ -507,12 +512,13 @@ mod tests {
 
     #[test]
     fn async_compute_flag_trims_environment_whitespace() {
-        assert!(parse_async_compute(Some("1")));
-        assert!(parse_async_compute(Some(" 1 \r\n")));
-        assert!(parse_async_compute(None));
-        assert!(!parse_async_compute(Some("0")));
-        assert!(!parse_async_compute(Some("0 ")));
-        assert!(!parse_async_compute(Some("off")));
-        assert!(!parse_async_compute(Some("true")));
+        assert!(parse_async_compute(Some("1"), false));
+        assert!(parse_async_compute(Some(" 1 \r\n"), false));
+        assert!(parse_async_compute(None, true));
+        assert!(!parse_async_compute(None, false));
+        assert!(!parse_async_compute(Some("0"), true));
+        assert!(!parse_async_compute(Some("0 "), true));
+        assert!(!parse_async_compute(Some("off"), true));
+        assert!(!parse_async_compute(Some("true"), true));
     }
 }
