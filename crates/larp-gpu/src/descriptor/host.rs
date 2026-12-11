@@ -315,14 +315,23 @@ pub(crate) fn probe_view_limit() {
             made.is_ok()
         };
         let missing_wide_variants = crate::shader_replace::missing_wide_variants();
-        let views = if missing_wide_variants == 0 && fits(UNCAPPED_VIEWS) {
-            UNCAPPED_VIEWS
-        } else {
-            PORTABLE_VIEWS
+        // AMD's Windows driver (`amdxc64`) keeps the portable heap, as upstream larp's AMD
+        // line (88f69502, a0bfd859; from iceboerg00/larp-amd 45cc4f60): with the wide one an
+        // RX 9070 XT hung the device (0x887A0006) on entering the world. Under Wine
+        // (vkd3d-proton, RADV) the wide heap stays: measured there. `LARP_VIEW_HEAP=uncapped`
+        // asks for the wide heap anywhere, `portable` for the portable one.
+        let asked = std::env::var("LARP_VIEW_HEAP").ok().map(|v| v.trim().to_ascii_lowercase());
+        let windows_amd = host.is_amd() && !crate::host::on_wine();
+        let wide = match asked.as_deref() {
+            Some("uncapped") => true,
+            Some("portable") => false,
+            _ => missing_wide_variants == 0 && !windows_amd,
         };
+        let views = if wide && fits(UNCAPPED_VIEWS) { UNCAPPED_VIEWS } else { PORTABLE_VIEWS };
         tracing::info!(
             views,
             missing_wide_variants,
+            windows_amd,
             "host view heaps: hold {views} views, view indices are clamped to the null slot at the end from the first \
              shader on"
         );
