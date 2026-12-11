@@ -328,6 +328,20 @@ pub fn run(
     // Keyboard driving and the vehicle camera auto-center switch (both opt-in).
     // SAFETY: the mapped title image; no title thread runs yet.
     unsafe { larp_hle::vehicle::install(&hash, image.base()) };
+    // Native Rust/AVX2 versions of hot title CPU functions (`larp-recomp`,
+    // `LARP_RECOMP=0` turns it off). Runs after every `larp` hook so a
+    // function `larp` already patched fails its prologue check and is left
+    // untouched.
+    // SAFETY: mapped title image of `size_of_image` bytes; no title thread runs yet.
+    let _recomp = unsafe {
+        larp_recomp::apply_asked(
+            image.base(),
+            image.info().size_of_image as usize,
+            0,
+            1,
+            larp_recomp::mem::Callbacks::default(),
+        )
+    };
     let late = LateDlls {
         host: resolver.host.clone(),
         title_dir: title_dir.to_owned(),
@@ -349,6 +363,7 @@ pub fn run(
     let code = main
         .join()
         .map_err(|_| anyhow::anyhow!("title main thread panicked"))??;
+    larp_recomp::log_summary();
     drop(_title_watchdog);
     println!("title exited with {code}");
     Ok(())
