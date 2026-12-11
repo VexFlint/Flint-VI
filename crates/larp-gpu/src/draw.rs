@@ -3093,6 +3093,13 @@ impl State {
         self.host_heaps = None;
         self.input_vertex = None;
         self.input_index = None;
+        // A compute list has no output-merger or rasterizer state: D3D12
+        // refuses the calls below on one (the list then fails to close),
+        // where vkd3d-proton lets them pass. The title's async compute
+        // queue records into such lists.
+        if list.is_compute() {
+            return;
+        }
         if self.targets_set {
             self.targets_viewed(list);
         } else {
