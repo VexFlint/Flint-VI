@@ -1,24 +1,31 @@
-# LarpCity (`larp`)
+# Flint-VI
 
-[![CI](https://github.com/larpcity/larp/actions/workflows/ci.yml/badge.svg)](https://github.com/larpcity/larp/actions/workflows/ci.yml)
-[![Latest Release](https://img.shields.io/github/v/release/larpcity/larp?label=latest%20stable)](https://github.com/larpcity/larp/releases/latest)
+[![CI](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml/badge.svg)](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**LarpCity** is a modified version of VIctory, a
-compatibility layer that runs an Xbox Series title natively on Windows from
-files the user supplies. LarpCity is its own project: it is not CNF's original `larp` ("CNF-Larp", the base it started from, see [Credits](#credits-contributors--license)) and not one of the other forks (`larp-amd`, `VIda-LARP`, `larp-amd-linux`, Darner, ...). A current LarpCity build shows `LarpCity vX.Y.Z` after the game's title in the window's title bar (LarpCity releases before v1.2.4 showed `larp NN fps` with no version; a build you compile yourself shows `LarpCity dev`) and writes a `LarpCity ... larp build vX.Y.Z` line to its log at start. The program and its files keep their names: `larp.exe`, the `Larp\` folder, `settings.ini` and every `LARP_*` variable.
+**Flint-VI** is a Linux/Proton and AMD RADV-focused fork of [larpcity/larp](https://github.com/larpcity/larp) (base: `main` at `8c61cff6`, 2026-12-11), an open-source compatibility layer that runs an Xbox Series title from files the user supplies.
 
-**This repository contains no game files, code or assets.** You need your own
-copy of the game. It is not affiliated with or endorsed by the game's
-developer or publisher.
+> [!IMPORTANT]
+> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries. You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
-> **Questions, Saves & Setup Help:** Use **[GitHub Discussions (Q&A)](https://github.com/larpcity/larp/discussions)** or join **[Fluxer](https://fluxer.gg/AIsq2bg7)** (keep **GitHub Issues** for bug reports with `zip-logs`).
->
-> **Want to Help Review or Contribute?** Read **[CONTRIBUTING.md](CONTRIBUTING.md)** and check the **[Maintainer & Triage Call (#909)](https://github.com/larpcity/larp/discussions/909)**.
->
-> **Radicle P2P Mirror (backup if GitHub is unavailable):** **`rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn`** — browse on **[app.radicle.xyz](https://app.radicle.xyz/nodes/iris.radicle.xyz/rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn)** or clone directly via `rad clone rad:z2nvNqdyYH5xcH1zYiBKDdUS7C2cn` / `git clone https://iris.radicle.xyz/z2nvNqdyYH5xcH1zYiBKDdUS7C2cn.git`.
+### What Flint-VI adds over upstream `larp`
+- **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`). Each checks its prologue bytes first; a function `larp` already patches is left alone.
+- **F9 panel scale under gamescope:** the corner panel uses the larger of the system DPI and the window height over 1080, so it stays legible at `4K -> 1080p` supersampling (Wine reports 96 DPI there).
+- **`LARP_FSR_VERSION`:** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...), like upstream's `LARP_FSR_FG_VERSION` does for frame generation.
+- **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA4 defaults (`LARP_DSTORAGE_STAGING_MB=512`, `LARP_PIPELINE_WAIT_MS=8`).
+- **`flint-vi.exe`** and plain GPL-3.0 GitHub Releases (exe + compiled replacement shaders only).
+
+### Reference hardware
+CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, 1920x1080 @ 144 Hz, Valve `Proton - Experimental` via `umu-launcher`.
+
+```bash
+./linux/build.sh
+./linux/run.sh          # or --hd / --2k / --4k
+```
 
 ---
+
+*Upstream `larp` documentation below.*
 
 ## Documentation Hub
 
