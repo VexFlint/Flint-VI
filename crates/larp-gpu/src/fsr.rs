@@ -319,22 +319,23 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
-    if version.is_some() {
-        backend.header.next = &mut version_desc.header;
-    }
     // `LARP_FSR_VERSION` (AMD only): the upscaler offered under that name or
-    // prefix, chained after the title's version description.
+    // prefix, chained after the title's version description. The chain is
+    // linked from its tail, so no description is written after a pointer to
+    // it is taken.
     let mut pinned = upscaler_version_override(library).map(|id| ffx::OverrideVersion {
         header: Header::new(ffx::OVERRIDE_VERSION),
         version: id,
     });
-    if let Some(ov) = pinned.as_mut() {
-        if version.is_some() {
-            version_desc.header.next = &mut ov.header;
-        } else {
-            backend.header.next = &mut ov.header;
-        }
+    let tail: *mut Header = pinned.as_mut().map_or(std::ptr::null_mut(), |ov| &raw mut ov.header);
+    let mut version_desc = UpscaleVersion {
+        header: Header { kind: ffx::CREATE_UPSCALE_VERSION, next: tail },
+        version: version.unwrap_or(0),
+    };
+    if version.is_some() {
+        backend.header.next = &mut version_desc.header;
+    } else if !tail.is_null() {
+        backend.header.next = tail;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
