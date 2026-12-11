@@ -1004,7 +1004,7 @@ mod copy {
     /// have retired (`Arc::strong_count == 1`), avoiding per-refresh kernel
     /// resource creation on the Present thread.
     struct Drawn {
-        output: (u32, u32, i32, (u32, u32)),
+        output: (u32, u32, i32, (u32, u32), u32),
         buffer: Option<(Arc<UploadSlot>, D3D12_PLACED_SUBRESOURCE_FOOTPRINT)>,
         pool: Vec<Arc<UploadSlot>>,
         number: u64,
@@ -1067,17 +1067,33 @@ mod copy {
     /// Between the corner's panel and the output's edges, before scaling.
     const CORNER_INSET: u32 = 16;
 
-    /// The scale the corner's panel is drawn at: the monitor's scale for
-    /// text (its DPI over 96) times how much the picture is stretched into
-    /// the window, so that the panel is as large on the screen as the
-    /// system's setting asks of text. At 96 DPI it is 3/4: the font's lines
-    /// are 18 pixels, a little above the system's own text. In eighths, so
-    /// that the panel's edges fall the same from one drawing to the next.
-    fn corner_scale(back_height: u32) -> f32 {
+    /// Pure corner-panel scale calculation: uses whichever is larger between
+    /// the OS text DPI (`dpi / 96`) and the client window's 1080p-relative
+    /// height (`client_height / 1080`), multiplied by swapchain-to-client
+    /// stretch and the user's `panel_scale` (`LARP_PANEL_SCALE` / F10 setting).
+    /// This keeps the F9 medium metrics HUD legible under Linux/Wine +
+    /// gamescope supersampling (where Wine reports 96 DPI at 3840x2160) without
+    /// double-scaling on Windows 4K 200% DPI displays.
+    pub(super) fn corner_scale_for(
+        back_height: u32,
+        dpi: u32,
+        client_height: u32,
+        user_scale: f32,
+    ) -> f32 {
         const AT_96_DPI: f32 = 0.75;
+        let effective_client = if client_height > 0 { client_height } else { back_height.max(1) };
+        let dpi_or_res = (dpi as f32 / 96.0).max(effective_client as f32 / 1080.0);
+        let stretch = if client_height > 0 {
+            back_height as f32 / client_height as f32
+        } else {
+            1.0
+        };
+        ((dpi_or_res * AT_96_DPI * stretch * user_scale * 8.0).round() / 8.0).clamp(0.5, 4.0)
+    }
+
+    fn corner_scale(back_height: u32) -> f32 {
         let (dpi, client_height) = crate::host::shown_dpi().unwrap_or((96, back_height));
-        let stretch = if client_height > 0 { back_height as f32 / client_height as f32 } else { 1.0 };
-        ((dpi as f32 / 96.0 * AT_96_DPI * stretch * 8.0).round() / 8.0).clamp(0.5, 4.0)
+        corner_scale_for(back_height, dpi, client_height, super::panels::scale())
     }
 
     static DRAWN: [Mutex<Option<Drawn>>; 3] = [const { Mutex::new(None) }; 3];
@@ -1128,7 +1144,8 @@ mod copy {
     ) -> Option<Held> {
         let mut drawn = DRAWN[place as usize].lock().unwrap_or_else(|e| e.into_inner());
         let sq = squeeze_of(width, height);
-        let output = (width, height, format.0, sq);
+        let cscale = corner_scale(height);
+        let output = (width, height, format.0, sq, cscale.to_bits());
         if drawn.as_ref().is_some_and(|d| d.output != output) {
             *drawn = None;
         }
@@ -1150,7 +1167,7 @@ mod copy {
                     (raster(panel, Look::menu(s)), 0)
                 }
                 Place::Corner | Place::Top => {
-                    let look = Look::corner(corner_scale(height));
+                    let look = Look::corner(cscale);
                     let (w, h) = size(panel, &look);
                     (look.px(w + 2 * CORNER_INSET) <= width && look.px(h + 2 * CORNER_INSET) <= height).then_some(())?;
                     (raster(panel, look), look.px(CORNER_INSET))
@@ -1570,5 +1587,24 @@ mod tests {
             let new_us = t1.elapsed().as_secs_f64() * 1e6 / iters as f64;
             eprintln!("{label}: old={old_us:7.1} us, new={new_us:7.1} us ({:.2}x)", old_us / new_us);
         }
+    }
+
+    #[test]
+    fn corner_scale_handles_gamescope_4k_windows_dpi_and_panel_scale() {
+        use super::copy::corner_scale_for;
+        // Native 1080p @ 96 DPI: baseline 0.75.
+        assert_eq!(corner_scale_for(1080, 96, 1080, 1.0), 0.75);
+        // Linux/Wine under gamescope 1440p @ 96 DPI: 1.0 (0.75 after 4:3 downscale to 1080p).
+        assert_eq!(corner_scale_for(1440, 96, 1440, 1.0), 1.0);
+        // Linux/Wine under gamescope 4K @ 96 DPI: 1.5 (0.75 after 2:1 downscale to 1080p).
+        assert_eq!(corner_scale_for(2160, 96, 2160, 1.0), 1.5);
+        // Windows 4K @ 192 DPI (200% OS scaling): 1.5 (no double-scaling).
+        assert_eq!(corner_scale_for(2160, 192, 2160, 1.0), 1.5);
+        // 4K swapchain stretched into a 1080p client window @ 96 DPI: 1.5.
+        assert_eq!(corner_scale_for(2160, 96, 1080, 1.0), 1.5);
+        // Uninitialized/minimized client_height == 0 falls back to back_height cleanly.
+        assert_eq!(corner_scale_for(2160, 96, 0, 1.0), 1.5);
+        // User panel_scale (e.g. 150%) multiplies cleanly in eighths.
+        assert_eq!(corner_scale_for(2160, 96, 2160, 1.5), 2.25);
     }
 }
