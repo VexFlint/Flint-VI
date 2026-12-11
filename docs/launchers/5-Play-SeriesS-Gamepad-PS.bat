@@ -44,7 +44,7 @@ set "LARP_PROMPTS=playstation"
 set "LARP_DS_TRIGGERS=1"
 set "LARP_KEYBOARD_DRIVING=0"
 set "LARP_DISPLAY_MODE=borderless"
-set "LARP_PRELOAD_THREADS=high"
+set "LARP_PRELOAD_THREADS=max"
 
 echo Starting Larp (Series S, PlayStation DualSense/DS4)...
 echo Game:     %LARP_GAME_DIR%

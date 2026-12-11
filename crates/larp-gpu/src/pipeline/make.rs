@@ -2129,7 +2129,9 @@ fn worker_count() -> (usize, usize) {
         Some("low") => Some((logical / 4).max(1)),
         Some("medium" | "med") => Some((logical / 2).max(2)),
         Some("high") => Some((logical * 3 / 4).clamp(2, 24)),
-        Some("max" | "full") => Some(logical.clamp(2, 32)),
+        // One per logical processor, but no more than the PC's memory holds
+        // ([`memory_cap`]: each driver compile takes ~0.5 GB).
+        Some("max" | "full") => Some(logical.min(memory_cap(ram_gib)).clamp(2, 32)),
         Some(n) => n.parse::<usize>().ok().map(|v| v.clamp(1, 32)),
         None => None,
     };

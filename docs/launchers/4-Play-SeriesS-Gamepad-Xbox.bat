@@ -43,7 +43,7 @@ set "LARP_CONTROLS=pad"
 set "LARP_PROMPTS=xbox"
 set "LARP_KEYBOARD_DRIVING=0"
 set "LARP_DISPLAY_MODE=borderless"
-set "LARP_PRELOAD_THREADS=high"
+set "LARP_PRELOAD_THREADS=max"
 
 echo Starting Larp (Series S, Xbox Gamepad)...
 echo Game:     %LARP_GAME_DIR%
