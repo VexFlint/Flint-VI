@@ -42,9 +42,11 @@ if errorlevel 1 (
 echo.
 
 echo [3/4] Conferindo o que o Windows precisa ter...
+rem The release zip ships the VC++ runtime beside flint-vi.exe; a system-wide
+rem install works too.
 set "FALTA=0"
-if not exist "%SystemRoot%\System32\vcruntime140_1.dll" set "FALTA=1"
-if not exist "%SystemRoot%\System32\msvcp140.dll" set "FALTA=1"
+if not exist "%LARP_ROOT%\bin\vcruntime140_1.dll" if not exist "%SystemRoot%\System32\vcruntime140_1.dll" set "FALTA=1"
+if not exist "%LARP_ROOT%\bin\msvcp140.dll" if not exist "%SystemRoot%\System32\msvcp140.dll" set "FALTA=1"
 if "%FALTA%"=="1" (
     echo   FALTA: Microsoft Visual C++ Redistributable 2015-2022 x64.
     echo   Sem ele o flint-vi.exe nao abre. Vou abrir o link oficial da Microsoft:

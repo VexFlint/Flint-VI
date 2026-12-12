@@ -10,6 +10,11 @@ on:
         description: 'Release tag (e.g. v0.1.0)'
         required: true
         type: string
+      publish:
+        description: 'Publish a GitHub Release (off = only upload the zips as a workflow artifact, for testing)'
+        required: false
+        default: true
+        type: boolean
 
 permissions:
   contents: write
@@ -46,7 +51,71 @@ jobs:
       - name: Build release binary and replacement shaders
         run: cargo build --release --locked -p larp
 
-      - name: Stage release packages (clean GPL-3.0 only, no proprietary DLLs)
+      - name: Fetch Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
+        shell: pwsh
+        run: |
+          # Unmodified, signed redistributables that flint-vi.exe loads from
+          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR) or by a
+          # valid Microsoft signature (VC++ runtime, taken from this runner's
+          # Visual Studio redist folder). Anything else fails the build.
+          $ErrorActionPreference = 'Stop'
+          $rt = 'dist-runtimes'
+          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/vcrt", "$rt/tmp" | Out-Null
+          function Get-Pinned([string]$Uri, [string]$Out, [string]$Sha) {
+            & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $Out $Uri
+            if ($LASTEXITCODE -ne 0) { throw "download failed: $Uri" }
+            Assert-Hash $Out $Sha
+          }
+          function Assert-Hash([string]$Path, [string]$Sha) {
+            $h = (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash
+            if ($h -ne $Sha) { throw "SHA-256 of $Path is $h, expected $Sha" }
+          }
+          function Assert-Signed([string]$Path, [string]$Signer) {
+            $s = Get-AuthenticodeSignature -LiteralPath $Path
+            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch ('^CN=' + [regex]::Escape($Signer) + '(,|$)')) {
+              throw "$Path is not validly signed by $Signer (status $($s.Status), subject $($s.SignerCertificate.Subject))"
+            }
+          }
+
+          # Microsoft Direct3D 12 Agility SDK 1.620.2 (the version apps/larp/src/agility.rs asks for).
+          Get-Pinned 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg' "$rt/tmp/d3d12.zip" '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
+          Expand-Archive -LiteralPath "$rt/tmp/d3d12.zip" -DestinationPath "$rt/tmp/d3d12"
+          Copy-Item "$rt/tmp/d3d12/build/native/bin/x64/D3D12Core.dll" "$rt/D3D12/D3D12Core.dll"
+          Copy-Item "$rt/tmp/d3d12/LICENSE.txt" "$rt/D3D12/LICENSE.txt"
+          Assert-Hash "$rt/D3D12/D3D12Core.dll" '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
+          Assert-Signed "$rt/D3D12/D3D12Core.dll" 'Microsoft Corporation'
+
+          # AMD FidelityFX SDK 2.4.0 signed DLLs (FSR 4 upscaler + frame generation), same pins as linux/setup.sh.
+          $fsr = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX'
+          $pins = @{
+            'amd_fidelityfx_loader_dx12.dll'          = 'E2191D3C0828BE45EB8AFFD4E3EC0378F2293ADC345B772A7170EDCF3B021ECB'
+            'amd_fidelityfx_upscaler_dx12.dll'        = 'AAD4FCCCCB29084A655F9A4F9F613BD22C8C03FB4A0F8840148CC6543B4CCACE'
+            'amd_fidelityfx_framegeneration_dx12.dll' = 'E6843252F58B0341A0D80F6A20BC0D840643EE95BC48C22CAC08745344577BB6'
+          }
+          foreach ($name in $pins.Keys) {
+            Get-Pinned "$fsr/signedbin/$name" "$rt/fsr/$name" $pins[$name]
+            Assert-Signed "$rt/fsr/$name" 'Advanced Micro Devices'
+          }
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/fsr/LICENSE.md" "$fsr/docs/license.md"
+          if ($LASTEXITCODE -ne 0) { throw 'FidelityFX license download failed' }
+
+          # Microsoft Visual C++ runtime, app-local (flint-vi.exe imports MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1).
+          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
+          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
+          if (-not $crt) { throw "no VC++ redist CRT folder under $vs" }
+          foreach ($name in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
+            Copy-Item (Join-Path $crt.FullName $name) "$rt/vcrt/$name"
+            Assert-Signed "$rt/vcrt/$name" 'Microsoft Corporation'
+          }
+          Write-Host "VC++ runtime from $($crt.FullName)"
+
+          # The only DLLs the packaging step may ship: exactly these files.
+          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/vcrt" -Filter *.dll |
+            ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower() } |
+            Set-Content -LiteralPath "$rt/allowed-dlls.sha256" -Encoding ascii
+          Remove-Item -Recurse -Force "$rt/tmp"
+
+      - name: Stage release packages (GPL-3.0 code + pinned, signed Windows runtimes)
         shell: bash
         run: |
           set -euo pipefail
@@ -66,6 +135,10 @@ jobs:
           # Installer and play launcher at the root: the installer picks the game
           # folder and puts a "Flint-VI" shortcut on the desktop.
           cp docs/launchers/Instalar-Flint-VI.bat docs/launchers/Jogar-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
+          cp docs/launchers/COMO-JOGAR-Windows.txt "dist/Flint-VI-${TAG}-windows/"
+          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, VC++ runtime.
+          cp -r dist-runtimes/D3D12 dist-runtimes/fsr "dist/Flint-VI-${TAG}-windows/bin/"
+          cp dist-runtimes/vcrt/*.dll "dist/Flint-VI-${TAG}-windows/bin/"
 
           # Linux / Proton package: adds linux/ launcher scripts
           mkdir -p "dist/Flint-VI-${TAG}-linux-proton"
@@ -73,12 +146,22 @@ jobs:
           cp -r linux "dist/Flint-VI-${TAG}-linux-proton/"
           chmod +x "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
 
-          # Safety check: verify zero proprietary/game DLLs are packaged
-          if find dist -type f \( -iname '*.dll' -o -iname '*.xvd' -o -iname '*.iso' \) | grep -q .; then
-            echo "::error::Forbidden binary/DLL found in release staging!"
-            find dist -type f \( -iname '*.dll' -o -iname '*.xvd' -o -iname '*.iso' \)
+          # Safety check: no game files at all, and no DLL except the pinned,
+          # signed runtimes the fetch step verified (matched by SHA-256).
+          if find dist -type f \( -iname '*.xvd' -o -iname '*.iso' -o -iname '*.rpf' \) | grep -q .; then
+            echo "::error::Forbidden game file found in release staging!"
+            find dist -type f \( -iname '*.xvd' -o -iname '*.iso' -o -iname '*.rpf' \)
             exit 1
           fi
+          bad=0
+          while IFS= read -r -d '' dll; do
+            sum="$(sha256sum "$dll" | cut -d' ' -f1)"
+            if ! grep -qx "$sum" <(tr -d '\r' < dist-runtimes/allowed-dlls.sha256); then
+              echo "::error::DLL not in the verified runtime list: $dll"
+              bad=1
+            fi
+          done < <(find dist -type f -iname '*.dll' -print0)
+          [ "$bad" -eq 0 ]
 
           (
             cd dist
@@ -87,7 +170,17 @@ jobs:
             sha256sum "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-windows.zip" > SHA256SUMS.txt
           )
 
+      - name: Upload test packages (no release)
+        if: github.event_name == 'workflow_dispatch' && !inputs.publish
+        uses: actions/upload-artifact@v4
+        with:
+          name: Flint-VI-${{ steps.tag.outputs.name }}-test
+          path: |
+            dist/Flint-VI-*.zip
+            dist/SHA256SUMS.txt
+
       - name: Create GitHub Release
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
         uses: softprops/action-gh-release@v2
         with:
           tag_name: ${{ steps.tag.outputs.name }}

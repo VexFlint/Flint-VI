@@ -1,0 +1,43 @@
+Flint-VI no Windows - como jogar
+================================
+
+Você precisa da sua própria cópia do jogo (a pasta com game_scarlett_master.exe).
+O Flint-VI não traz nenhum arquivo do jogo.
+
+1. Extraia o zip INTEIRO para uma pasta (por exemplo C:\Jogos\Flint-VI).
+   Não rode nada de dentro do zip sem extrair.
+2. Dê dois cliques em Instalar-Flint-VI.bat (NÃO precisa ser como Administrador).
+   - Se o Windows mostrar "O Windows protegeu o computador", clique em
+     "Mais informações" e depois em "Executar assim mesmo".
+   - Escolha a pasta do jogo quando a janela abrir.
+   - Ele cria o atalho "Flint-VI" na Área de Trabalho.
+3. Abra o jogo pelo atalho "Flint-VI".
+   - A primeira vez demora: ele compila os shaders (barra no topo da tela).
+     Espere a barra terminar antes de mexer no controle ou no teclado.
+   - F10 = configurações (upscaler, console Series S/X, gráficos),
+     F9 = overlay, Alt+Enter = tela cheia.
+
+Se der erro: a janela preta mostra o código e junta os logs num zip.
+Mande esse zip (confira antes se não tem dado pessoal) e o modelo da sua placa.
+
+Já vem no pacote (arquivos oficiais e assinados, sem alteração):
+- bin\D3D12: Microsoft DirectX 12 Agility SDK 1.620.2 (licença em bin\D3D12\LICENSE.txt)
+- bin\fsr: AMD FidelityFX SDK 2.4.0, FSR 4 (licença em bin\fsr\LICENSE.md)
+- bin\msvcp140.dll, vcruntime140*.dll: Microsoft Visual C++ Runtime
+
+-------------------------------------------------------------------------------
+
+Flint-VI on Windows - how to play
+
+You need your own copy of the game (the folder with game_scarlett_master.exe).
+
+1. Extract the WHOLE zip to a folder.
+2. Double-click Instalar-Flint-VI.bat (no Administrator needed). If SmartScreen
+   says "Windows protected your PC", click "More info" then "Run anyway".
+   Pick the game folder. It puts a "Flint-VI" shortcut on your desktop.
+3. Start the game from that shortcut. The first start compiles shaders (bar at
+   the top of the screen): wait for it before using the pad or keyboard.
+   F10 = settings, F9 = overlay, Alt+Enter = fullscreen.
+
+On an error the console window shows the exit code and zips the logs: send
+that zip (check it for personal data first) and your GPU model.
