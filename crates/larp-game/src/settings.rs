@@ -33,6 +33,8 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Radeon Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on.
+    AntiLag2,
     /// What answers the title's upscaler (`larp_gpu::dlss`): 0 the
     /// title's own, 1 DLSS, 2 FSR.
     Upscaler,
@@ -77,6 +79,9 @@ pub enum Target {
     /// The gameplay camera's horizontal field of view at 16:9 in one view,
     /// degrees (`larp_hle::fov`).
     Fov(FovView),
+    /// The title's stuck weather put right (`larp_hle::weather`): 0 off,
+    /// 1 on.
+    WeatherFix,
     /// Display language for the layer's menu, overlay and advisor
     /// (`larp_core::i18n`): index into `LANGUAGE_TAGS`, or `None` for auto.
     Language,
@@ -103,6 +108,7 @@ impl Target {
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
             Target::Reflex => Some("on"),
+            Target::AntiLag2 => Some("off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),
@@ -111,6 +117,7 @@ impl Target {
             Target::FirstPerson => Some("off"),
             Target::Vignette | Target::FilmGrain | Target::LensFlares => Some("on"),
             Target::Fov(_) => Some("the title's own"),
+            Target::WeatherFix => Some("off"),
         }
     }
 
@@ -121,6 +128,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::Upscaler
             | Target::Sharpening
             | Target::HudPlacement
@@ -132,6 +140,7 @@ impl Target {
             | Target::FrameGeneration
             | Target::FrameGenerator
             | Target::TextureDetail
+            | Target::WeatherFix
             | Target::NvapiCvv
             | Target::FirstPerson
             | Target::Vignette
@@ -230,9 +239,27 @@ const fn c(text: &'static str, value: f64) -> Choice {
 }
 
 const SWITCH: &[Choice] = &[c("off", 0.0), c("on", 1.0)];
-/// The title's quality levels (its enum table 0x146D70D18 also has
-/// Custom 4 and Special 5, which are not offered).
+/// The title's quality levels offered in the file and menu. Its enum table
+/// (`0x146D70D18`) also has `Custom` (4) and `Special` (5), kept in
+/// [`QUALITY_EXTRA`] so they are named when read from the title without
+/// being offered as selectable choices.
 const QUALITY: &[Choice] = &[c("low", 0.0), c("medium", 1.0), c("high", 2.0), c("ultra", 3.0)];
+const QUALITY_EXTRA: &[Choice] = &[c("custom", 4.0), c("special", 5.0)];
+
+impl Setting {
+    /// Text of a value this setting's field can carry in the title's own
+    /// settings block even though it is not offered in [`Self::choices`].
+    pub fn title_only_choice(&self, value: f64) -> Option<&'static str> {
+        if self.choices == QUALITY {
+            QUALITY_EXTRA
+                .iter()
+                .find(|c| (c.value - value).abs() < 1e-4)
+                .map(|c| c.text)
+        } else {
+            None
+        }
+    }
+}
 
 /// Horizontal degrees at 16:9; `default` (the title's own, about 79) is the
 /// narrowest.
@@ -266,6 +293,22 @@ const fn untested(
     when: When,
 ) -> Setting {
     Setting { key, page: Page::Untested, label, about, target: field(at, kind), choices, when, env: None }
+}
+
+/// A setting whose effect was read in the title's code, shown on the
+/// Picture page. It keeps the file section ([`Page::Picture`]) and the
+/// menu page together; a key already written under an older section still
+/// loads, because entries are read by key.
+const fn picture(
+    key: &'static str,
+    label: &'static str,
+    about: &'static str,
+    at: usize,
+    kind: Kind,
+    choices: &'static [Choice],
+    when: When,
+) -> Setting {
+    Setting { key, page: Page::Picture, label, about, target: field(at, kind), choices, when, env: None }
 }
 
 /// Keys of options renamed so that the file's key spells the menu's label
@@ -346,6 +389,7 @@ pub const SETTINGS: &[Setting] = &[
             c("3840x2160", size(3840, 2160)),
             c("5120x1440", size(5120, 1440)),
             c("3440x1440", size(3440, 1440)),
+            c("3840x1200", size(3840, 1200)),
             c("2560x1440", size(2560, 1440)),
             c("1920x1080", size(1920, 1080)),
             c("1664x936", size(1664, 936)),
@@ -363,7 +407,14 @@ pub const SETTINGS: &[Setting] = &[
         // target interval and the game timer's least step from it at
         // every apply.
         target: field(0x660, Kind::U32),
-        choices: &[c("30", 30.0), c("40", 40.0), c("60", 60.0), c("120", 120.0), c("240", 240.0)],
+        choices: &[
+            c("15", 15.0),
+            c("20", 20.0),
+            c("25", 25.0),
+            c("30", 30.0),
+            c("40", 40.0),
+            c("60", 60.0),
+        ],
         when: When::Now,
         env: Some("LARP_FRAME_RATE"),
     },
@@ -420,7 +471,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_placement",
         page: Page::Picture,
         label: "HUD placement",
-        about: "Where the HUD sits on native ultrawide output: centered or at the screen edges. With the ultrawide HUD off it moves only the radar.",
+        about: "Experimental radar placement on native ultrawide output.",
         target: Target::HudPlacement,
         choices: &[c("centered", 0.0), c("screen edges", 1.0)],
         when: When::Now,
@@ -430,7 +481,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "hud_scale",
         page: Page::Picture,
         label: "HUD scale",
-        about: "HUD size on native ultrawide output. With the ultrawide HUD off it sizes only the radar, anchored at the bottom left.",
+        about: "Experimental radar size, anchored at the bottom left.",
         target: Target::HudScale,
         choices: &[c("50%", 0.5), c("75%", 0.75), c("100%", 1.0), c("125%", 1.25), c("150%", 1.5)],
         when: When::Now,
@@ -524,7 +575,7 @@ pub const SETTINGS: &[Setting] = &[
         label: "Frame generator",
         about: "What generates the pictures between the title's frames: NVIDIA DLSS frame generation, AMD FSR's, MVFG, the layer's own (any card, up to 6x), or DittoSR's (its ini's frame_gen=1). Each works with each upscaler.",
         target: Target::FrameGenerator,
-        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0), c("xefg", 5.0)],
+        choices: &[c("dlss", 1.0), c("fsr", 2.0), c("mvfg", 3.0), c("ditto", 4.0)],
         when: When::Now,
         env: Some("LARP_FRAME_GENERATOR"),
     },
@@ -537,6 +588,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "antilag2",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "The driver starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag2,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_ANTILAG2"),
     },
     Setting {
         key: "texture_detail",
@@ -562,7 +623,7 @@ pub const SETTINGS: &[Setting] = &[
         key: "first_person",
         page: Page::Picture,
         label: "First-person view",
-        about: "The view from the character's eyes, on foot and driving (the title has it, no control of its reaches it). F7 switches it too. Game build 1.0.2.1 only.",
+        about: "The view from the character's eyes, on foot and driving. F7 and the title's camera prompt switch it too. Game build 1.0.2.1 only.",
         target: Target::FirstPerson,
         choices: SWITCH,
         when: When::Now,
@@ -601,6 +662,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: SWITCH,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "weather_fix",
+        page: Page::Picture,
+        label: "Weather fix",
+        about: "Experimental: puts right the title's stuck weather: expired weather holds, weather locks that scripts leave behind, and the season of the story chapter reached. Weather still changes slowly, by the title's own schedule. Game build 1.0.2.1 only.",
+        target: Target::WeatherFix,
+        choices: SWITCH,
+        when: When::Start("the hook is placed once, before the title starts"),
+        env: Some("LARP_WEATHER_FIX"),
     },
     Setting {
         key: "scaling_mode",
@@ -740,7 +811,7 @@ pub const SETTINGS: &[Setting] = &[
     untested("texture_distance_far_3", "Texture distance, far 3", "Texture detail distance scale, far models, level 3.", 0x554, Kind::F32, &[c("4", 4.0), c("8", 8.0), c("12", 12.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("64", 64.0)], When::Now),
     untested("texture_distance_far_4", "Texture distance, far 4", "Texture detail distance scale, far models, level 4.", 0x558, Kind::F32, &[c("8", 8.0), c("16", 16.0), c("24", 24.0), c("32", 32.0), c("48", 48.0), c("64", 64.0), c("128", 128.0)], When::Now),
     untested("small_cull_threshold", "Small object cull size", "Size under which small objects are not drawn.", 0x55c, Kind::F32, &[c("0", 0.0), c("0.5", 0.5), c("1", 1.0), c("2", 2.0), c("4", 4.0)], When::Now),
-    untested("texture_upgrades_a_frame", "Texture upgrades a frame", "Texture detail upgrades the streamer makes a frame at most.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
+    picture("texture_upgrades_a_frame", "Texture upgrades a frame", "How many streamed texture detail levels the title upgrades each frame. Higher lets the streamer work through detail sooner and uses more card memory and GPU time; lower uses less.", 0x560, Kind::I32, &[c("1", 1.0), c("2", 2.0), c("5", 5.0), c("10", 10.0), c("20", 20.0), c("40", 40.0)], When::Now),
     untested("texture_streaming_quality", "Texture streaming quality", "Quality of texture streaming.", 0x564, Kind::I32, QUALITY, When::Now),
     untested("lens_flares_screen_res_div_exponent", "Lens flare resolution shift", "Resolution of lens flares, as a power-of-two division of the screen.", 0x568, Kind::I32, &[c("0", 0.0), c("1", 1.0), c("2", 2.0), c("3", 3.0), c("4", 4.0)], When::Now),
     untested("people_texture_limit", "People texture limit", "Highest texture quality of people.", 0x57c, Kind::I32, QUALITY, When::Now),
@@ -843,6 +914,23 @@ mod picture_effect_tests {
 }
 
 #[cfg(test)]
+mod weather_fix_tests {
+    use super::{SETTINGS, Target, When};
+
+    #[test]
+    fn the_weather_fix_is_a_switch_of_the_menu_the_file_and_its_variable_read_at_start() {
+        let s = SETTINGS.iter().find(|s| s.key == "weather_fix").expect("weather_fix is no option");
+        assert_eq!((s.target, s.env), (Target::WeatherFix, Some("LARP_WEATHER_FIX")));
+        assert_eq!(s.choices.iter().map(|c| (c.text, c.value)).collect::<Vec<_>>(), [("off", 0.0), ("on", 1.0)]);
+        // The hook is placed before the title runs, or not at all.
+        assert!(matches!(s.when, When::Start(_)));
+        // The layer's own: nothing of it goes into the title's settings block.
+        assert!(!s.target.in_block());
+        assert!(s.target.layer_default().is_some());
+    }
+}
+
+#[cfg(test)]
 mod when_tests {
     use super::{SETTINGS, When};
 
@@ -880,6 +968,75 @@ mod renamed_tests {
                 .collect();
             let tail = tail.trim_matches('_');
             assert_eq!(s.key, format!("texture_distance_{tail}"), "{}", s.label);
+        }
+    }
+
+    #[test]
+    fn frame_rate_offers_low_power_caps() {
+        let setting = SETTINGS
+            .iter()
+            .find(|setting| setting.key == "frame_rate")
+            .unwrap();
+        assert_eq!(setting.env, Some("LARP_FRAME_RATE"));
+        assert_eq!(
+            setting
+                .choices
+                .iter()
+                .map(|choice| (choice.text, choice.value))
+                .collect::<Vec<_>>(),
+            [
+                ("15", 15.0),
+                ("20", 20.0),
+                ("25", 25.0),
+                ("30", 30.0),
+                ("40", 40.0),
+                ("60", 60.0),
+            ]
+        );
+    }
+
+    #[test]
+    fn quality_settings_name_title_only_custom_and_special() {
+        let volumetrics = SETTINGS.iter().find(|s| s.key == "volumetrics_quality").unwrap();
+        let water = SETTINGS.iter().find(|s| s.key == "water_quality").unwrap();
+        for s in [volumetrics, water] {
+            assert_eq!(s.title_only_choice(3.0), None);
+            assert_eq!(s.title_only_choice(4.0), Some("custom"));
+            assert_eq!(s.title_only_choice(5.0), Some("special"));
+            assert_eq!(s.title_only_choice(6.0), None);
+        }
+        // Numeric settings that also take 4 or 5 must not be mislabelled.
+        for key in ["ssro_sample_count", "gamma", "motion_blur_limit", "sync_interval", "vehicle_hd_count"] {
+            let s = SETTINGS.iter().find(|s| s.key == key).unwrap();
+            assert_eq!(s.title_only_choice(4.0), None, "{key}");
+            assert_eq!(s.title_only_choice(5.0), None, "{key}");
+        }
+    }
+}
+
+#[cfg(test)]
+mod locale_tests {
+    use super::SETTINGS;
+
+    #[test]
+    fn every_option_has_label_and_about_messages_in_the_catalogues() {
+        // The menu reads `setting.{key}.label` / `.about` from the
+        // catalogues and falls back to the definition's English strings
+        // when a key is absent, so a missing key shows English in every
+        // locale instead of failing anywhere. The catalogue tests in
+        // `larp-core` only compare the catalogues with each other, so a
+        // key missing from all of them slips through. No test in this
+        // crate switches the display language, so `lookup` here reads
+        // the default (English) catalogue, which every other catalogue
+        // must match key for key.
+        for s in SETTINGS {
+            for suffix in ["label", "about"] {
+                let key = format!("setting.{}.{suffix}", s.key);
+                assert!(
+                    larp_core::i18n::lookup(&key).is_some(),
+                    "{key} is missing from the English catalogue"
+                );
+            }
         }
     }
 }

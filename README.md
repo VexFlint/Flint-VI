@@ -3,72 +3,68 @@
 [![CI](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml/badge.svg)](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Flint-VI** is a Linux/Proton & AMD RADV-focused fork of [larpcity/larp](https://github.com/larpcity/larp) (`v1.3.1-linux-rc.3` base, derived from [VIctory](https://github.com/Marvisak/VIctory)), an open-source compatibility layer (`GPL-3.0-or-later`) that runs an Xbox Series title from files supplied by the user.
+**Flint-VI** is a Linux/Proton and AMD RADV-focused fork of [larpcity/larp](https://github.com/larpcity/larp) (base: `main` at `8c61cff6`, 2026-12-11), an open-source compatibility layer that runs an Xbox Series title from files the user supplies.
 
 > [!IMPORTANT]
-> **No proprietary or copyrighted files are included.** This repository contains **only open-source code**. It hosts **no** game files, assets, keys, cracks, Windows/Xbox system DLLs, or proprietary GPU vendor binaries (`amd_fidelityfx_*.dll`, `nvngx_dlss*.dll`, `d3dcompiler_47.dll`, `SDL3.dll`). You must supply your own lawfully obtained copy and runtime libraries. This project is not affiliated with or endorsed by Rockstar Games, Take-Two Interactive, Microsoft, AMD, or NVIDIA.
+> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries. You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
-### What Flint-VI adds over upstream `larpcity/larp` (`v1.3.1-linux-rc.3`)
-- **Dedicated `flint-vi.exe` binary & clean GPL-3.0 GitHub Releases:** builds `flint-vi.exe` + compiled DXIL replacement shaders only (zero proprietary DLLs, zero game files, zero licensing bypasses).
-- **Surgical Rust + AVX2 CPU Recompilation (`crates/larp-recomp`, `LARP_RECOMP=1` default):** replaces 52 hot pure-CPU title routines (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`) with native Rust/AVX2 implementations, plus AVX2 `BCPack` texture unpacking, shader bitcode optimization passes, and improved VRAM residency & NVIDIA/AMD RT stability.
-- **`F9` Metrics HUD Scaling Fix (`overlay.rs`):** scales the `F9` medium performance panel by `(dpi / 96).max(client_height / 1080) * stretch * panel_scale`, keeping it legible under Linux/Wine + `gamescope` supersampling (where Wine reports `96 DPI` at `3840x2160`) without double-scaling on Windows 4K 200% DPI displays.
-- **Linux / CachyOS / Proton ergonomics (`linux/run.sh`):** `--hd` (`1080p`), `--2k` (`1440p`), and `--4k` (`2160p`) flags with automatic display-aware `gamescope` supersampling, benign `gamescope`/`umu-run` log noise filtering, Proton `SDL3.dll` auto-discovery, `LARP_DSTORAGE_STAGING_MB=512`, and symmetric `quality` upscaling + `0.2` sharpening defaults for AMD FSR & NVIDIA DLSS.
+### What Flint-VI adds over upstream `larp`
+- **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`). Each checks its prologue bytes first; a function `larp` already patches is left alone.
+- **F9 panel scale under gamescope:** the corner panel uses the larger of the system DPI and the window height over 1080, so it stays legible at `4K -> 1080p` supersampling (Wine reports 96 DPI there).
+- **`LARP_FSR_VERSION`:** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...), like upstream's `LARP_FSR_FG_VERSION` does for frame generation.
+- **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA4 defaults (`LARP_DSTORAGE_STAGING_MB=512`, `LARP_PIPELINE_WAIT_MS=8`).
+- **`flint-vi.exe`** and plain GPL-3.0 GitHub Releases (exe + compiled replacement shaders only).
 
-### Reference Test Hardware (Verified)
-All Linux/Proton fixes and PortWatch Lab tests in this repository were developed and verified on the maintainer's primary machine:
-- **OS:** CachyOS Linux (Arch-based, `ntsync` enabled)
-- **CPU:** AMD Ryzen 7 5700X3D
-- **GPU:** AMD Radeon RX 9070 XT (16 GB VRAM, `RADV` Vulkan driver, `LARP_WINE_NO_SPARSE=0`)
-- **RAM:** 64 GB DDR4
-- **Display:** `1920x1080` @ 144 Hz
-- **Proton:** Valve `Proton - Experimental` (via `umu-launcher`)
-- **Verified Modes:**
-  - **4K 2:1 Supersampling (`./linux/run.sh --4k`):** `gamescope -w 3840 -h 2160 -W 1920 -H 1080 -f`, FSR 4.1.2 Quality (`1440p -> 4K -> 1080p`), `LARP_SHARPENING=0.2`, Frame Generation `off`, Series X Ray Tracing `On` (~43–46 FPS open world / Grassrivers at 97–100% GPU load, 1% low 33 FPS, ~1.1 ms CPU prepare across 3.3k–6.3k draws/frame, 0 dropped pipelines, 0 crashes)
-  - **PortWatch Lab Rule (`1440p -> 4K`):** `gamescope -w 3840 -h 2160 -W 2560 -H 1440 -f`, FSR 4.1.2 Quality, Frame Generation `off`, Series X Ray Tracing `On`
+### Reference hardware
+CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, 1920x1080 @ 144 Hz, Valve `Proton - Experimental` via `umu-launcher`.
+
+```bash
+./linux/build.sh
+./linux/run.sh          # or --hd / --2k / --4k
+```
 
 ---
 
-*Upstream `larp` documentation below:*
-
-> **Questions, Saves & Setup Help (upstream):** **[GitHub Discussions (Q&A)](https://github.com/gamingwithhomie/larp/discussions)** or **[Fluxer](https://fluxer.gg/AIsq2bg7)**.
-
----
+*Upstream `larp` documentation below.*
 
 ## Documentation Hub
 
 | Guide | What It Covers |
 |---|---|
 | **[Releases — Which One Do I Download?](docs/releases.md)** | Stable vs AMD channels, FULL vs UPDATE zips, updating without recompiling shaders, verifying SHA-256 |
-| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher |
+| **[Setup, Quick Start & Save Migration](docs/setup-and-quickstart.md)** | Required `Larp\` folder structure, `nv-profile`, VRAM presets (`series-s` vs `series-x`), laptop iGPU fix, save transfers, AmericasLauncher, larp Launcher, [MFG Unlocker + Streamline](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation) |
 | **[Troubleshooting, Exit Codes & Crash Offsets](docs/troubleshooting-and-crashes.md)** | Instant fixes for `-2005270523`, `-1073741819` (AMD), `-1073740791` (`WaterTarget`), `-2147483645` (`+0x3e42541`, `+0x247af2d`, etc.) |
-| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC GTA keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
+| **[Controls, Mouse & Keyboard, DualSense & Mods](docs/controls-and-input.md)** | Raw Input mouse capture, default PC action-game keys, custom [`controls.example.ini`](docs/controls.example.ini), native DualSense USB/BT, `mods\` loader |
 | **[Community FAQ (Q&A)](docs/faq.md)** | Why RAM/FPS is better (UMA), Ray Tracing & resolution defaults, 5–10 min 8 GB crash fix, Profile Inspector `victory.exe` mistake, building from source |
+| **[Frame Generation](docs/frame-generation.md)** | Which generator works on which card, and the OptiScaler + MFG Unlocker setup for RTX 20/30 (2x–6x; method by maraciuca and ProcyonVan) |
 | **[CLI & Environment Variables Reference](docs/environment-variables.md)** | Every `larp.exe` command and `LARP_*` environment switch |
 
 ---
 
-## Original Stock Source vs. Enhanced Fork
+## <a name="original-stock-source-vs-enhanced-fork"></a>Original Stock Source (CNF) vs. LarpCity
 
-| Version | Branch / Release | Source ZIP |
+Both the **untouched original `larp` release (`1c2a608`)** and **LarpCity** (our enhanced build, the one this README describes) are preserved in this repository:
+
+| Version | Branch / Release | Direct Source ZIP |
 |---|---|---|
-| **Flint-VI (`main`)** | [`main`](https://github.com/VexFlint/Flint-VI/tree/main) / [**Latest Release**](https://github.com/VexFlint/Flint-VI/releases/latest) | [Download Source (.zip)](https://github.com/VexFlint/Flint-VI/archive/refs/heads/main.zip) |
-| **Upstream `larp`** | [`gamingwithhomie/larp`](https://github.com/gamingwithhomie/larp) | — |
+| **LarpCity (Recommended)** | [`main`](https://github.com/larpcity/larp/tree/main) / [**Latest Release**](https://github.com/larpcity/larp/releases/latest) | [Download LarpCity Source (.zip)](https://github.com/larpcity/larp/archive/refs/heads/main.zip) |
+| **Original Stock `larp` by CNF (`1c2a608`)** | [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch / `v1c2a608-stock-original` git tag (archive — not on the Releases page) | [Download Stock Source (.zip)](https://github.com/larpcity/larp/archive/refs/tags/v1c2a608-stock-original.zip) |
 
 ---
 
-## Quick Start
+## 5-Step Quick Start
 
-> **Clean Releases:** Download `Flint-VI-<tag>-linux-proton.zip` (Linux) or `Flint-VI-<tag>-windows.zip` (Windows) from [**Releases**](https://github.com/VexFlint/Flint-VI/releases/latest) — these contain only open-source binaries (`bin\flint-vi.exe`, `bin\shader-replace\`), scripts, and docs (zero proprietary/game DLLs; supply your own game files and optional FSR/DLSS DLLs).
+> **Easiest:** Download the **FULL** zip for your platform: **Windows NVIDIA** users should start with the [**latest Stable release**](https://github.com/larpcity/larp/releases/latest); **Windows AMD Radeon** and **Linux/Proton** users should check the [**Releases page**](https://github.com/larpcity/larp/releases) for their platform's latest build, including pre-releases. See [release channels](docs/releases.md#channels) before choosing a package. The FULL zip is the complete ready-to-run `Larp\` folder (`configure.cmd`, `series-s.cmd`, `series-x.cmd`, `bin\larp.exe`, `bin\dlss\`, `bin\fsr\`, `bin\D3D12\`, `bin\shader-replace\`). This is LarpCity's complete package: no CNF base package or files from another fork are needed. Extract it, run `configure.cmd` once (point it at your own game folder), then `series-x.cmd` / `series-s.cmd`. The smaller **UPDATE** zip is only for people who already have a working `Larp\` folder; use the UPDATE package for the same platform and follow that release's update instructions and shader/pipeline cache notes.
 
-1. **Linux / Proton:** run `./linux/setup.sh` once, place optional AMD FSR DLLs in `~/.local/share/larp/fsr/`, and launch with `./linux/run.sh`.
-2. **Windows:** point `LARP_GAME_EXE` / `larp.toml` at your local `game_scarlett_master.exe` and run `bin\flint-vi.exe run "<path>\game_scarlett_master.exe" --execute`.
-3. **NVIDIA GPUs — Set Shader Heap once** (open **Windows PowerShell as Administrator** and paste one line):
+1. **Extract the FULL release zip** for a first install. For an existing installation, follow the [UPDATE steps](docs/releases.md#updating-without-recompiling-shaders).
+2. **Run `configure.cmd`** and select your unpacked game folder (containing `game_scarlett_master.exe` and `.rpf` files).
+3. **NVIDIA GPUs — Set Shader Heap once.** In File Explorer, Shift-right-click the extracted folder containing `configure.cmd` and select **Copy as path**. Open **Windows PowerShell as Administrator**, type `cd -LiteralPath ` (including the space), paste the quoted folder path, and press Enter. From that folder run:
    ```powershell
-   & "C:\path\to\Flint-VI\bin\flint-vi.exe" nv-profile --mb 2048
+   .\bin\larp.exe nv-profile --mb 2048
    ```
-   *(Use `--mb 1024` for 8 GB VRAM cards; no NVIDIA Profile Inspector needed!)*
-4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe`, and set it to **High Performance** (your dedicated GPU).
-5. **Wait for shader compilation** at the top of the window to reach 100% — keyboard, mouse, and controller input are intentionally held until compilation finishes.
+   Use `--mb 1024` for 8–10 GB VRAM cards. Run `.\bin\larp.exe nv-profile` from the same folder to check the setting.
+4. **Laptops / CPUs with Integrated Graphics:** Go to **Windows Settings > System > Display > Graphics**, add `Larp\bin\larp.exe`, and set it to **High Performance** (your dedicated GPU).
+5. **Launch via `series-s.cmd`** (recommended for 8–12 GB VRAM) or **`series-x.cmd`** (16 GB+ VRAM). **Wait for the shader compilation counter at the top of the window to reach 100%** — keyboard, mouse, and controller input are intentionally held until compilation finishes!
 
 ---
 
@@ -78,64 +74,131 @@ All Linux/Proton fixes and PortWatch Lab tests in this repository were developed
 
 | Symptom / Error | Cause & Fix |
 |---|---|
-| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `bin\flint-vi.exe nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8–12 GB cards, set `stream_budget = 2500` in `options.ini`. |
-| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | **AMD `amdxc64` shader compiler crash.** Update `bin\flint-vi.exe` AND **delete the `cache` folder** before launching so broken cached DXIL is rebuilt. |
-| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `flint-vi.exe` to **High Performance** in Windows Graphics Settings, or set `stream_budget = 2000` in `options.ini`. |
+| **`exit -2005270523`** (`0x887A0005` after loading screen) | **GPU Device Removed.** On NVIDIA, run `& "C:\path\to\Larp\bin\larp.exe" nv-profile --mb 2048` (or `1024`) from **Admin PowerShell**. On 8 GB cards, use `series-s.cmd` and leave `stream_budget` unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default (automatic — see the [setup guide](docs/setup-and-quickstart.md)'s table; a manual value replaces the automatic one and can never raise the title's budget; not yet measured on 8 GB hardware); on 10 GB cards `stream_budget = 2500` remains the manual starting point; on 12 GB cards use the 12 GB row in the [setup guide](docs/setup-and-quickstart.md) (`3000` when using Series X). |
+| **`exit -1073741819`** (`0xC0000005` on **AMD RX 9060 XT / 9070 / 9070 XT**) | If the fault is in **`amdxc64.dll`** during shader compilation, update to the newest **Windows AMD** package from the **AMD Radeon [Test]** pre-release and clear `Larp\cache` before relaunching. See [release channels](docs/releases.md#channels). |
+| **`exit -1073740791`** (`WaterTarget: no host copy`) | **Wrong GPU or out of VRAM.** Force `Larp\bin\larp.exe` to **High Performance** in Windows Graphics Settings (fixes laptops/iGPUs), launch `series-s.cmd`, and on 8 GB cards leave `stream_budget` unset in `options.ini` and, if you use F10's new look (Menu style = new), Memory → Memory budgets → Streaming budget = default (automatic — see the [setup guide](docs/setup-and-quickstart.md)'s table; a manual value replaces the automatic one and can never raise the title's budget — on cards under 8 GiB a manual lower value may still be needed, below the automatic value for that card). |
 | **`exit -2147483645`** (`+0x3e42541` in `crashes.log` after title screen) | **Missing texture DB file.** Verify `<game_dir>\data\ttdb\graphics\ttdb_graphics.ttpf` (`34,411,776` bytes) exists — incomplete game dumps sometimes omit the `graphics\` subfolder. |
-| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** Fixed for `2560x1440`, `1920x1080`, `1664x936`, `1280x720` via legacy UI layout + 2 MiB-aligned UI pool sizing. |
-| **`Error: no replacement shaders: none of these folders exists`** | Place `flint-vi.exe` inside **`bin\`** next to `shader-replace\` (or set `LARP_SHADER_REPLACE`). |
-| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** if they hijack the controller. |
-| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
-| **Missing voice audio on phone calls** | Fixed via `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). |
+| **`exit -2147483645`** (`+0x247af2d` at `System Init`, Frame 0) | **Custom output resolution assert.** **Fixed in [v4+](https://github.com/larpcity/larp/releases/latest)** (`2560x1440`, `1920x1080`, `1664x936`, `1280x720` now launch cleanly via legacy UI layout + 2 MiB-aligned UI pool sizing). On older builds, delete `resolution = ...` from `settings.ini`. |
+| **`Error: no replacement shaders: none of these folders exists`** | You ran `larp.exe` outside the full Larp package. Place `larp.exe` inside **`Larp\bin\`** next to `shader-replace\`, `dlss\`, and `fsr\`, and launch via `series-s.cmd` / `series-x.cmd`. |
+| **Keyboard / Mouse / Controller doesn't respond at startup** | Wait for the pipeline compilation bar at the top of the screen to finish! For DualSense/controllers, also **close Steam and DS4Windows** so they don't hijack the controller. |
+| **Where is `controls.ini`? / How to transfer Darner saves?** | `controls.ini` is optional — copy [`docs/controls.example.ini`](docs/controls.example.ini) to `Larp\controls.ini` to customize keys. For saves, copy **both** `saves\` and `storage\` into `Larp\data\7952987A\` ([guide](docs/setup-and-quickstart.md#4-migrating-game-saves-darner--victory--foxhound--larp)). |
+| **Missing voice audio on phone calls** | **Fixed in [`v2026.12.05-enhanced-v5`](https://github.com/larpcity/larp/releases/latest) and later releases** — ported `DECODE_CONVERT_OPUS` + `CONVERT_PCM` sample-rate conversion (`xapu.dll`) and XMA2 overlap carry/resume (`acphal.dll`). Update `Larp\bin\larp.exe` to the latest release. |
 
 ---
 
-## Reporting Bugs (`flint-vi zip-logs`)
+## Reporting Bugs (`larp zip-logs`)
 
-If you hit an issue not covered above, generate a sanitized log archive (your **Windows username is automatically stripped**):
+If you hit an issue not covered above, generate a log archive. Before sharing, check file names and contents for personal information. The tool masks common Windows and Linux profile paths in text.
 
 ```powershell
-& "C:\path\to\Flint-VI\bin\flint-vi.exe" zip-logs
+& "C:\path\to\Larp\bin\larp.exe" zip-logs
 ```
 
-Attach the generated `logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and config in **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)**.
+For Linux/Proton, run `./linux/run.sh --zip-logs` from the extracted Linux package root instead. Do not invoke `bin/larp.exe zip-logs` directly: the wrapper sets the Wine paths and writable Pressure Vessel mounts needed for collection.
+
+Attach the generated `Larp\logs\larp-logs-*.zip` along with your GPU, driver version, CPU, RAM, and launcher (`series-s` / `series-x`) in **[GitHub Issues](https://github.com/larpcity/larp/issues)** or our **[Fluxer Community Channel](https://fluxer.gg/AIsq2bg7)**.
+
+For security issues, do **not** open a public issue with exploit details; see **[SECURITY.md](SECURITY.md)** for the private reporting path and download verification.
 
 ---
 
-## What's Added in This Fork (Up to v1.1.8)
+## What's Added in LarpCity
 
-### Recent Release Highlights
-- **v1.1.8 (Current Stable — Windows NVIDIA + Linux/Proton, Cache: NONE):**
-  - **Progressive host RAM leak fixed (#795, #826):** zeroes uninitialized padding in placed views, bounds `draw::State::persistent` buffer retention, and caps ownerless view-table entries (`LARP_OWNERLESS_VIEWS`).
-  - **5-second periodic stutters & GPU hitches fixed (#464, #497):** removes the blocking 5 s full-GPU `settle()` drain before upload sweep, adds targeted RT UAV barriers, stack-allocates `SetDescriptorHeaps`, and bounds descriptor reader spinning.
-  - **Audio stutter & crackle fixes (#515, #860):** decouples time-critical mixer reads from XMA voice decoding and adds `LARP_AUDIO_LOCK` to keep the APU heap locked in memory.
-  - **Hybrid-GPU laptop auto-selection (#852):** prefers `DXGI_GPU_PREFERENCE_HIGH_PERFORMANCE` hardware adapters supporting Enhanced Barriers instead of failing on Intel/AMD iGPUs.
-  - **DualSense R2 stuck-trigger fix (#875):** releases zero-strength mode `0x26` with `effect_off()` (`0x05`) and clears triggers + rumble cleanly on exit.
-  - **Display, Frame Gen & QoL (#804, #803, #870, #508, #824, #829, #753, #761, #736, #738, #821, #814, #869, #796, #741):** 240Hz+ DSC borderless "No Signal" fix, GPU-bound DLSS-FG pacer fixes, named NGX error codes, native `5120×1440` (32:9), reversible F10 graphics performance preset, F10 keyboard driving toggle, raw null UAV views, low-4 GiB startup cushion, `LARP_PIPELINE_BLOBS=0`, non-UTF-8 `zip-logs`, and `settings.ini` BOM fix.
-- **v1.1.8-amd (AMD Radeon [Test]):** includes all `v1.1.8` Stable fixes **plus** `LARP_NO_LIVE_QUADS` (the confirmed `#353`/`#430` live-quads kill-form fix for AMD `0x887A0006 DEVICE_HUNG` at world entry), `LARP_EVEN_PACING=1`, AMD typed integer stride-table fix, and >4 GiB element buffer view guard.
-- **v1.1.8-linux (Linux / Proton):** includes `#738` (`LARP_PIPELINE_BLOBS=0` for `#732` RADV/RDNA2), `#755` (SteamOS/UMA/APU & AMD Wine/RADV optimizations, adaptive Wine write-guard, event-driven FG pacer), Steam `libraryfolders.vdf` Proton auto-detection (`#720`), opt-in `LARP_RADV_TRANSFER_QUEUE=1` (`#498`/`#517`), and RAM-aware 16 GB compile worker protection (`#456`).
-- **v1.1.7:** driver/adapter/PIX-scoped Windows PSO blobs (`#376`), NVIDIA 616.x 40–139 GB `ptxas` OOM leak fix (`#249`/`#452`), RAM-aware 9/12 pipeline workers (~8% faster cold compile) + blob-writer exit flush, configurable `LARP_PIPELINE_CACHE_DIR` / `pipeline_cache_dir` (`#512`), MFG Unlocker auto-Streamline backend (`#492`/`#438`/`#473`), per-minute `memory:` diagnostics (`#468`), Agility SDK loader (`#139`), crash stack-dump/watchdog switches (`#140`), full mouse button mapping, and optional Defender cache exclusion `.bat`.
-- **v1.1.3 – v1.1.6:** `#335` BRDF/LUT drop fix, `#240` d16 integer view fix, `#227` dual-heap (1M + 2M) replacement shaders across all channels, `#153` vehicle auto-center & handbrake, `#296` live ultrawide HUD placement/scale, `#247` AMD loop register reduction, `#320`/`#301`/`#306` cross-page shader/readback/hot-path perf, `#309` `LARP_SKIP_INTRO`/`LARP_SKIP_BINK`, `#211` frame-82 audio lock fix, BC7 texture decode fix, native `3440×1440`, tabbed `F10` menu + live Controls editor, black ground tiles & save safety fixes.
-- **v1.0.6 – v1.1.2:** FULL ready-to-run zips, FG UI/HUD exclusion, MVFG any-GPU frame gen, Streamline FG, DittoSR, direct 1:1 mouse camera & world-map mouse, first-person view (`F7`), wave64 stall-guard retry, Wine/Proton fixes, phone-call Opus/XMA2 audio fix, custom resolutions (`1440p`/`1080p`/`936p`/`720p`), water mosaic fix, aspect-ratio pillarbox, and 9-language UI localisation.
+For current changes and shader/pipeline cache impact, read the [release notes](https://github.com/larpcity/larp/releases) for your platform. See the [release guide](docs/releases.md) for channel selection and update instructions.
 
 ### Core Built-in Features
-- **9-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Polski, Português (Brasil), Türkçe, 简体中文, and 繁體中文.
+- **11-Language UI Localisation (`--lang` / `LARP_LANGUAGE` / `F10` Language Menu):** English, Deutsch, Français, Español, Italiano, Polski, Português (Brasil), Русский, Türkçe, 简体中文, and 繁體中文.
 - **Full Mouse & Keyboard + Live `F10 → Controls` Editor (`LARP_CONTROLS=auto|mnk|pad`):** Raw Input mouse look, direct 1:1 camera, world-map mouse, full mouse-button bindings, keyboard driving toggle, and custom `controls.ini`.
 - **Native DualSense / DualSense Edge / DualShock 4 HID** (USB & Bluetooth) with rumble, lightbar (`LARP_DS_LIGHTBAR`), adaptive triggers (`LARP_DS_TRIGGERS=1`), and PlayStation / PC keycap prompts (`LARP_PROMPTS=auto|playstation|keys|xbox`).
-- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`.
+- **Upscalers & Frame Gen:** DLSS, FSR, DittoSR, MVFG, NVIDIA Streamline FG (`LARP_FG_BACKEND=streamline`, or picked automatically when `LARP_MFG_UNLOCKER=1` and the Streamline files are present), Reflex, HDR10 (`LARP_HDR=1`), live Exposure slider, and `LARP_MFG_UNLOCKER=1`. The multiplier is chosen in the MFG Unlocker menu (Backspace by default), not only in `F10`. Setup: [docs/setup-and-quickstart.md](docs/setup-and-quickstart.md#6-mfg-unlocker-and-streamline-dlss-frame-generation).
 - **Built-in Tools:** `larp nv-profile` (auto NVIDIA shader heap without Profile Inspector), `larp zip-logs` (sanitized log packager), startup hardware/driver advisor, `mods\` DLL/ASI loader, and `LARP_TRAINER=1`.
 
 ---
 
+### Quick-Reference Controls & Hotkeys
+
+| Key | Action |
+|---|---|
+| `F10` | Open in-game Settings, Language & live Controls editor |
+| `F7` | Toggle First-Person camera view |
+| `Backspace` | Open MFG Unlocker multiplier menu (when `LARP_MFG_UNLOCKER=1`) |
+
+### Common Issues & Quick Fixes
+
+- **Game fails to launch (`MSVCP140.dll` / `VCRUNTIME140.dll` missing):** Install the [Visual C++ 2015–2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+- **Black 3D screen on NVIDIA (`series-s`):** Ensure the `dlss\` folder is present next to `larp.exe` (or set `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`).
+- **Slow cold shader compilation / stutter:** Add a Windows Defender exclusion for your pipeline cache directory (`LARP_PIPELINE_CACHE_DIR`), or use the optional Defender cache exclusion `.bat` included in the release.
+
+
 ## Building from Source
 
-Requirements: Windows 10/11 x64, Rust (`stable`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
+Requirements: Windows 10/11 x64, Rust through [rustup](https://rustup.rs) (it installs the version pinned in `rust-toolchain.toml`), Visual Studio 2022 C++ Build Tools, and Windows 10/11 SDK (`dxc.exe`).
 
 ```powershell
-$env:RUSTUP_TOOLCHAIN = 'stable'
 cargo test --workspace
 cargo build --release -p larp
 # Then copy target\release\larp.exe into your Larp\bin\ folder!
+```
+
+### Building for a CPU without AVX-512
+
+rustc targets generic x86-64 by default. If your build picks up host-native codegen instead — for example `$env:RUSTFLAGS = '-C target-cpu=native'`, or the same in a user-level `.cargo\config.toml` — the `.exe` uses every instruction of the CPU that builds it. Built that way on a CPU with AVX-512 (Ryzen 7000 and newer, Intel 11th-gen desktop), it stops on an AVX2-only CPU with `0xC000001D` (invalid instruction) before it writes a log. Pin the AVX2 baseline when the build must also start on those CPUs:
+
+```powershell
+$previous = $env:RUSTFLAGS
+$env:RUSTFLAGS = "$previous -C target-cpu=x86-64-v3"
+cargo build --release -p larp
+$env:RUSTFLAGS = $previous
+```
+
+Cargo reads `CARGO_ENCODED_RUSTFLAGS` in preference to `RUSTFLAGS`, so if you already set it, append the flag there instead. Each Cargo-encoded argument is separated by the unit separator `0x1f` (`[char]0x1f` in PowerShell), and `-C` and its value are two arguments:
+
+```powershell
+$sep = [char]0x1f
+$baseline = "-C${sep}target-cpu=x86-64-v3"
+$previousEncoded = $env:CARGO_ENCODED_RUSTFLAGS
+$env:CARGO_ENCODED_RUSTFLAGS =
+    if ($previousEncoded) { "$previousEncoded$sep$baseline" } else { $baseline }
+cargo build --release -p larp
+$env:CARGO_ENCODED_RUSTFLAGS = $previousEncoded
+```
+
+`x86-64-v3` is a stricter baseline than AVX2 alone: rustc enables BMI1, F16C, LZCNT, MOVBE, POPCNT, CMPXCHG16B, XSAVE and the SSE4.x family on top of AVX2, BMI2 and FMA ([the full baseline](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)). Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has the whole baseline. Changing the rustc flags changes Cargo's fingerprints, so the next build without them recompiles the workspace.
+
+One consequence of setting either variable (the manual recipes above and the script below all do): Cargo gives `CARGO_ENCODED_RUSTFLAGS` precedence over `RUSTFLAGS`, and either over `build.rustflags` set in a config file. While one of the variables is set, rustflags from config files — this repo's `.cargo\config.toml` or a user-level one, including linker arguments and `--cfg` flags — therefore do not reach rustc for those builds. Flags already in the variables themselves are preserved (the baseline is appended to them) and both variables are restored afterwards; a flag that lives only in a config file must be moved into `RUSTFLAGS` (or the encoded variable) for such a build, or it applies again only from the next build without them.
+
+Target overrides in those variables do not combine cleanly with the appended baseline. A `-C target-feature` that enables a feature above x86-64-v3 survives it — `rustc --print cfg -C target-feature=+avx512f -C target-cpu=x86-64-v3` still reports `avx512f` — so the artifact would require AVX-512 and stop with `0xC000001D` on CPUs without it, the very failure this section prevents. A negation (`-C target-feature=-avx2`) drops a baseline feature, and a caller `-C target-cpu` is replaced by the appended baseline. Remove target-feature and target-cpu overrides from the variables when the artifact must run on every v3 CPU.
+
+`tools\build-windows-x86-64-v3.ps1` does the same for `larp.exe` and the diagnostics build, for Intel and AMD CPUs alike:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1
+```
+
+It writes `target\x86-64-v3\larp.exe` and `larp-diag.exe`, and keeps the caller's `RUSTFLAGS`. Copy them into `Larp\bin\`.
+
+### Running a source build in place
+
+`cargo build --release -p larp` makes `target\release\larp.exe` and compiles the replacement shaders into `target\shader-replace\`, which `target\release\larp.exe` finds on its own. The other runtime files are redistributable SDK files that are not in this repository; they come with the **FULL** release package. Copying `larp.exe` into a FULL package's `Larp\bin\` (above) gives it all of them. To run `target\release\larp.exe` where it was built, give it each piece:
+
+| Runtime piece | Where `larp.exe` looks | For `target\release\larp.exe` |
+|---|---|---|
+| Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside `larp.exe`, else the build tree's `target\shader-replace` | Nothing to do: `target\release\larp.exe` finds `target\shader-replace` on its own (#1897). With a custom `CARGO_TARGET_DIR`, set `LARP_SHADER_REPLACE` to that folder's `shader-replace`. Do not point it at `shaders\replace\`: those are the HLSL sources, and every file there is refused. |
+| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside `larp.exe` | Copy the package's `bin\D3D12\` folder to `target\release\D3D12\`, or take `D3D12Core.dll` and `d3d12SDKLayers.dll` from `build\native\bin\x64\` of the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2) (the version `apps/larp/src/agility.rs` asks for). Without it, larp runs on Windows' own D3D12 runtime, logs `D3D12 runtime: asking Windows for SDK version ... (no D3D12\D3D12Core.dll beside larp.exe)`, and byte-offset buffer views are off. |
+| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside `larp.exe` | Copy the package's `bin\dlss\` to `target\release\dlss\`, or set `LARP_DLSS_PATH` to it. |
+| FSR | `LARP_FSR_PATH`, else `fsr\` beside `larp.exe` | Copy the package's `bin\fsr\` to `target\release\fsr\`, or set `LARP_FSR_PATH` to it. With neither, FSR is unavailable. |
+| SDL3 (pads, optional) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside `larp.exe` | Not in the release package. If you want it (Switch Pro, 8BitDo and generic pads), take `SDL3.dll` from an official SDL 3.4.x or newer Windows x64 release, as in [controls-and-input.md §3](docs/controls-and-input.md#3-other-controllers-via-sdl3-switch-pro-8bitdo-generic-bluetoothusb-pads). Put it in `target\release\`, or set `LARP_SDL_PATH` to its folder. A DualSense read through SDL gets no adaptive triggers or light bar effects. Without it, larp's own backend reads XInput pads and DualSense / DualShock 4 pads over HID. By default it reads the PlayStation pads only while no XInput pad is connected. `LARP_DUALSENSE=1` reads both kinds, and `LARP_DUALSENSE=0` reads no PlayStation pad. |
+
+`larp.exe` links the Visual C++ runtime dynamically (it imports `MSVCP140.dll` and `VCRUNTIME140.dll`). Copied to a PC without the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe), it will not start, so install that there first.
+
+With no DLSS or FSR folder, nothing answers the title's upscaler and its own path runs; on NVIDIA with `series-s` that path can leave the 3D scene black (#81). Give larp the `dlss\` folder (or `LARP_UPSCALER=dlss` with `LARP_DLSS_PATH`) before reporting a black picture from a source build.
+
+A launch from the repository root, in PowerShell:
+
+```powershell
+$env:LARP_DLSS_PATH = 'C:\path\to\dlss'      # folder with nvngx_dlss.dll
+$env:LARP_UPSCALER  = 'dlss'
+& .\target\release\larp.exe run "C:\path\to\game_scarlett_master.exe" --execute --console series-s
 ```
 
 See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to join our triage/reviewer team.
@@ -145,15 +208,15 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules, CI checks, and how to j
 ## Credits, Contributors & License
 
 ### Upstream Foundations
-- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/gamingwithhomie/larp/tree/stock-original) branch.
-- **[VIctory](https://github.com/Marvisak/VIctory)** by Marvisak and contributors (`GPL-3.0-or-later`).
+- **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
+- **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`); the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
-- **[XCL](https://github.com/ivall/xcl)** by ivall and contributors (`GPL-2.0-only`) as behavioral reference.
+- **XCL** by ivall and contributors (`GPL-2.0-only`) as behavioral reference; the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 
 ### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made this fork possible:
-- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`.
-- **AMD RDNA Debugging, Live-Quads Breakthrough & Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`).
+Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made LarpCity possible:
+- **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
+- **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`, repository unavailable (HTTP 404)).
 - **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
 - **Controls, Input, Ultrawide, UI & Localisation:** `@greedtv92`, `@IndianStalker`, `@Kassadd`, `@860776819`, `@Logard0`, `@Lynat1k`, `@Wraithstalker90`, `@H-Bole`, `@Magn-coder`, `@SheppardX`, `@Omnicrash`, `@compl3xity1337`.
 - **Fluxer Community Moderators:** **Xinsys** (`Xinsys#6772`) and **NotPecunia** (`9soqko#7988`).

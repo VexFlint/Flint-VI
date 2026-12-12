@@ -73,57 +73,72 @@ pub(crate) fn opt_skip_untouched_lists() -> bool {
     )
 }
 
-/// Whether an opt-in flag is explicitly enabled: trimmed value is set and not
-/// `0` / `off` / `false` / `no` / empty.
-fn flag_opt_in(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| {
-            !v.is_empty()
-                && v != "0"
-                && !v.eq_ignore_ascii_case("off")
-                && !v.eq_ignore_ascii_case("false")
-                && !v.eq_ignore_ascii_case("no")
+/// `LARP_OPT_RECORD_PRIORITY` (opt-in, unlike the flags above): 1 (`1` or
+/// `on`) raises the title's recording threads to `THREAD_PRIORITY_HIGHEST`
+/// (`crate::list`'s `recording_priority`); 2 (`ab`) switches that at every
+/// frame-rate line, for a measurement in one run; 0 (unset or anything
+/// else) leaves them as the title made them.
+///
+/// Windows only, as the docs say: off Windows the setting is not read here
+/// at all and every reader reports 0, so raising the threads and the `ab`
+/// line are silent no-ops.
+pub(crate) fn opt_record_priority() -> u8 {
+    #[cfg(windows)]
+    {
+        *RECORD_PRIORITY.get_or_init(|| {
+            let mode = record_priority_mode(std::env::var_os("LARP_OPT_RECORD_PRIORITY").as_deref());
+            tracing::info!(mode, "perf: title recording threads at HIGHEST priority (LARP_OPT_RECORD_PRIORITY)");
+            mode
         })
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
-#[inline]
-fn opt_heap_scatter_for(on_wine: bool, value: Option<&std::ffi::OsStr>) -> bool {
-    on_wine && flag_opt_in(value)
+/// [`opt_record_priority`]'s mode, read once.
+#[cfg(windows)]
+static RECORD_PRIORITY: OnceLock<u8> = OnceLock::new();
+
+/// [`opt_record_priority`]'s mode if it has been read (at the first reset of
+/// a title list), else 0, without reading it: a report line asks this and
+/// says nothing of the setting before the title has recorded anything.
+/// Off Windows this is 0 without reading, like [`opt_record_priority`].
+pub(crate) fn record_priority_if_read() -> u8 {
+    #[cfg(windows)]
+    {
+        RECORD_PRIORITY.get().copied().unwrap_or(0)
+    }
+    #[cfg(not(windows))]
+    {
+        0
+    }
 }
 
-/// The fed heap's copies as one compute scatter (`crate::heapscatter`)
-/// instead of a `CopyBufferRegion` call each. Opt-in (`LARP_OPT_HEAP_SCATTER=1`,
-/// default off) and gated to Wine/Proton (`on_wine()`) because paired Windows
-/// NVIDIA A/B showed a graphics-queue wait regression (`-15%` FPS), whereas
-/// vkd3d-proton avoids ~9k `vkCmdCopyBuffer` calls per frame.
-#[inline]
-pub(crate) fn opt_heap_scatter() -> bool {
-    static ON: OnceLock<bool> = OnceLock::new();
-    *ON.get_or_init(|| {
-        let wine = crate::host::on_wine();
-        let env_val = std::env::var_os("LARP_OPT_HEAP_SCATTER");
-        let asked = flag_opt_in(env_val.as_deref());
-        let on = opt_heap_scatter_for(wine, env_val.as_deref());
-        if !wine && asked {
-            tracing::info!(
-                on,
-                "perf: LARP_OPT_HEAP_SCATTER ignored on native Windows (gated to Wine/Proton via on_wine())"
-            );
-        } else if on {
-            tracing::info!(
-                on,
-                "perf: fed heap copies as one compute scatter (LARP_OPT_HEAP_SCATTER, Wine/Proton opt-in)"
-            );
-        }
-        on
-    })
+/// The mode a value of `LARP_OPT_RECORD_PRIORITY` asks for, through the
+/// shared switch parser (`larp_core::switch::word_in`): the listed words
+/// (`0`, `off`, `1`, `on`, `ab`, case-insensitive, padding ignored) map to
+/// 0/0/1/1/2; unset or empty is 0, and any other spelling warns and is 0.
+/// See [`opt_record_priority`]. Compiled where it is used: Windows builds
+/// read it; tests anywhere exercise the parser (off Windows no reader calls
+/// it, so a non-Windows build without tests would leave it dead).
+#[cfg(any(windows, test))]
+fn record_priority_mode(value: Option<&std::ffi::OsStr>) -> u8 {
+    match larp_core::switch::word_in(
+        "LARP_OPT_RECORD_PRIORITY",
+        value,
+        &["0", "off", "1", "on", "ab"],
+    ) {
+        Some("1" | "on") => 1,
+        Some("ab") => 2,
+        _ => 0,
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use super::{flag_on, flag_opt_in, opt_heap_scatter_for};
+    use super::flag_on;
     use std::ffi::OsStr;
 
     #[test]
@@ -145,31 +160,21 @@ mod tests {
     }
 
     #[test]
-    fn opt_in_flags_default_off_and_require_explicit_enable() {
-        assert!(!flag_opt_in(None));
-        for v in ["", "  ", "0", "0 ", "off", "OFF", "false", "NO", "\t0\r\n"] {
-            assert!(
-                !flag_opt_in(Some(OsStr::new(v))),
-                "{v:?} should leave opt-in flag off"
-            );
+    fn record_priority_is_opt_in() {
+        use super::record_priority_mode;
+        for (v, mode) in [
+            (None, 0),
+            (Some(""), 0),
+            (Some("0"), 0),
+            (Some("off"), 0),
+            (Some("yes"), 0),
+            (Some("1"), 1),
+            (Some(" on "), 1),
+            (Some("ON"), 1),
+            (Some("ab"), 2),
+            (Some("AB\r\n"), 2),
+        ] {
+            assert_eq!(record_priority_mode(v.map(std::ffi::OsStr::new)), mode, "{v:?}");
         }
-        for v in ["1", "1 ", " 1", "on", "ON", "true", "yes"] {
-            assert!(
-                flag_opt_in(Some(OsStr::new(v))),
-                "{v:?} should enable opt-in flag"
-            );
-        }
-    }
-
-    #[test]
-    fn opt_heap_scatter_is_gated_to_wine() {
-        assert!(!opt_heap_scatter_for(false, None));
-        assert!(!opt_heap_scatter_for(false, Some(OsStr::new("1"))));
-        assert!(!opt_heap_scatter_for(false, Some(OsStr::new("on"))));
-        assert!(!opt_heap_scatter_for(true, None));
-        assert!(!opt_heap_scatter_for(true, Some(OsStr::new("0"))));
-        assert!(!opt_heap_scatter_for(true, Some(OsStr::new("off"))));
-        assert!(opt_heap_scatter_for(true, Some(OsStr::new("1"))));
-        assert!(opt_heap_scatter_for(true, Some(OsStr::new("true"))));
     }
 }

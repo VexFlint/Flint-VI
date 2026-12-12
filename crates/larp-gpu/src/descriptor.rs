@@ -56,6 +56,14 @@ struct Placement {
     size: u64,
 }
 
+#[cfg(test)]
+impl HeapDesc {
+    /// A shader-visible heap of `count` views.
+    pub(crate) fn views(count: u32) -> Self {
+        Self { kind: VIEWS_KIND, count, flags: SHADER_VISIBLE, nodes: 0 }
+    }
+}
+
 #[repr(C)]
 pub(crate) struct Heap {
     object: Object,
@@ -276,6 +284,52 @@ pub(crate) fn remake(handle: u64, by: host::By) {
     if let Some(Some(host)) = heap.host.get() {
         host.remake(index, handle, by);
     }
+}
+
+/// The view slots, as (title heap, index), that show a resource placed in
+/// one of `heaps`, by address those of replaced layouts of the title's alias
+/// pool (`crate::poolheap`), which their records do not name any more. The
+/// title releases the resources before it places the pool again, and writes
+/// its views into other slots; a slot it neither frees nor writes goes on
+/// showing one.
+pub(crate) fn slots_placed_in(heaps: &[usize]) -> Vec<(usize, u32)> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut slots = Vec::new();
+    for &(start, _, at) in live.iter() {
+        // SAFETY: registered heaps are live (removed when dropped, which
+        // waits for the lock held here).
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(step)) = (heap.host.get(), increment(heap.desc.kind)) {
+            let there = host.slots_placed_in(heaps, |index| start + u64::from(index) * u64::from(step));
+            slots.extend(there.into_iter().map(|index| (at, index)));
+        }
+    }
+    slots
+}
+
+/// Makes each of `slots` ([`slots_placed_in`]) again from its record, as a
+/// submission's drain does a buffer view, left null for the draw that reads
+/// it; null too if the record names no view, one that has ended, or a
+/// texture, whose view is made by what reads the slot next. One made again
+/// since it was found is left.
+/// How many let go of a resource in each of `heaps`. No submission in flight
+/// may read the slots.
+pub(crate) fn remake_placed_in(slots: &[(usize, u32)], heaps: &[usize]) -> Vec<usize> {
+    let live = SHADER_HEAPS.read().unwrap_or_else(|e| e.into_inner());
+    let mut let_go = vec![0; heaps.len()];
+    for &(at, index) in slots {
+        if !live.iter().any(|h| h.2 == at) {
+            continue;
+        }
+        // SAFETY: as in `slots_placed_in`.
+        let heap = unsafe { &*(at as *const Heap) };
+        if let (Some(Some(host)), Some(handle)) = (heap.host.get(), heap.handle(index))
+            && let Some(which) = host.remake_placed_in(index, handle, heaps)
+        {
+            let_go[which] += 1;
+        }
+    }
+    let_go
 }
 
 /// The title address of the top level that the structure view at `handle`
@@ -517,6 +571,9 @@ struct Views {
     /// ([`Views::entry`]). A placed view that no longer fits in a record
     /// becomes one of these, and nothing else ever frees it.
     ownerless: std::collections::VecDeque<(u32, u32)>,
+    /// One bit an entry: an entry of [`Views::ownerless`] asked for again
+    /// since it was queued or last passed over ([`Views::entry_kept`]).
+    asked_again: Vec<u64>,
     /// How many shapes of views of placed memory there are
     /// ([`SHAPE_PAGES`]; the number of each: [`SHAPE_INDEX`]).
     shapes: usize,
@@ -528,6 +585,7 @@ static VIEWS: std::sync::Mutex<Views> = std::sync::Mutex::new(Views {
     by_resource: std::collections::BTreeMap::new(),
     free: Vec::new(),
     ownerless: std::collections::VecDeque::new(),
+    asked_again: Vec::new(),
     shapes: 0,
 });
 const VIEW_TAG: u32 = u32::from_le_bytes(*b"vVIE");
@@ -583,25 +641,13 @@ static SHAPE_INDEX: [std::sync::atomic::AtomicU32; SHAPES * 2] =
     [const { std::sync::atomic::AtomicU32::new(0) }; SHAPES * 2];
 
 /// A shape's hash: its low bits place it in a thread's [`SHAPE_NUMBERS`],
-/// its high bits in [`SHAPE_INDEX`]. Uses 2 independent 64-bit lanes over
-/// paired u32 words to cut serial multiply latency ~4x vs word-by-word.
-#[inline]
+/// its high bits in [`SHAPE_INDEX`].
 fn shape_hash(shape: &Shape) -> u64 {
-    const K: u64 = 0x9E37_79B9_7F4A_7C15;
-    let mut h0 = u64::from(shape.0);
-    let mut h1 = K;
-    let mut i = 0;
-    while i < 14 {
-        let w0 = u64::from(shape.1[i]) | (u64::from(shape.1[i + 1]) << 32);
-        let w1 = u64::from(shape.2[i]) | (u64::from(shape.2[i + 1]) << 32);
-        h0 = (h0 ^ w0).wrapping_mul(K);
-        h1 = (h1 ^ w1).wrapping_mul(K);
-        h0 ^= h0 >> 29;
-        h1 ^= h1 >> 29;
-        i += 2;
+    let mut h = u64::from(shape.0);
+    for &word in shape.1.iter().chain(&shape.2) {
+        h = (h ^ u64::from(word)).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+        h ^= h >> 29;
     }
-    let mut h = (h0 ^ h1.rotate_left(31)).wrapping_mul(K);
-    h ^= h >> 29;
     h
 }
 
@@ -620,7 +666,7 @@ fn shape_indexed(shape: &Shape, h: u64) -> Result<u32, usize> {
 }
 
 /// Places of a thread's [`SHAPE_NUMBERS`].
-const SHAPE_NUMBERS_KEPT: usize = 1 << 11;
+const SHAPE_NUMBERS_KEPT: usize = 1 << 9;
 
 /// Shapes numbered, by where the number was had: the thread's own list,
 /// [`SHAPE_INDEX`], under [`VIEWS`]' lock (diagnostics builds).
@@ -911,19 +957,51 @@ impl Views {
 
     /// [`entry`](Self::entry), keeping at most `cap` entries of views
     /// without a resource (0: all).
+    ///
+    /// Past the cap the oldest entry goes, unless the title asked for its
+    /// view again since it was queued: that one is queued again (a second
+    /// chance) and the next oldest is looked at. Evicting by creation alone
+    /// dropped a view the title was still using, as on a drive back into
+    /// an area seen before, whose slots then read as no view (#3237). The
+    /// cap, and so the memory, stay as they were; each entry is passed over
+    /// at most once for each time it is asked for again.
     fn entry_kept(&mut self, view: View, cap: usize) -> [u32; 2] {
         let ownerless = view.resources() == [0, 0] && matches!(view, View::Constant(..) | View::Placed(..));
         let fresh = !self.index.contains_key(&view);
         let words = self.entry_made(view);
-        if ownerless && fresh {
-            self.ownerless.push_back((words[0], words[1]));
-            while cap != 0 && self.ownerless.len() > cap {
-                tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
-                let (i, generation) = self.ownerless.pop_front().expect("longer than cap");
+        if !ownerless {
+            return words;
+        }
+        let i = words[0] as usize;
+        let bit = 1u64 << (i % 64);
+        if !fresh {
+            if cap != 0 {
+                if self.asked_again.len() <= i / 64 {
+                    self.asked_again.resize(i / 64 + 1, 0);
+                }
+                self.asked_again[i / 64] |= bit;
+            }
+            return words;
+        }
+        if let Some(word) = self.asked_again.get_mut(i / 64) {
+            *word &= !bit;
+        }
+        // Room is made before the new entry is queued, so it is never the
+        // one passed over to.
+        while cap != 0 && self.ownerless.len() >= cap {
+            tell_once(1, || format!("views' table: entries without a resource reached their cap ({cap})"));
+            let (i, generation) = self.ownerless.pop_front().expect("as long as cap");
+            let (word, bit) = (i as usize / 64, 1u64 << (i % 64));
+            let current = self.list.get(i as usize).is_some_and(|&(_, g)| g == generation);
+            if current && self.asked_again.get(word).is_some_and(|bits| bits & bit != 0) {
+                self.asked_again[word] &= !bit;
+                self.ownerless.push_back((i, generation));
+            } else {
                 self.free_ownerless(i, generation);
             }
-            FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         }
+        self.ownerless.push_back((words[0], words[1]));
+        FILL[1].store(self.ownerless.len() as u64, std::sync::atomic::Ordering::Relaxed);
         words
     }
 
@@ -1029,6 +1107,7 @@ pub(crate) fn views_kept() -> [u64; 8] {
         views.free.len() as u64,
         views.list.capacity() as u64 * each
             + views.index.len() as u64 * each * 3 / 2
+            + views.asked_again.capacity() as u64 * 8
             + views.shapes.next_multiple_of(SHAPE_PAGE) as u64 * shape
             // (The index: a page for each shape until all its pages are touched.)
             + (views.shapes as u64 * 4096).min(SHAPES as u64 * 8),
@@ -1306,23 +1385,18 @@ pub(crate) fn writing(handle: u64) -> Writing {
     Writing(stripe)
 }
 
-/// Times [`read_record`] reads again before it sleeps 1 ms between reads.
+/// Spin iterations in [`read_record`] before sleeping 1 ms.
 ///
-/// A write is a few stores, so a reader that finds one under way for longer
-/// than this (tens of microseconds) meets a writer that is not running: one
-/// preempted between its count and its stores. Spinning on then can keep
-/// the writer's core taken, and a yield gives it only to threads ready on
-/// the reader's own processor, so the reader sleeps and lets the writer
-/// finish. 32 was too few: ordinary writes to other slots of the stripe
-/// then put recording threads to sleep, frame-time spikes of 50 to 100 ms
-/// (as measured on Windows).
+/// 32 spins (~1 µs) caused command-list recording threads to hit 1 ms sleeps
+/// on ordinary, unpreempted writes to other slots in the same stripe, producing
+/// periodic 50–100 ms frame-time spikes on Windows (first measured in #923).
+/// 2048 spins (~tens of µs) lets normal writers finish without sleeping while
+/// still backing off to 1 ms when a writer is genuinely preempted.
 const READ_SPINS: u32 = 2048;
 
 /// The first `N` words of the record at `handle` (3: tag, index,
 /// generation; 8: a view's whole record), never parts of two writes
-/// ([`Stripe`]). Reads again while a write of the stripe is under way, at
-/// most [`READ_SPINS`] times while the stripe's count stays the same, then
-/// 1 ms apart.
+/// ([`Stripe`]).
 pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     #[cfg(test)]
     use read_tests::{read_words, sleep, spin_loop};
@@ -1331,18 +1405,10 @@ pub(crate) fn read_record<const N: usize>(handle: u64) -> [u32; N] {
     use std::sync::atomic::{Ordering, fence};
     let stripe = stripe(handle);
     let mut spins_left = READ_SPINS;
-    let mut seen = None;
     #[cfg(feature = "diagnostics")]
     let mut again = false;
     loop {
         let before = stripe.load(Ordering::Acquire);
-        // The stripe moved since the last look: a writer is running, so
-        // the next write it meets gets the spins anew. Only a count that
-        // stays put (a writer stopped mid-write) runs them out.
-        if seen != Some(before) {
-            seen = Some(before);
-            spins_left = READ_SPINS;
-        }
         if before.is_multiple_of(STRIPE_DONE) {
             let words = read_words::<N>(handle);
             // The words are read before the stripe is read again.
@@ -1956,8 +2022,104 @@ static FUNCTIONS: Table<24> = {
 
 #[cfg(test)]
 mod tests {
-    use super::{SHAPES, due, fill_text, normalize_placed_desc, shape_of};
+    use super::{SHAPES, View, Views, due, fill_text, normalize_placed_desc, shape_of};
 
+    fn views() -> Views {
+        Views {
+            list: Vec::new(),
+            index: std::collections::BTreeMap::new(),
+            by_resource: std::collections::BTreeMap::new(),
+            free: Vec::new(),
+            ownerless: std::collections::VecDeque::new(),
+            asked_again: Vec::new(),
+            shapes: 0,
+        }
+    }
+
+    /// A view with no resource, told apart by `n`.
+    fn ownerless(n: u64) -> View {
+        View::Constant(0x1_0000 + n * 256, 256)
+    }
+
+    fn kept(views: &Views, n: u64) -> bool {
+        views.index.contains_key(&ownerless(n))
+    }
+
+    #[test]
+    fn unlimited_hits_do_not_allocate_second_chance_bits() {
+        let mut v = views();
+        for n in 0..130 {
+            let words = v.entry_kept(ownerless(n), 0);
+            assert_eq!(v.entry_kept(ownerless(n), 0), words);
+        }
+        assert_eq!(v.ownerless.len(), 130);
+        assert_eq!(v.asked_again.capacity(), 0);
+    }
+
+    #[test]
+    fn past_the_cap_the_oldest_view_not_asked_for_again_goes() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        // View 0 is asked for again (the title came back to it); then a
+        // fifth is made: view 1, the oldest not asked for again, goes.
+        v.entry_kept(ownerless(0), 4);
+        v.entry_kept(ownerless(4), 4);
+        assert!(kept(&v, 0), "a view asked for again keeps its entry");
+        assert!(!kept(&v, 1));
+        assert!((2..5).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn a_second_chance_is_used_up_when_not_asked_for_again() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(0), 4);
+        // Four new views: view 0 is passed over once, then goes in its turn.
+        for n in 4..8 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        assert!(!kept(&v, 0));
+        assert!((4..8).all(|n| kept(&v, n)));
+        assert_eq!(v.ownerless.len(), 4);
+    }
+
+    #[test]
+    fn every_view_asked_for_again_still_keeps_the_cap() {
+        let mut v = views();
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        for n in 0..4 {
+            v.entry_kept(ownerless(n), 4);
+        }
+        v.entry_kept(ownerless(4), 4);
+        assert_eq!(v.ownerless.len(), 4);
+        assert_eq!((0..5).filter(|&n| kept(&v, n)).count(), 4);
+        // All were passed over once; the oldest of them went.
+        assert!(!kept(&v, 0) && kept(&v, 4));
+    }
+
+    #[test]
+    fn a_freed_entry_made_again_for_another_view_starts_without_a_chance() {
+        let mut v = views();
+        for n in 0..2 {
+            v.entry_kept(ownerless(n), 2);
+        }
+        v.entry_kept(ownerless(1), 2);
+        // View 0 goes; its entry is made again for view 2.
+        v.entry_kept(ownerless(2), 2);
+        assert!(!kept(&v, 0));
+        let [i, _] = v.entry_kept(ownerless(3), 2);
+        // View 1 had a chance (passed over), view 2 had none: view 2 went
+        // now, and view 3 took its freed entry.
+        assert!(kept(&v, 1) && !kept(&v, 2) && kept(&v, 3));
+        assert_eq!(v.list[i as usize].0, ownerless(3));
+    }
     #[test]
     fn fill_line_is_due_once_per_interval() {
         let next = std::sync::atomic::AtomicU64::new(0);

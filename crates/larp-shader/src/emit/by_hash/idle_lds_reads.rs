@@ -52,20 +52,12 @@
     0xd2b169b82f67ec5b, // CS_RayPrePass_Alpha
     0xdd411d22d78b3625, // CS_GenerateRayBins
     0xdf3cf10a274e26ca, // CS_Emit_Static_Cylinder
+    // CS_Emit_Static_Sphere: inactive lanes can retain float bits as the address of the read at 0x4128.
+    0x06cf47dbd76827cd,
     0xe24dff38794241ab, // CS_AmbientMapSkyClassified16
     0xeae3498e6553afa8, // CS_CalcRasterClassificationListCounts
     0xe798cc38df9dabc0, // CS_LightMapPropagate
     0xf8f50ab85e7b10bb, // CS_DrawBatch
-    // Reads seen out of the group's memory on a host (an LDS fault in an Aftermath capture),
-    // each from lanes outside EXEC:
-    // - CS_CullWaterPatchesUsingCalmingInfo, and the plane-shot program (a read past the
-    //   group's 131 dwords).
-    // - TemporalResolve1_Alpha: a read of the group's uint[385] followed by a select that keeps
-    //   the value only in the lanes that run.
-    // - CS_CalcRTClassificationListCounts: the same form on the group's uint[929], in two
-    //   captures; its raster sibling eae3498e6553afa8 is above.
     0xcbf9b65f2249ba96, // CS_CullWaterPatchesUsingCalmingInfo
-    0xbad01f53f53248e5, // plane-shot
-    0x34992f2b65a789a5, // TemporalResolve1_Alpha
-    0x67353810417f6c19, // CS_CalcRTClassificationListCounts
+    0xbad01f53f53248e5, // plane-shot LDS fault (131 dwords)
 ]

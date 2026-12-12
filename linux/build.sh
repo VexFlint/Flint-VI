@@ -19,7 +19,7 @@ usage() {
   cat <<'EOF'
 Usage: linux/build.sh [options] [-- cargo-args...]
 
-Cross-compile larp.exe (x86_64-pc-windows-msvc) and shaders on Linux.
+Cross-compile flint-vi.exe (x86_64-pc-windows-msvc) and shaders on Linux.
 
 Options:
   --diag               Build with profile 'diag' and '--features diagnostics'
