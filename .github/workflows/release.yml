@@ -90,6 +90,8 @@ jobs:
           tag_name: ${{ steps.tag.outputs.name }}
           name: Flint-VI ${{ steps.tag.outputs.name }}
           generate_release_notes: true
+          # A tag with -rc is a test build: published as a pre-release, not as Latest.
+          prerelease: ${{ contains(steps.tag.outputs.name, '-rc') }}
           files: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
