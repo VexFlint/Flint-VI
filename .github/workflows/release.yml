@@ -63,6 +63,9 @@ jobs:
           # Windows package: binary, shaders, docs, license
           mkdir -p "dist/Flint-VI-${TAG}-windows"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
+          # Installer and play launcher at the root: the installer picks the game
+          # folder and puts a "Flint-VI" shortcut on the desktop.
+          cp docs/launchers/Instalar-Flint-VI.bat docs/launchers/Jogar-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
 
           # Linux / Proton package: adds linux/ launcher scripts
           mkdir -p "dist/Flint-VI-${TAG}-linux-proton"

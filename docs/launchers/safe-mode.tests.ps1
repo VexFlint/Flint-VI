@@ -1,11 +1,11 @@
 #requires -Version 5.1
 <#
 .SYNOPSIS
-    Exercises 6-Play-Safe-Mode.bat against a mock bin\larp.exe.
+    Exercises 6-Play-Safe-Mode.bat against a mock bin\flint-vi.exe.
 
 .DESCRIPTION
     Copies the launcher into a temporary Larp runtime and replaces
-    bin\larp.exe with a small compiled helper that records its arguments and
+    bin\flint-vi.exe with a small compiled helper that records its arguments and
     safe-mode environment and exits with a controlled code. The game is
     never started.
 
@@ -114,9 +114,9 @@ function Install-MockLarp {
         (Join-Path $env:WINDIR 'Microsoft.NET\Framework\v4.0.30319\csc.exe')
     ) | Where-Object { Test-Path -LiteralPath $_ } | Select-Object -First 1
     if (-not $csc) {
-        throw 'csc.exe (.NET Framework 4) was not found; cannot build the mock larp.exe'
+        throw 'csc.exe (.NET Framework 4) was not found; cannot build the mock flint-vi.exe'
     }
-    $exe = Join-Path $Root 'bin\larp.exe'
+    $exe = Join-Path $Root 'bin\flint-vi.exe'
     & $csc /nologo /target:exe "/out:$exe" $source | Out-Null
     if ($LASTEXITCODE -ne 0 -or -not (Test-Path -LiteralPath $exe)) {
         throw "csc.exe failed to build $exe"
@@ -249,7 +249,7 @@ if (-not (Test-Path -LiteralPath $Launcher)) {
 
 $roots = @()
 try {
-    Write-Host 'Safe Mode launcher tests (mock bin\larp.exe; the game is not started)'
+    Write-Host 'Safe Mode launcher tests (mock bin\flint-vi.exe; the game is not started)'
     foreach ($case in @(
         @{ Name = 'clean'; Run = { param($r) Test-CleanExit $r } },
         @{ Name = 'retry'; Run = { param($r) Test-RetryOnce $r } }
