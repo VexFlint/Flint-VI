@@ -94,6 +94,7 @@ fn base_settings() -> SettingsKeyInputs<'static> {
         loop_report: false,
         mesh_edge_flags: false,
         ps_keep_waterfall_enabled: false,
+        legacy_mul_one_compare: false,
         extra_switches: &EMPTY_SWITCHES,
     }
 }

@@ -13,9 +13,12 @@
 #   draws        draws per frame (the workload: a change that lowers it is not a speed-up)
 #   busy         how busy larp says the card was (percent)
 #
-# Rules for comparing two builds or settings (see docs/benchmark.md):
-#   run them interleaved (A B A B ...), at least 3 each, with the same save,
-#   resolution and upscaler; "draws" must match within 1%.
+# Rules for comparing two builds or settings:
+#   run them interleaved (A B B A ...), at least 5 each, with the same save,
+#   resolution and upscaler. Draws per frame vary a few percent from run to
+#   run (traffic, load timing): compare frame time at equal draws (fit
+#   ms/frame = a + b*draws + c*B over every run) rather than raw FPS, and
+#   treat a build that lowers draws as drawing less, not as faster.
 #
 # Do not start it from a program that reads /proc/<pid>/smaps of its children
 # (the Claude desktop app does, once a minute): that holds the game's memory
