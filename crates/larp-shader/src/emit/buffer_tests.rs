@@ -1018,6 +1018,49 @@ mod gpu {
             }
         }
 
+        struct ResetLegacyMul(Option<bool>);
+        impl Drop for ResetLegacyMul {
+            fn drop(&mut self) {
+                crate::emit::lower::TEST_LEGACY_MUL.set(self.0);
+            }
+        }
+
+        /// `LARP_LEGACY_MUL=1` (one compare, `min(|a|, |b|) == 0`) gives the same bits as the
+        /// two-compare lowering on every edge pair, and on a denormal beside a large factor
+        /// (whose product is a normal number where the host keeps denormals).
+        #[test]
+        fn legacy_mul_one_compare_matches_baseline_across_edge_cases() {
+            let mut extra = EDGE_F32.to_vec();
+            extra.extend([1.0e30f32.to_bits(), (-3.0e38f32).to_bits(), 0x007F_FFFF, 0x7F80_0001]);
+            let mut cases = Vec::new();
+            for &a in &extra {
+                for &b in &extra {
+                    cases.push([a, b, 0, 0]);
+                }
+            }
+            let body = [vop2(0x07, 0, 2, vgpr(1))];
+            let prev = crate::emit::lower::TEST_LEGACY_MUL.replace(Some(false));
+            let _guard = ResetLegacyMul(prev);
+            let base = eval_shader(0, &body, &cases);
+            let base_dxil = with_float_bits(0, || build_valu_cs(&body).dxil);
+            crate::emit::lower::TEST_LEGACY_MUL.set(Some(true));
+            assert_ne!(
+                with_float_bits(0, || build_valu_cs(&body).dxil),
+                base_dxil,
+                "LARP_LEGACY_MUL=1 must change the lowering it is measured by"
+            );
+            let one = eval_shader(0, &body, &cases);
+            for ((label_b, b_res), (label_o, o_res)) in base.iter().zip(one.iter()) {
+                assert_eq!(label_b, label_o);
+                for (&[a, b, ..], (&g0, &g1)) in cases.iter().zip(b_res.iter().zip(o_res.iter())) {
+                    assert!(
+                        bits_match_nan_aware(g1, g0),
+                        "{label_o} legacy_mul one compare ({a:#010x}, {b:#010x}): got {g1:#010x}, base {g0:#010x}"
+                    );
+                }
+            }
+        }
+
         #[test]
         fn med3_bit2_matches_baseline_for_all_permutations_and_edge_cases() {
             let single_cases: Vec<[u32; 4]> = EDGE_F32.iter().map(|&a| [a, 0, 0, 0]).collect();

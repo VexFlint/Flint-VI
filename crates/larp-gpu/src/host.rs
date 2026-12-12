@@ -3310,6 +3310,7 @@ fn create() -> windows::core::Result<Host> {
                 wine = on_wine(),
                 heap_first_lane = larp_shader::emit::heap_first_lane_enabled(),
                 bvh_fences = larp_shader::emit::bvh_fences_enabled(),
+                legacy_mul_one_compare = larp_shader::emit::legacy_mul_one_compare(),
                 "host device: AMD card (the translation's amdxc64 workarounds apply under Windows only)"
             );
         }

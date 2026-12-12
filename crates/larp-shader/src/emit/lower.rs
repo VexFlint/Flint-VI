@@ -2323,6 +2323,32 @@ pub fn bvh_fences_enabled() -> bool {
     }
 }
 
+/// Whether [`Lower::legacy_mul`] tests both factors with one compare. The product's bits are
+/// the same either way. On by default on AMD cards: on the RX 9070 XT under amdxc64 the
+/// title's costliest compute program (`0x08789A75…`, the water) took 18.6% less time per
+/// group (one capture of each, 2026-12-11). `LARP_LEGACY_MUL=0` leaves it out, `=1` asks it
+/// on any card.
+pub fn legacy_mul_one_compare() -> bool {
+    #[cfg(test)]
+    if let Some(on) = TEST_LEGACY_MUL.get() {
+        return on;
+    }
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        match std::env::var("LARP_LEGACY_MUL").ok().as_deref().map(str::trim) {
+            Some("1") => Some(true),
+            Some("0") => Some(false),
+            _ => None,
+        }
+    });
+    asked.unwrap_or_else(host_is_amd)
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(crate) static TEST_LEGACY_MUL: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+
 #[cfg(test)]
 thread_local! {
     static TEST_HOST_FLOAT_BITS: std::cell::Cell<Option<u32>> = const { std::cell::Cell::new(None) };
@@ -5651,6 +5677,19 @@ impl<'a> Lower<'a> {
                 let z = self.s.m.cmp(c, pred::OEQ, asked, zero);
                 return self.s.m.select(c, z, zero, m);
             }
+        }
+        // One compare for both factors (`LARP_LEGACY_MUL=1`): `min(|a|, |b|) == 0` holds
+        // exactly where `a == 0 || b == 0` does. DXIL's FMin returns the other source
+        // where one is NaN, so a NaN beside a zero still gives the zero and two NaNs give
+        // NaN; a denormal minimum compares as the host's compare flushes it, as `a == 0`
+        // did. Under amdxc64 this drops a compare and the scalar `or` of two lane masks,
+        // a round trip between the vector and scalar units.
+        if legacy_mul_one_compare() {
+            let fa = self.unary(6, a);
+            let fb = self.unary(6, b);
+            let least = self.binary(36, fa, fb);
+            let z = self.s.m.cmp(c, pred::OEQ, least, zero);
+            return self.s.m.select(c, z, zero, m);
         }
         let az = self.s.m.cmp(c, pred::OEQ, a, zero);
         let bz = self.s.m.cmp(c, pred::OEQ, b, zero);
