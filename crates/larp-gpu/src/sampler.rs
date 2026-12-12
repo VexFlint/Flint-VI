@@ -4,6 +4,7 @@
 //! translation.)
 
 use windows::Win32::Graphics::Direct3D12::*;
+use std::sync::OnceLock;
 
 /// The fields both forms share.
 #[derive(Debug, Clone, Copy, PartialEq)]
