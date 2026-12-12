@@ -291,12 +291,14 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
 fi
 
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-# Flint-VI: at most 5 shader/pipeline workers. With more than 5, the async
-# path stops working (reported by Vex from play on the RX 9070 XT, 2026-12-11;
-# not yet measured here). 5 is below larp's RAM-aware default on every machine
-# it targets, so 16 GB systems stay protected (#456, #755). Set
-# LARP_PRELOAD_THREADS to override (it sets both the menu and in-game count).
-export LARP_PRELOAD_THREADS="${LARP_PRELOAD_THREADS:-5}"
+# Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
+# RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
+# Flint-VI: 5 recording threads, the title's own count. With 6 to 8, larp
+# turns the title's async compute off (apps/larp/src/subrender.rs); with 5
+# it stays on, as on the console. Measured on Windows (RX 9070 XT, water):
+# 38.4 FPS, the same as 8, so this is for parity, not speed. Not measured
+# on Linux yet. LARP_SUBRENDER_WORKERS=8 gives larp's default back.
+export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-5}"
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-512}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
