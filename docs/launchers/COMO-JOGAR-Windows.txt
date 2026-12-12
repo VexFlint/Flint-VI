@@ -16,6 +16,9 @@ O Flint-VI não traz nenhum arquivo do jogo.
      Espere a barra terminar antes de mexer no controle ou no teclado.
    - F10 = configurações (upscaler, console Series S/X, gráficos),
      F9 = overlay, Alt+Enter = tela cheia.
+   - Teclado e controle funcionam juntos. As legendas dos botões trocam
+     sozinhas: usou o teclado, aparecem as teclas; pegou o controle, aparecem
+     os botões do controle (Xbox ou PlayStation).
 
 Se der erro: a janela preta mostra o código e junta os logs num zip.
 Mande esse zip (confira antes se não tem dado pessoal) e o modelo da sua placa.
@@ -38,6 +41,7 @@ You need your own copy of the game (the folder with game_scarlett_master.exe).
 3. Start the game from that shortcut. The first start compiles shaders (bar at
    the top of the screen): wait for it before using the pad or keyboard.
    F10 = settings, F9 = overlay, Alt+Enter = fullscreen.
+   Keyboard and pad both work; button prompts follow the last device used.
 
 On an error the console window shows the exit code and zips the logs: send
 that zip (check it for personal data first) and your GPU model.
