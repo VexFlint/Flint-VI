@@ -12542,6 +12542,15 @@ impl HostList {
         *self.leases.lock().unwrap_or_else(|e| e.into_inner()) = [None, None, None];
     }
 
+    /// Whether this is a compute list (`D3D12_COMMAND_LIST_TYPE_COMPUTE`),
+    /// as the title's async compute queue records: it takes no output-merger
+    /// or rasterizer state.
+    pub(crate) fn is_compute(&self) -> bool {
+        // SAFETY: a live list; the call only reads the type it was made with.
+        let kind = unsafe { self.list.GetType() };
+        kind == windows::Win32::Graphics::Direct3D12::D3D12_COMMAND_LIST_TYPE_COMPUTE
+    }
+
     /// Whether the list was given back ([`HostList::release`]) and not
     /// opened since: it holds nothing, and its allocator may have been
     /// reset, so it is not to be run.
