@@ -115,8 +115,7 @@ fn missing_slots<'a, T>(
 const DISPLAY_RESOLUTION_MV: u32 = 1 << 1;
 const MV_JITTERED: u32 = 1 << 2;
 const DEPTH_INVERTED: u32 = 1 << 3;
-
-/// FSR's optional automatic exposure adjustment.
+/// FSR's optional automatic exposure adjustment (`FFX_UPSCALE_ENABLE_AUTO_EXPOSURE`, 0x20).
 const AUTO_EXPOSURE: u32 = 1 << 5;
 
 static WITHOUT_AUTO_EXPOSURE: OnceLock<bool> = OnceLock::new();
@@ -267,36 +266,6 @@ fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
-/// The upscaler version `LARP_FSR_VERSION` asks for (a name or a prefix such
-/// as `4.1` or `3.1.6`), when AMD's runtime offers one; `None` leaves the
-/// runtime's newest.
-fn upscaler_version_override(library: ffx::Library) -> Option<u64> {
-    if library != ffx::Library::Amd {
-        return None;
-    }
-    let requested = std::env::var("LARP_FSR_VERSION").ok()?;
-    let req = requested.trim();
-    if req.is_empty() {
-        return None;
-    }
-    let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
-    match crate::fsrfg::newest_matching(req, &offered) {
-        Some((id, name)) => {
-            tracing::info!(requested = req, selected = %name, id, "FSR upscaler: LARP_FSR_VERSION selected provider");
-            Some(id)
-        }
-        None => {
-            let list = offered.iter().map(|(_, n)| n.as_str()).collect::<Vec<_>>().join(", ");
-            tracing::warn!(
-                requested = req,
-                offered = %list,
-                "FSR upscaler: LARP_FSR_VERSION matched no offered provider; using runtime default"
-            );
-            None
-        }
-    }
-}
-
 /// The title's `ffxCreateContextDescUpscale` made on the PC runtime: its
 /// flags and sizes, its version description, the host device's backend in
 /// place of its console's, and a message callback of ours (the title gives
@@ -319,23 +288,38 @@ pub(crate) fn create(library: ffx::Library, desc: *const u8) -> (Context, u32) {
     let Some(api) = ffx::api(library) else { return refused("no FidelityFX runtime", ffx::ERROR) };
     let Some(mut backend) = ffx::backend() else { return refused("no host device", ffx::ERROR) };
     let version = title_version(desc);
-    // `LARP_FSR_VERSION` (AMD only): the upscaler offered under that name or
-    // prefix, chained after the title's version description. The chain is
-    // linked from its tail, so no description is written after a pointer to
-    // it is taken.
-    let mut pinned = upscaler_version_override(library).map(|id| ffx::OverrideVersion {
-        header: Header::new(ffx::OVERRIDE_VERSION),
-        version: id,
-    });
-    let tail: *mut Header = pinned.as_mut().map_or(std::ptr::null_mut(), |ov| &raw mut ov.header);
-    let mut version_desc = UpscaleVersion {
-        header: Header { kind: ffx::CREATE_UPSCALE_VERSION, next: tail },
-        version: version.unwrap_or(0),
-    };
+    let mut version_desc = UpscaleVersion { header: Header::new(ffx::CREATE_UPSCALE_VERSION), version: version.unwrap_or(0) };
+    let mut override_desc = std::env::var("LARP_FSR_VERSION")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty())
+        .and_then(|want| {
+            let offered = ffx::versions(library, ffx::CREATE_UPSCALE);
+            let found = offered.iter().find(|(_, name)| name == &want || name.starts_with(&format!("{want}.")));
+            if found.is_none() {
+                static SAID: std::sync::Once = std::sync::Once::new();
+                let names: Vec<&str> = offered.iter().map(|(_, name)| name.as_str()).collect();
+                SAID.call_once(|| {
+                    tracing::warn!(requested = %want, ?names, "FSR: LARP_FSR_VERSION names no version the runtime offers; its own pick is made (said once)");
+                });
+            }
+            found
+                .cloned()
+                .map(|(id, name)| {
+                    tracing::info!(requested = %want, selected = %name, id = format_args!("{id:#x}"), "FSR: overriding upscaler version (LARP_FSR_VERSION)");
+                    ffx::OverrideVersion {
+                        header: Header::new(ffx::OVERRIDE_VERSION),
+                        version: id,
+                    }
+                })
+        });
     if version.is_some() {
+        if let Some(ref mut ov) = override_desc {
+            version_desc.header.next = &mut ov.header;
+        }
         backend.header.next = &mut version_desc.header;
-    } else if !tail.is_null() {
-        backend.header.next = tail;
+    } else if let Some(ref mut ov) = override_desc {
+        backend.header.next = &mut ov.header;
     }
     let mut create = CreateUpscale {
         header: Header { kind: ffx::CREATE_UPSCALE, next: &mut backend.header },
