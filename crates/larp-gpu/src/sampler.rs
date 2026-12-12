@@ -196,12 +196,22 @@ mod tests {
 /// and road textures at flat angles; other samplers stay as they are. Unset:
 /// 16 on an AMD host, the title's levels elsewhere; `0` or `off` keeps the
 /// title's levels. From SousaTrashBin/larp a46b0a1 (larp-winner b615502).
+/// Whether the host card is AMD's, said by the host as its device is made
+/// ([`set_host_amd`]), before any static sampler: [`anisotropy_floor`] runs
+/// inside the host's making and cannot ask `crate::host::host()` there.
+static HOST_AMD: OnceLock<bool> = OnceLock::new();
+
+/// See [`HOST_AMD`].
+pub(crate) fn set_host_amd(amd: bool) {
+    let _ = HOST_AMD.set(amd);
+}
+
 pub(crate) fn anisotropy_floor() -> Option<u32> {
     static FLOOR: OnceLock<Option<u32>> = OnceLock::new();
     *FLOOR.get_or_init(|| {
         let text = std::env::var("LARP_ANISOTROPY").ok();
         let floor = match text.as_deref() {
-            None => crate::host::host().is_some_and(|h| h.is_amd()).then_some(16),
+            None => HOST_AMD.get().copied().unwrap_or(false).then_some(16),
             text => parse_floor(text),
         };
         if let Some(n) = floor {

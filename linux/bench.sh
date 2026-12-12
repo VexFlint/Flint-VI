@@ -72,12 +72,24 @@ exe="$REPO_ROOT/target/x86_64-pc-windows-msvc/release/flint-vi.exe"
   env | grep -E '^(LARP_|VKD3D_|RADV_|MESA_|DXVK_|PROTON_)' | sort
 } >"$out/run-info.txt"
 
+# larp leaves a crash marker when the game is ended by force, and the next
+# start then runs in safe mode (Series S, windowed, its own pipeline cache).
+# This script ends the game by force on purpose: it removes the marker its own
+# run left, and refuses to start over one it did not leave.
+marker="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}/safe-mode.marker"
+if [[ -e "$marker" ]]; then
+  echo "bench: $marker exists: the last start did not exit cleanly, so this one would run in safe mode." >&2
+  echo "bench: start the game once normally and quit from its menu, or remove the file if that run was a benchmark." >&2
+  exit 5
+fi
+
 setsid "$SCRIPT_DIR/run.sh" "$@" >"$out/console.log" 2>&1 &
 group=$!
 stop() {
   kill -TERM -- "-$group" 2>/dev/null || true
   for _ in $(seq 30); do pgrep -x gamescope-wl >/dev/null || break; sleep 1; done
   kill -KILL -- "-$group" 2>/dev/null || true
+  rm -f -- "$marker"
 }
 trap stop EXIT
 
@@ -90,6 +102,7 @@ for _ in $(seq 3600); do
   sleep 1
 done
 [[ -n "$t0" ]] || { echo "bench: no input after an hour" >&2; exit 4; }
+if grep -aq 'SAFE MODE' "$out/console.log"; then echo "bench: the game started in safe mode, not measured" >&2; exit 5; fi
 
 from=$((load_wait + settle))
 to=$((from + seconds))
@@ -126,6 +139,8 @@ for line in lines:
             if m: busy.append(int(m.group(1)))
 if not frames:
     sys.exit("bench: no frame reports in the window (did the save load? try --load-wait)")
+if draws and st.mean(draws) < 500:
+    sys.exit(f"bench: {st.mean(draws):.0f} draws per frame: a menu or loading screen, not the world (try --load-wait)")
 with open(f"{out}/run-info.txt") as f:
     words = f.read().split()
 info = dict(w.split("=", 1) for w in words if w.split("=", 1)[0] in ("exe_sha", "git"))

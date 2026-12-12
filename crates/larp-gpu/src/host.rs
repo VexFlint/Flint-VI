@@ -4242,6 +4242,15 @@ fn create() -> windows::core::Result<Host> {
             crate::pix::mark_attached();
         }
         let device = create_host_device()?;
+        // Whether the card is AMD's, for the samplers primed next: they are
+        // made while the host is (`host()` would wait on itself there).
+        crate::sampler::set_host_amd(
+            CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+                .and_then(|factory| factory.EnumAdapterByLuid::<IDXGIAdapter3>(device.GetAdapterLuid()))
+                .ok()
+                .and_then(|a| a.GetDesc1().ok())
+                .is_some_and(|d| desc_amd(&d)),
+        );
         // Before anything else has a static sampler.
         crate::pipeline::samplers::prime(&device);
         crate::tdr::log();
