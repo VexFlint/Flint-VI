@@ -293,12 +293,9 @@ fi
 export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
-# Flint-VI: 5 recording threads, the title's own count. With 6 to 8, larp
-# turns the title's async compute off (apps/larp/src/subrender.rs); with 5
-# it stays on, as on the console. Measured on Windows (RX 9070 XT, water):
-# 38.4 FPS, the same as 8, so this is for parity, not speed. Not measured
-# on Linux yet. LARP_SUBRENDER_WORKERS=8 gives larp's default back.
-export LARP_SUBRENDER_WORKERS="${LARP_SUBRENDER_WORKERS:-5}"
+# LARP_SUBRENDER_WORKERS left unset: larp then records with 8 threads and the
+# title's async compute off. Measured on Linux (RX 9070 XT, house deck, 3x60 s
+# each, 2026-12-11): 8 threads 28.7 FPS vs 5 threads (async on) 26.8 FPS.
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-512}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
