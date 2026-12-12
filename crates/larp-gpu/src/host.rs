@@ -3490,6 +3490,13 @@ fn create() -> windows::core::Result<Host> {
         let nvidia = vendor == Some(0x10de);
         let amd = vendor == Some(0x1002);
         larp_shader::emit::set_host_nvidia(nvidia);
+        larp_shader::emit::set_host_amd(amd);
+        if larp_shader::emit::legacy_mul_one_compare() {
+            tracing::info!(
+                amd,
+                "shader translation: legacy multiply tests both factors with one compare (LARP_LEGACY_MUL)"
+            );
+        }
         let ps_keep_waterfall_default =
             ps_keep_waterfall_default_for(amd, on_wine(), barycentrics_supported(&device) == Some(false));
         larp_shader::emit::set_ps_keep_waterfall_default(ps_keep_waterfall_default);

@@ -85,6 +85,8 @@ fn build() -> &'static [u8; 32] {
         if larp_shader::emit::ps_keep_waterfall_enabled() {
             hash.update(b"ps_keep_waterfall");
         }
+        // `LARP_LEGACY_MUL`: on by default on AMD cards, so the card decides it too.
+        hash.update(&[u8::from(larp_shader::emit::legacy_mul_one_compare())]);
         // So are the switches a translation reads: without them here a
         // run with a translator switch set is served the translations an
         // earlier run of the same executable cached with the switch unset.
