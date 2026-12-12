@@ -72,7 +72,11 @@ jobs:
           }
           function Assert-Signed([string]$Path, [string]$Signer) {
             $s = Get-AuthenticodeSignature -LiteralPath $Path
-            if ($s.Status -ne 'Valid' -or $s.SignerCertificate.Subject -notmatch ('^CN=' + [regex]::Escape($Signer) + '(,|$)')) {
+            # The signer's organization: Microsoft signs the VC++ runtime as
+            # "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation".
+            $subject = $s.SignerCertificate.Subject
+            $escaped = [regex]::Escape($Signer)
+            if ($s.Status -ne 'Valid' -or ($subject -notmatch ('^CN=' + $escaped + '(,|$)') -and $subject -notmatch ('(^|, )O=' + $escaped + '(,|$)'))) {
               throw "$Path is not validly signed by $Signer (status $($s.Status), subject $($s.SignerCertificate.Subject))"
             }
           }
