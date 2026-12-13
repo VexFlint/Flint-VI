@@ -381,6 +381,7 @@
         "overlay.pipelines_loaded": "Yüklenen",
         "overlay.pipelines_skipped": "Atlanan",
         "overlay.pipelines_new": "Yeni",
+        "pause.exit_game": "Oyundan çık",
         "perf.01pct_low": "%0,1 düşük",
         "perf.1pct_low": "%1 düşük",
         "perf.budget_left": "Kalan bütçe",

@@ -66,7 +66,7 @@ fn clone_object(
 }
 
 fn screen(source: &[u8]) -> Vec<u8> {
-    let row = clone_object(
+    let settings_row = clone_object(
         source,
         42_533..49_476,
         &[
@@ -77,12 +77,23 @@ fn screen(source: &[u8]) -> Vec<u8> {
             (48_906..48_922, "LARP_PAUSE_SETTINGS", true),
         ],
     );
+    let exit_row = clone_object(
+        source,
+        42_533..49_476,
+        &[
+            (43_104..43_120, "to_larp_exit", true),
+            (44_918..44_948, "PREFAB_List_Item_LarpExit", true),
+            (46_404..46_423, "index_game", true),
+            (46_897..46_922, "index_game_focus", true),
+            (48_906..48_922, "LARP_PAUSE_EXIT", true),
+        ],
+    );
     let (before, after) = source.split_at(49_476);
-    [before, &row, after].concat()
+    [before, &settings_row, &exit_row, after].concat()
 }
 
 fn flow(source: &[u8]) -> Vec<u8> {
-    let link = clone_object(
+    let settings_link = clone_object(
         source,
         3_909..3_983,
         &[
@@ -90,7 +101,15 @@ fn flow(source: &[u8]) -> Vec<u8> {
             (3_958..3_975, "larp_settings_event", true),
         ],
     );
-    let event = clone_object(
+    let exit_link = clone_object(
+        source,
+        3_909..3_983,
+        &[
+            (3_919..3_932, "to_larp_exit", false),
+            (3_958..3_975, "larp_exit_event", true),
+        ],
+    );
+    let settings_event = clone_object(
         source,
         8_026..8_187,
         &[
@@ -98,13 +117,25 @@ fn flow(source: &[u8]) -> Vec<u8> {
             (8_111..8_125, "LARP_OPEN_SETTINGS", true),
         ],
     );
+    let exit_event = clone_object(
+        source,
+        8_026..8_187,
+        &[
+            (8_044..8_063, "larp_exit_event", true),
+            (8_111..8_125, "LARP_EXIT_GAME", true),
+        ],
+    );
     let return_link = clone_object(source, 5_436..5_540, &[(5_454..5_460, "next", false)]);
     let close_objects = [0xff; 4];
     [
         &source[..3_983],
-        &link,
+        &settings_link,
+        &exit_link,
         &source[3_983..10_323],
-        &event,
+        &settings_event,
+        &return_link,
+        &close_objects,
+        &exit_event,
         &return_link,
         &close_objects,
         &source[10_323..],
@@ -143,7 +174,7 @@ mod tests {
     }
 
     #[test]
-    fn screen_clones_one_row_and_preserves_surrounding_bytes() {
+    fn screen_clones_settings_and_exit_rows_and_preserves_surrounding_bytes() {
         let source = fixture(
             106_766,
             &[
@@ -167,6 +198,17 @@ mod tests {
             &source[46_922..48_906],
             b"\x14\0\0\0LARP_PAUSE_SETTINGS\0",
             &source[48_922..49_476],
+            &source[42_533..43_104],
+            b"\x0d\0\0\0to_larp_exit\0",
+            &source[43_120..44_918],
+            b"\x1a\0\0\0PREFAB_List_Item_LarpExit\0",
+            &source[44_948..46_404],
+            b"\x0b\0\0\0index_game\0",
+            &source[46_423..46_897],
+            b"\x11\0\0\0index_game_focus\0",
+            &source[46_922..48_906],
+            b"\x10\0\0\0LARP_PAUSE_EXIT\0",
+            &source[48_922..49_476],
             &source[49_476..],
         ]
         .concat();
@@ -174,7 +216,7 @@ mod tests {
     }
 
     #[test]
-    fn flow_inserts_links_and_event_and_preserves_surrounding_bytes() {
+    fn flow_inserts_links_and_events_and_preserves_surrounding_bytes() {
         let source = fixture(
             10_614,
             &[
@@ -192,11 +234,25 @@ mod tests {
             &source[3_932..3_958],
             b"\x14\0\0\0larp_settings_event\0",
             &source[3_975..3_983],
+            &source[3_909..3_919],
+            b"\x0c\0to_larp_exit",
+            &source[3_932..3_958],
+            b"\x10\0\0\0larp_exit_event\0",
+            &source[3_975..3_983],
             &source[3_983..10_323],
             &source[8_026..8_044],
             b"\x14\0\0\0larp_settings_event\0",
             &source[8_063..8_111],
             b"\x13\0\0\0LARP_OPEN_SETTINGS\0",
+            &source[8_125..8_187],
+            &source[5_436..5_454],
+            b"\x04\0next",
+            &source[5_460..5_540],
+            &[0xff; 4],
+            &source[8_026..8_044],
+            b"\x10\0\0\0larp_exit_event\0",
+            &source[8_063..8_111],
+            b"\x0f\0\0\0LARP_EXIT_GAME\0",
             &source[8_125..8_187],
             &source[5_436..5_454],
             b"\x04\0next",

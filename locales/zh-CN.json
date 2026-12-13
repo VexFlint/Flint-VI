@@ -384,6 +384,7 @@
         "overlay.pipelines_loaded": "已加载",
         "overlay.pipelines_skipped": "已跳过",
         "overlay.pipelines_new": "新建",
+        "pause.exit_game": "退出游戏",
         "perf.01pct_low": "0.1% 低帧",
         "perf.1pct_low": "1% 低帧",
         "perf.budget_left": "剩余显存预算",

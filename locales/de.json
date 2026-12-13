@@ -384,6 +384,7 @@
         "overlay.pipelines_loaded": "Geladen",
         "overlay.pipelines_skipped": "Übersprungen",
         "overlay.pipelines_new": "Neu",
+        "pause.exit_game": "Spiel beenden",
         "perf.01pct_low": "0,1%-Low",
         "perf.1pct_low": "1%-Low",
         "perf.budget_left": "Restbudget",

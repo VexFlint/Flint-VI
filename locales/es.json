@@ -382,6 +382,7 @@
         "overlay.pipelines_loaded": "Cargadas",
         "overlay.pipelines_skipped": "Omitidas",
         "overlay.pipelines_new": "Nuevas",
+        "pause.exit_game": "Salir del juego",
         "perf.01pct_low": "0,1% mín.",
         "perf.1pct_low": "1% mín.",
         "perf.budget_left": "Presupuesto libre",
