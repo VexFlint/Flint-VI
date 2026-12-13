@@ -80,10 +80,12 @@ mod reset_due_tests {
     }
 
     #[test]
-    fn a_change_waits_for_the_titles_first_fidelityfx_context() {
+    fn a_change_waits_for_the_titles_render_phases() {
         let (performance, quality) = (of(FSR, 0.5), of(FSR, 2.0 / 3.0));
         assert!(!reset_due(performance, quality, false));
         assert!(reset_due(performance, quality, true));
+        assert!(!reset_due(of(OWN, 0.5), of(FSR, 0.5), false));
+        assert!(reset_due(of(OWN, 0.5), of(FSR, 0.5), true));
     }
 
     #[test]
@@ -91,11 +93,6 @@ mod reset_due_tests {
         let quality = of(FSR, 2.0 / 3.0);
         assert!(!reset_due(NOT_TAKEN, quality, true));
         assert!(!reset_due(quality, quality, true));
-    }
-
-    #[test]
-    fn the_titles_own_upscaler_has_no_context_to_wait_for() {
-        assert!(reset_due(of(OWN, 0.5), of(FSR, 0.5), false));
     }
 }
 
@@ -149,12 +146,6 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
 
-/// The title has made its first FidelityFX context ([`create_context`]):
-/// its renderer is up. A frame reset it is asked for before then, while it
-/// still makes its first targets, reads an object it has not made yet
-/// (0xc0000005 at `larp-image+0x577d579`, read 0x13, seen on a yes to the
-/// recommended settings in the first seconds), so the request waits for it.
-static TITLE_CONTEXT_MADE: AtomicBool = AtomicBool::new(false);
 
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
@@ -308,13 +299,13 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it. While the title answered on the FidelityFX path has not made
-/// its first context, nothing is raised ([`TITLE_CONTEXT_MADE`]): what is
-/// asked waits, and is taken at the first frame after it.
+/// taken it. Not before the title's render phases are built
+/// ([`reset_due`]): what is asked waits, and is taken at the first frame
+/// after them.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && reset_due(taken, asked_for(), TITLE_CONTEXT_MADE.load(Relaxed)) {
+    if request != 0 && reset_due(taken, asked_for(), crate::pipeline::render_phases_built()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -323,11 +314,18 @@ pub fn render_frame_begins() {
 }
 
 /// Whether the title's frame reset is to be asked for: it was answered
-/// (`taken`), what is asked differs, and the title is past making its
-/// renderer: on the FidelityFX path (DLSS, FSR, DittoSR answer) once it made
-/// its context; with its own upscaler there is no context to wait for.
-fn reset_due(taken: u64, asked: u64, context_made: bool) -> bool {
-    taken != NOT_TAKEN && taken != asked && (context_made || upscaler_of(taken) == OWN)
+/// (`taken`), what is asked differs, and its render phases are built.
+///
+/// The reset runs the title's list of reset callbacks
+/// (`g_frame_reset_request` at +0x75de420, the list at +0x75ddc18, walked
+/// at +0x24735d9), and some read renderer objects the title makes on its
+/// way to the world: +0x7b97610 (read at +0x577d590) and +0x8615fe8 (read
+/// at +0x577d44d). Asked for in the first seconds of a run, as a yes to the
+/// recommended settings is, the reset read them null: 0xc0000005 at
+/// +0x577d579 (read 0x13), and with only the FidelityFX context awaited at
+/// +0x577d480 (read 0xc68). The render phases are built after both.
+fn reset_due(taken: u64, asked: u64, phases_built: bool) -> bool {
+    taken != NOT_TAKEN && taken != asked && phases_built
 }
 
 /// The upscaler that answers as the title was last told, or as asked
@@ -1371,7 +1369,6 @@ pub extern "system" fn create_context(context: *mut *mut c_void, desc: *const u8
     );
     // SAFETY: the title's slot for the context.
     unsafe { context.write(Box::into_raw(Box::new(ctx)).cast()) };
-    TITLE_CONTEXT_MADE.store(true, Relaxed);
     code
 }
 

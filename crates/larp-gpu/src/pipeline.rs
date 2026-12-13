@@ -1058,6 +1058,11 @@ pub fn wait_until_all_made() {
     make::wait_until_all_made();
 }
 
+/// The title's render phases are built (`make::render_phases_built`).
+pub(crate) fn render_phases_built() -> bool {
+    make::render_phases_built()
+}
+
 /// The detour that calls [`wait_until_all_made`] is placed
 /// (`make::render_phases_hooked`).
 pub fn render_phases_hooked() {
