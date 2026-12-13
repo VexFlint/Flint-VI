@@ -25,4 +25,5 @@ Send that zip (check it for personal data first) and your GPU model.
 Included in the package (official, signed files, unchanged):
 - bin\D3D12: Microsoft DirectX 12 Agility SDK 1.620.2 (license in bin\D3D12\LICENSE.txt)
 - bin\fsr: AMD FidelityFX SDK 2.4.0, FSR 4 (license in bin\fsr\LICENSE.md)
+- bin\dlss: NVIDIA DLSS 310.9.16, upscaler and frame generation (license in bin\dlss\LICENSE.txt)
 - bin\msvcp140.dll, vcruntime140*.dll: Microsoft Visual C++ Runtime

@@ -35,6 +35,7 @@ What the Windows package holds:
 | `bin\shader-replace\` | Compiled replacement shaders |
 | `bin\D3D12\` | Microsoft DirectX 12 Agility SDK 1.620.2 (unmodified, signed) |
 | `bin\fsr\` | AMD FidelityFX SDK 2.4.0 / FSR 4 (unmodified, signed) |
+| `bin\dlss\` | NVIDIA DLSS 310.9.16, upscaler and frame generation (unmodified, signed) |
 | `bin\msvcp140.dll`, `bin\vcruntime140*.dll` | Microsoft Visual C++ runtime |
 
 `cache\`, `data\` (settings and saves) and `logs\` are created next to the launchers on the first start. The release workflow fetches each runtime from its publisher and checks it by SHA-256 and Authenticode; the repository itself holds none of them.
@@ -120,7 +121,7 @@ To run it where it was built, give it each runtime piece:
 | Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside the exe, else `target\shader-replace` |
 | Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (from the package's `bin\D3D12\`, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
 | FSR | `LARP_FSR_PATH`, else `fsr\` beside the exe |
-| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (not in the Flint-VI package) |
+| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (from the package's `bin\dlss\`) |
 | SDL3 (optional: Switch Pro, 8BitDo, generic pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside the exe (not in the package) |
 
 `flint-vi.exe` links the Visual C++ runtime dynamically, so a PC without the package's `bin\*.dll` needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
@@ -151,6 +152,14 @@ $env:CARGO_ENCODED_RUSTFLAGS =
 cargo build --release -p larp
 $env:CARGO_ENCODED_RUSTFLAGS = $previousEncoded
 ```
+
+`tools\build-windows-x86-64-v3.ps1` does this for `flint-vi.exe` and the diagnostics build `flint-vi-diag.exe`, and restores the caller's flags afterwards:
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File tools\build-windows-x86-64-v3.ps1
+```
+
+It writes both to `target\x86-64-v3\`.
 
 `x86-64-v3` is a stricter baseline than AVX2 alone: rustc enables BMI1, F16C, LZCNT, MOVBE, POPCNT, CMPXCHG16B, XSAVE and the SSE4.x family on top of AVX2, BMI2 and FMA ([the full baseline](https://en.wikipedia.org/wiki/X86-64#Microarchitecture_levels)). Every Intel CPU from Haswell (2013) and every AMD CPU from Excavator (2015) has the whole baseline. Changing the rustc flags changes Cargo's fingerprints, so the next build without them recompiles the workspace.
 

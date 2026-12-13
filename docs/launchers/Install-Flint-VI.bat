@@ -67,6 +67,9 @@ if exist "%LARP_ROOT%\bin\fsr\amd_fidelityfx_loader_dx12.dll" (
 ) else (
     echo   WARNING: bin\fsr is not here. The game runs, but without the FSR upscaler.
 )
+if exist "%LARP_ROOT%\bin\dlss\nvngx_dlss.dll" (
+    echo   OK: bin\dlss ^(NVIDIA DLSS, used on GeForce RTX cards^).
+)
 echo.
 
 echo [4/4] Creating the "Flint-VI" desktop shortcut...
