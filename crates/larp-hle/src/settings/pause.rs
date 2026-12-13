@@ -14,6 +14,8 @@ use larp_loader::{
 // Series 1.0.2.1: the pause menu's own resources, found by content hash.
 const OPEN_LARP_SETTINGS: u32 = 0xb7feaa4a;
 const LABEL_KEY: u32 = 0x53860577;
+const EXIT_LARP_GAME: u32 = 0x2a52d971;
+const EXIT_LABEL_KEY: u32 = 0x70632269;
 // The stock pause row's PM_INDX_SET text key, resolved by the game's language.
 const SETTINGS_LABEL_KEY: u32 = 0x2226fb22;
 static LABELS: Mutex<Vec<std::ffi::CString>> = Mutex::new(Vec::new());
@@ -207,6 +209,9 @@ unsafe extern "system" fn lookup_text(
     key: u32,
     policy: u32,
 ) -> *const std::ffi::c_char {
+    if key == EXIT_LABEL_KEY {
+        return exit_label();
+    }
     // SAFETY: the detour publishes the original trampoline before it patches
     // the entry, and the trampoline has the title's text lookup ABI.
     let original = unsafe {
@@ -236,36 +241,57 @@ unsafe extern "system" fn lookup_text(
     localized_label(stock)
 }
 
-/// The title's own word for settings, in whatever language it is set to.
-fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
-    if stock.is_empty() {
-        return c"Settings PC".as_ptr();
+/// Returns a stable NUL-terminated pointer for `bytes`, caching it in [`LABELS`].
+fn cached_label(bytes: &[u8], fallback: &'static std::ffi::CStr) -> *const std::ffi::c_char {
+    if bytes.is_empty() {
+        return fallback.as_ptr();
     }
-    let suffix = b" PC";
     let mut labels = LABELS.lock().unwrap_or_else(|e| e.into_inner());
-    if let Some(label) = labels
-        .iter()
-        .find(|label| label.as_bytes().strip_suffix(suffix) == Some(stock))
-    {
+    if let Some(label) = labels.iter().find(|label| label.as_bytes() == bytes) {
         return label.as_ptr();
     }
     // CString owns a separate allocation. Its bytes stay live for the
     // title even when it retains a pointer across language changes.
-    let mut label = stock.to_vec();
-    label.extend_from_slice(suffix);
-    let Ok(label) = std::ffi::CString::new(label) else {
-        return c"Settings PC".as_ptr();
+    let Ok(label) = std::ffi::CString::new(bytes) else {
+        return fallback.as_ptr();
     };
     let ptr = label.as_ptr();
     labels.push(label);
     ptr
 }
 
-/// Takes the pause menu's own open event; every other event is the title's.
+/// The Exit Game pause-menu label, following the active layer language.
+fn exit_label() -> *const std::ffi::c_char {
+    cached_label(
+        larp_core::i18n::text("pause.exit_game").as_bytes(),
+        c"Exit Game",
+    )
+}
+
+/// The title's own word for settings, in whatever language it is set to.
+fn localized_label(stock: &[u8]) -> *const std::ffi::c_char {
+    if stock.is_empty() {
+        return c"Settings PC".as_ptr();
+    }
+    let mut label = stock.to_vec();
+    label.extend_from_slice(b" PC");
+    cached_label(&label, c"Settings PC")
+}
+
+/// Takes the pause menu's own events (`Settings PC` and `Exit Game`); every
+/// other event is the title's.
 fn takes_event(event: u32) -> bool {
-    if ACTIVE.load(Ordering::Acquire) && event == OPEN_LARP_SETTINGS {
+    if !ACTIVE.load(Ordering::Acquire) {
+        return false;
+    }
+    if event == OPEN_LARP_SETTINGS {
         tracing::info!("pause menu: opening LARP settings");
         super::menu::request_open();
+        return true;
+    }
+    if event == EXIT_LARP_GAME {
+        tracing::info!("pause menu: exiting game");
+        crate::modules::lifecycle::end_title("pause menu: exit game", Box::new(|| {}));
         return true;
     }
     false
@@ -275,6 +301,26 @@ fn takes_event(event: u32) -> bool {
 mod tests {
     use super::*;
     use std::ffi::CStr;
+
+    fn joaat_lower(s: &[u8]) -> u32 {
+        let mut h = 0u32;
+        for &b in s {
+            h = h.wrapping_add(u32::from(b.to_ascii_lowercase()));
+            h = h.wrapping_add(h << 10);
+            h ^= h >> 6;
+        }
+        h = h.wrapping_add(h << 3);
+        h ^= h >> 11;
+        h.wrapping_add(h << 15)
+    }
+
+    #[test]
+    fn pause_event_and_label_hashes_match_rage_joaat() {
+        assert_eq!(joaat_lower(b"LARP_OPEN_SETTINGS"), OPEN_LARP_SETTINGS);
+        assert_eq!(joaat_lower(b"LARP_PAUSE_SETTINGS"), LABEL_KEY);
+        assert_eq!(joaat_lower(b"LARP_EXIT_GAME"), EXIT_LARP_GAME);
+        assert_eq!(joaat_lower(b"LARP_PAUSE_EXIT"), EXIT_LABEL_KEY);
+    }
 
     #[test]
     fn pause_label_follows_the_titles_translation() {
@@ -289,6 +335,14 @@ mod tests {
             assert_eq!(unsafe { CStr::from_ptr(label) }, expected);
             assert_eq!(localized_label(stock.to_bytes()), label);
         }
+    }
+
+    #[test]
+    fn exit_label_is_cached_and_non_empty() {
+        let a = exit_label();
+        let b = exit_label();
+        assert_eq!(a, b);
+        assert!(!unsafe { CStr::from_ptr(a) }.to_bytes().is_empty());
     }
 
     #[test]

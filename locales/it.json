@@ -381,6 +381,7 @@
         "overlay.pipelines_loaded": "Caricate",
         "overlay.pipelines_skipped": "Saltate",
         "overlay.pipelines_new": "Nuove",
+        "pause.exit_game": "Esci dal gioco",
         "perf.01pct_low": "0,1% peggiore",
         "perf.1pct_low": "1% peggiore",
         "perf.budget_left": "Budget residuo",

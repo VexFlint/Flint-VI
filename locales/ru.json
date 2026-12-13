@@ -378,6 +378,7 @@
     "overlay.pipelines_loaded": "Загружено",
     "overlay.pipelines_skipped": "Пропущено",
     "overlay.pipelines_new": "Новые",
+    "pause.exit_game": "Выйти из игры",
     "perf.01pct_low": "0.1% low",
     "perf.1pct_low": "1% low",
     "perf.budget_left": "Остаток бюджета",

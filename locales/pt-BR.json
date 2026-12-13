@@ -380,6 +380,7 @@
         "overlay.pipelines_loaded": "Carregados",
         "overlay.pipelines_skipped": "Ignorados",
         "overlay.pipelines_new": "Novos",
+        "pause.exit_game": "Sair do jogo",
         "perf.01pct_low": "0,1% low",
         "perf.1pct_low": "1% low",
         "perf.budget_left": "Orçamento restante",

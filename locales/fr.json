@@ -384,6 +384,7 @@
         "overlay.pipelines_loaded": "Chargés",
         "overlay.pipelines_skipped": "Ignorés",
         "overlay.pipelines_new": "Nouveaux",
+        "pause.exit_game": "Quitter le jeu",
         "perf.01pct_low": "0,1% low",
         "perf.1pct_low": "1% low",
         "perf.budget_left": "Budget restant",
