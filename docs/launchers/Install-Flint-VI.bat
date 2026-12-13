@@ -79,6 +79,15 @@ if errorlevel 1 (
 )
 echo.
 
+echo A second shortcut, "Flint-VI (Light)", starts the game with lighter settings
+echo (Series S, 1080p, 30 fps cap) for weaker PCs and 6-8 GB graphics cards.
+choice /c YN /m "Create the Light shortcut too"
+if errorlevel 2 goto :larp_no_light
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$desk = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desk 'Flint-VI (Light).lnk'; $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = Join-Path $env:LARP_ROOT 'Play-Flint-VI-Light.bat'; $s.WorkingDirectory = $env:LARP_ROOT; $s.IconLocation = (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') + ',0'; $s.Description = 'Flint-VI (Light)'; $s.Save(); if (Test-Path -LiteralPath $lnk) { Write-Host ('OK: shortcut created at ' + $lnk) -ForegroundColor Green } else { exit 1 }"
+if errorlevel 1 echo ERROR: could not create the shortcut. You can still open Play-Flint-VI-Light.bat directly.
+:larp_no_light
+echo.
+
 choice /c YN /m "Open Flint-VI now"
 if errorlevel 2 exit /b 0
 start "Flint-VI" "%LARP_ROOT%\Play-Flint-VI.bat"

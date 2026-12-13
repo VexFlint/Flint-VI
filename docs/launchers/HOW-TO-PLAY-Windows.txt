@@ -18,6 +18,11 @@ Flint-VI ships none of the game's files.
      F9 = overlay, Alt+Enter = fullscreen.
    - Keyboard and pad work together. Button prompts follow the last device
      used: keys for the keyboard, buttons for the pad (Xbox or PlayStation).
+   - Weaker PC or a 6-8 GB graphics card? Use the "Flint-VI (Light)" shortcut
+     (or Play-Flint-VI-Light.bat): Series S, 1080p, balanced upscaling,
+     textures 1 level down, 30 fps cap. The game runs at about 20-30 fps on
+     every card (the processor is the limit), so Light mostly saves video
+     memory and keeps the frame rate steady.
 4. To update to a newer release later:
    - Double-click Update-Flint-VI.bat (while the game is closed).
    - It downloads and verifies the latest release while keeping your saves
