@@ -27,7 +27,7 @@ jobs:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
 
       - name: Determine release tag
         id: tag
@@ -40,10 +40,12 @@ jobs:
           fi
 
       - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@stable
+        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
+        with:
+          toolchain: stable
 
       - name: Cache Cargo dependencies
-        uses: Swatinem/rust-cache@v2
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
       - name: Run workspace unit tests
         run: cargo test --workspace --locked
@@ -55,12 +57,12 @@ jobs:
         shell: pwsh
         run: |
           # Unmodified, signed redistributables that flint-vi.exe loads from
-          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR) or by a
+          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR, DLSS) or by a
           # valid Microsoft signature (VC++ runtime, taken from this runner's
           # Visual Studio redist folder). Anything else fails the build.
           $ErrorActionPreference = 'Stop'
           $rt = 'dist-runtimes'
-          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/vcrt", "$rt/tmp" | Out-Null
+          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt", "$rt/tmp" | Out-Null
           function Get-Pinned([string]$Uri, [string]$Out, [string]$Sha) {
             & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $Out $Uri
             if ($LASTEXITCODE -ne 0) { throw "download failed: $Uri" }
@@ -103,6 +105,20 @@ jobs:
           & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/fsr/LICENSE.md" "$fsr/docs/license.md"
           if ($LASTEXITCODE -ne 0) { throw 'FidelityFX license download failed' }
 
+          # NVIDIA DLSS 310.9.16 signed DLLs (upscaler + frame generation) from NVIDIA/DLSS at tag v310.9.16;
+          # its license allows them in an application's package, with the license beside them.
+          $dlss = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689'
+          $dlssPins = @{
+            'nvngx_dlss.dll'  = 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E'
+            'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
+          }
+          foreach ($name in $dlssPins.Keys) {
+            Get-Pinned "$dlss/lib/Windows_x86_64/rel/$name" "$rt/dlss/$name" $dlssPins[$name]
+            Assert-Signed "$rt/dlss/$name" 'NVIDIA Corporation'
+          }
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/dlss/LICENSE.txt" "$dlss/LICENSE.txt"
+          if ($LASTEXITCODE -ne 0) { throw 'DLSS license download failed' }
+
           # Microsoft Visual C++ runtime, app-local (flint-vi.exe imports MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1).
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
           $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
@@ -114,7 +130,7 @@ jobs:
           Write-Host "VC++ runtime from $($crt.FullName)"
 
           # The only DLLs the packaging step may ship: exactly these files.
-          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/vcrt" -Filter *.dll |
+          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt" -Filter *.dll |
             ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower() } |
             Set-Content -LiteralPath "$rt/allowed-dlls.sha256" -Encoding ascii
           Remove-Item -Recurse -Force "$rt/tmp"
@@ -138,10 +154,10 @@ jobs:
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
           # Installer and play launcher at the root: the installer picks the game
           # folder and puts a "Flint-VI" shortcut on the desktop.
-          cp docs/launchers/Instalar-Flint-VI.bat docs/launchers/Jogar-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
-          cp docs/launchers/COMO-JOGAR-Windows.txt "dist/Flint-VI-${TAG}-windows/"
-          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, VC++ runtime.
-          cp -r dist-runtimes/D3D12 dist-runtimes/fsr "dist/Flint-VI-${TAG}-windows/bin/"
+          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
+          cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
+          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS, VC++ runtime.
+          cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss "dist/Flint-VI-${TAG}-windows/bin/"
           cp dist-runtimes/vcrt/*.dll "dist/Flint-VI-${TAG}-windows/bin/"
 
           # Linux / Proton package: adds linux/ launcher scripts
@@ -176,7 +192,7 @@ jobs:
 
       - name: Upload test packages (no release)
         if: github.event_name == 'workflow_dispatch' && !inputs.publish
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: Flint-VI-${{ steps.tag.outputs.name }}-test
           path: |
@@ -185,7 +201,7 @@ jobs:
 
       - name: Create GitHub Release
         if: github.event_name != 'workflow_dispatch' || inputs.publish
-        uses: softprops/action-gh-release@v2
+        uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
           tag_name: ${{ steps.tag.outputs.name }}
           name: Flint-VI ${{ steps.tag.outputs.name }}

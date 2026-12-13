@@ -1,5 +1,5 @@
-//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTILAG2=1`; off
-//! by default): asks the AMD driver (`amdxc64.dll`,
+//! AMD Radeon Anti-Lag 2 (the F10 menu's option, or `LARP_ANTILAG2=1`; on
+//! by default with an AMD card, off with others): asks the AMD driver (`amdxc64.dll`,
 //! `AmdExtD3DCreateInterface`) to pace each frame's game tick right before
 //! the title reads input.
 //!

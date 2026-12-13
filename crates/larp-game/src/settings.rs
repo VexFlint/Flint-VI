@@ -98,7 +98,7 @@ impl Target {
     pub const fn layer_default(self) -> Option<&'static str> {
         match self {
             Target::Field { .. } | Target::OutputSize { .. } => None,
-            Target::Upscaler => Some("DLSS where the card has it, else FSR"),
+            Target::Upscaler => Some("DLSS on an NVIDIA card that has it, else FSR"),
             Target::UpscalerScale => Some("performance"),
             Target::Sharpening => Some("off"),
             Target::Exposure => Some("0.0 EV"),
@@ -107,8 +107,8 @@ impl Target {
             Target::HdrPeakNits => Some("the display's own"),
             Target::HudPlacement => Some("centered"),
             Target::HudScale => Some("100%"),
-            Target::Reflex => Some("on"),
-            Target::AntiLag2 => Some("off"),
+            Target::Reflex => Some("on with an NVIDIA card, else off"),
+            Target::AntiLag2 => Some("on with an AMD card, else off"),
             Target::FrameGeneration => Some("off"),
             Target::FrameGenerator => Some("DLSS where the card has it, else FSR"),
             Target::TextureDetail => Some("full"),

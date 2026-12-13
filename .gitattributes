@@ -7,3 +7,8 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
+# cmd.exe finds goto/call labels reliably only in CRLF batch files; the
+# release zip is built on Linux, so the checkout itself must give CRLF.
+*.bat text eol=crlf
+*.cmd text eol=crlf
+docs/launchers/*.txt text eol=crlf

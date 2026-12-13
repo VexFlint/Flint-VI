@@ -5,13 +5,13 @@ set "LARP_ROOT=%~dp0"
 if "%LARP_ROOT:~-1%"=="\" set "LARP_ROOT=%LARP_ROOT:~0,-1%"
 
 if not exist "%LARP_ROOT%\game-dir.txt" (
-    echo ERRO: game-dir.txt nao encontrado.
-    echo Rode Instalar-Flint-VI.bat primeiro para escolher a pasta do jogo.
+    echo ERROR: game-dir.txt was not found.
+    echo Run Install-Flint-VI.bat first to pick the game folder.
     pause
     exit /b 1
 )
 
-rem game-dir.txt is UTF-8 (written by 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
+rem game-dir.txt is UTF-8 (written by Install-Flint-VI.bat or 1-Select-Game-Folder.bat): read it with code page 65001, then restore.
 set "LARP_OLD_CP="
 for /f "tokens=2 delims=:." %%c in ('chcp') do set /a "LARP_OLD_CP=%%c"
 chcp 65001 >nul
@@ -34,9 +34,9 @@ set "LARP_GAME_EXE=%LARP_GAME_DIR%\game_scarlett_master.exe"
 
 
 if not exist "%LARP_GAME_EXE%" (
-    echo ERRO: game_scarlett_master.exe nao encontrado em:
+    echo ERROR: game_scarlett_master.exe was not found in:
     echo   %LARP_GAME_EXE%
-    echo Rode Instalar-Flint-VI.bat de novo e escolha a pasta certa.
+    echo Run Install-Flint-VI.bat again and pick the right folder.
     pause
     exit /b 1
 )
@@ -54,11 +54,11 @@ set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
-echo Iniciando o Flint-VI...
-echo Jogo:     %LARP_GAME_DIR%
-echo Dados:    %LARP_DATA_DIR%
-echo No jogo:  F10 = Configuracoes, F9 = Overlay, Alt+Enter = Tela cheia
-echo A primeira vez demora: ele compila os shaders (barra no topo da tela).
+echo Starting Flint-VI...
+echo Game:     %LARP_GAME_DIR%
+echo Data:     %LARP_DATA_DIR%
+echo In game:  F10 = Settings, F9 = Overlay, Alt+Enter = Fullscreen
+echo The first start takes a while: it compiles shaders (bar at the top of the screen).
 echo.
 
 pushd "%LARP_ROOT%"
@@ -67,9 +67,9 @@ set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (
     echo.
-    echo O Flint-VI fechou com o codigo %RC%. Juntando os logs para o relatorio:
+    echo Flint-VI closed with code %RC%. Zipping the logs for a report:
     "%LARP_ROOT%\bin\flint-vi.exe" zip-logs
-    echo Mande o zip indicado acima. Confira antes se nao tem dado pessoal.
+    echo Send the zip named above. Check it for personal data first.
     pause
 )
 exit /b %RC%

@@ -22,7 +22,7 @@ PLAY = [
     "4-Play-SeriesX-Gamepad-Xbox.bat",
     "5-Play-SeriesS-Gamepad-PS.bat",
     "5-Play-SeriesX-Gamepad-PS.bat",
-    "Jogar-Flint-VI.bat",
+    "Play-Flint-VI.bat",
 ]
 START = "rem game-dir.txt is UTF-8"
 END = 'if not exist "%LARP_GAME_EXE%" ('
