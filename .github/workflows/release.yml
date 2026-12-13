@@ -147,14 +147,15 @@ jobs:
           cp target/release/flint-vi.exe "$STAGE/bin/flint-vi.exe"
           cp -r target/shader-replace/. "$STAGE/bin/shader-replace/"
           cp LICENSE README.md "$STAGE/"
+          printf '%s\n' "$TAG" > "$STAGE/VERSION"
           [ -d docs ] && cp -r docs "$STAGE/"
 
           # Windows package: binary, shaders, docs, license
           mkdir -p "dist/Flint-VI-${TAG}-windows"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
-          # Installer and play launcher at the root: the installer picks the game
-          # folder and puts a "Flint-VI" shortcut on the desktop.
-          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
+          # Installer, play launcher, and updater at the root: the installer picks
+          # the game folder and puts a "Flint-VI" shortcut on the desktop.
+          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
           cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
           # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS, VC++ runtime.
           cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss "dist/Flint-VI-${TAG}-windows/bin/"

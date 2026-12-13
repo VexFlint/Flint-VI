@@ -18,6 +18,10 @@ Flint-VI ships none of the game's files.
      F9 = overlay, Alt+Enter = fullscreen.
    - Keyboard and pad work together. Button prompts follow the last device
      used: keys for the keyboard, buttons for the pad (Xbox or PlayStation).
+4. To update to a newer release later:
+   - Double-click Update-Flint-VI.bat (while the game is closed).
+   - It downloads and verifies the latest release while keeping your saves
+     (data\), shader/pipeline cache (cache\), and game-dir.txt intact.
 
 On an error the console window shows the exit code and zips the logs.
 Send that zip (check it for personal data first) and your GPU model.
