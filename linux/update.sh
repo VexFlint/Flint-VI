@@ -140,7 +140,7 @@ fi
 printf 'Applying update in %s (preserving saves, caches, and config)...\n' "$REPO_ROOT"
 for dir in bin docs linux; do
   if [[ -d "$PKG_ROOT/$dir" ]]; then
-    rm -rf "$REPO_ROOT/$dir"
+    rm -rf "${REPO_ROOT:?}/$dir"
     cp -r "$PKG_ROOT/$dir" "$REPO_ROOT/$dir"
   fi
 done
