@@ -113,8 +113,12 @@ impl Opt {
             None if let Some(ours) = self.def.target.layer_default() => {
                 let default_word = larp_core::i18n::text("menu.value.default");
                 let ours_label = match self.def.target {
-                    Target::Upscaler | Target::FrameGenerator => {
-                        larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned()
+                    Target::Upscaler | Target::FrameGenerator => match default_maker(host_vendor()) {
+                        Some(name) => name.to_owned(),
+                        None => larp_core::i18n::text("menu.default.dlss_or_fsr").to_owned(),
+                    },
+                    Target::Reflex | Target::AntiLag2 => {
+                        display_choice(self.def.target, if default_on(self.def.target, host_vendor()) { "on" } else { "off" })
                     }
                     _ => display_choice(self.def.target, ours),
                 };
@@ -488,6 +492,35 @@ fn invalid_environment_warning(rejected: &[String]) -> Option<String> {
     ))
 }
 
+/// Who made this PC's card (read once, as the recommended settings read it).
+fn host_vendor() -> larp_gpu::hwinfo::Vendor {
+    recommend::hardware().vendor
+}
+
+/// Whether a latency option left at default is on for a card of `vendor`:
+/// NVIDIA Reflex on NVIDIA cards, AMD Anti-Lag 2 on AMD cards, each off on
+/// every other card, where its driver is not there to answer.
+fn default_on(target: Target, vendor: larp_gpu::hwinfo::Vendor) -> bool {
+    use larp_gpu::hwinfo::Vendor;
+    match target {
+        Target::Reflex => vendor == Vendor::Nvidia,
+        Target::AntiLag2 => vendor == Vendor::Amd,
+        _ => false,
+    }
+}
+
+/// The upscaler and frame generator the default comes to on a card of
+/// `vendor`, for the menu: DLSS on NVIDIA, FSR on AMD; `None` (the general
+/// words) on other cards.
+fn default_maker(vendor: larp_gpu::hwinfo::Vendor) -> Option<&'static str> {
+    use larp_gpu::hwinfo::Vendor;
+    match vendor {
+        Vendor::Nvidia => Some("DLSS"),
+        Vendor::Amd => Some("FSR"),
+        Vendor::Intel | Vendor::Other => None,
+    }
+}
+
 /// Gives the layer the value of one of its own options that takes effect
 /// while the title runs (`None`: its default); nothing for the others.
 fn ours(target: Target, value: Option<f64>) {
@@ -496,9 +529,14 @@ fn ours(target: Target, value: Option<f64>) {
         Target::Reflex => reflex::set(match value {
             Some(0.0) => Mode::Off,
             Some(2.0) => Mode::Boost,
-            _ => Mode::On,
+            Some(_) => Mode::On,
+            None if default_on(target, host_vendor()) => Mode::On,
+            None => Mode::Off,
         }),
-        Target::AntiLag2 => larp_gpu::antilag::set(value == Some(1.0)),
+        Target::AntiLag2 => larp_gpu::antilag::set(match value {
+            Some(v) => v == 1.0,
+            None => default_on(target, host_vendor()),
+        }),
         Target::FrameGeneration => {
             larp_gpu::dlssfg::ask(value.unwrap_or(0.0) as u32);
         }
@@ -2177,5 +2215,30 @@ mod tests {
             resolution_from_env(&[("LARP_NATIVE_OUTPUT", Some("junk"))]),
             None
         );
+    }
+}
+
+#[cfg(test)]
+mod vendor_default_tests {
+    use super::{Target, default_maker, default_on};
+    use larp_gpu::hwinfo::Vendor;
+
+    #[test]
+    fn each_maker_gets_its_own_latency_option_by_default() {
+        assert!(default_on(Target::AntiLag2, Vendor::Amd));
+        assert!(!default_on(Target::Reflex, Vendor::Amd));
+        assert!(default_on(Target::Reflex, Vendor::Nvidia));
+        assert!(!default_on(Target::AntiLag2, Vendor::Nvidia));
+        for v in [Vendor::Intel, Vendor::Other] {
+            assert!(!default_on(Target::Reflex, v));
+            assert!(!default_on(Target::AntiLag2, v));
+        }
+    }
+
+    #[test]
+    fn the_menu_names_the_upscaler_the_default_comes_to() {
+        assert_eq!(default_maker(Vendor::Amd), Some("FSR"));
+        assert_eq!(default_maker(Vendor::Nvidia), Some("DLSS"));
+        assert_eq!(default_maker(Vendor::Intel), None);
     }
 }
