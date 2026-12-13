@@ -2034,6 +2034,13 @@ fn note_hold_ended() {
     }
 }
 
+/// The title's render phases are built ([`wait_until_all_made`] returned),
+/// or their build is not hooked in this run and cannot be told: true from
+/// then on.
+pub(crate) fn render_phases_built() -> bool {
+    !PHASES_HOOKED.load(Ordering::Acquire) || PHASES_DONE.load(Ordering::Relaxed)
+}
+
 /// Called when the detour of the title's render-phase build is placed.
 pub(crate) fn render_phases_hooked() {
     PHASES_HOOKED.store(true, Ordering::Release);

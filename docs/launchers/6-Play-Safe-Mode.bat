@@ -38,7 +38,7 @@ set "LARP_PRELOAD_THREADS=high"
 
 rem Safe Mode suppresses larp's mod loader and MFG Unlocker loader, not
 rem every third-party DLL Windows can load: a winmm.dll proxy beside
-rem larp.exe can still be loaded by NVIDIA's API even with the mod loader
+rem flint-vi.exe can still be loaded by NVIDIA's API even with the mod loader
 rem off. Remove that file if it is the suspect.
 rem larp also writes a crash marker before it starts the title; a forced
 rem termination makes the next start of the same executable try Safe Mode
@@ -53,7 +53,7 @@ echo Logs:     %LARP_ROOT%\logs
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-recovery-first-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-recovery-first-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') run $env:LARP_GAME_EXE --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 
@@ -65,7 +65,7 @@ echo Use the SAFE MODE lines at the top of the log for the report.
 echo.
 set "LARP_SAFE_MODE=1"
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-recovery-safe-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Safe Mode log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\larp.exe') run $env:LARP_GAME_EXE --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('larp-recovery-safe-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Safe Mode log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') run $env:LARP_GAME_EXE --execute 2>&1 | Tee-Object -FilePath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 
@@ -75,7 +75,7 @@ if not "%RC%"=="0" (
     echo Logs are in: %LARP_ROOT%\logs
     echo Report the first SAFE MODE lines and the crash address from:
     echo   %LARP_DATA_DIR%\7952987A\crashes.log
-    echo or run: bin\larp.exe zip-logs
+    echo or run: bin\flint-vi.exe zip-logs
 )
 
 :done

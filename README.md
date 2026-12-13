@@ -6,14 +6,15 @@
 **Flint-VI** is a Linux/Proton and AMD RADV-focused fork of [larpcity/larp](https://github.com/larpcity/larp) (base: `main` at `8c61cff6`, 2026-12-11), an open-source compatibility layer that runs an Xbox Series title from files the user supplies.
 
 > [!IMPORTANT]
-> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries. You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
+> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries (the Windows release zip adds only the publishers' own redistributable runtimes, listed below). You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
 ### What Flint-VI adds over upstream `larp`
 - **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`). Each checks its prologue bytes first; a function `larp` already patches is left alone.
 - **F9 panel scale under gamescope:** the corner panel uses the larger of the system DPI and the window height over 1080, so it stays legible at `4K -> 1080p` supersampling (Wine reports 96 DPI there).
 - **`LARP_FSR_VERSION`:** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...), like upstream's `LARP_FSR_FG_VERSION` does for frame generation.
 - **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA4 defaults (`LARP_DSTORAGE_STAGING_MB=512`, `LARP_PIPELINE_WAIT_MS=8`).
-- **`flint-vi.exe`** and plain GPL-3.0 GitHub Releases (exe + compiled replacement shaders only).
+- **`flint-vi.exe`** and GitHub Releases with the exe and compiled replacement shaders. The **Windows zip** also bundles unmodified, signed redistributables that the release workflow fetches from their publishers and checks by SHA-256 and Authenticode: the Microsoft Direct3D 12 Agility SDK 1.620.2 (`bin\D3D12`), AMD FidelityFX SDK 2.4.0 / FSR 4 (`bin\fsr`) and the Microsoft Visual C++ runtime (`bin\*.dll`). The repository itself still holds none of them.
+- **Windows quick start:** extract the zip, run `Instalar-Flint-VI.bat` (picks the game folder, creates a **Flint-VI** desktop shortcut), then play from the shortcut. See `COMO-JOGAR-Windows.txt` in the zip.
 
 ### Reference hardware
 CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, 1920x1080 @ 144 Hz, Valve `Proton - Experimental` via `umu-launcher`.

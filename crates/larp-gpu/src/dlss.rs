@@ -72,6 +72,31 @@ fn wanted_for(value: Option<&str>) -> bool {
 }
 
 #[cfg(test)]
+mod reset_due_tests {
+    use super::{FSR, NOT_TAKEN, OWN, UPSCALER_SHIFT, reset_due};
+
+    fn of(upscaler: u32, scale: f32) -> u64 {
+        u64::from(scale.to_bits()) | u64::from(upscaler) << UPSCALER_SHIFT
+    }
+
+    #[test]
+    fn a_change_waits_for_the_titles_render_phases() {
+        let (performance, quality) = (of(FSR, 0.5), of(FSR, 2.0 / 3.0));
+        assert!(!reset_due(performance, quality, false));
+        assert!(reset_due(performance, quality, true));
+        assert!(!reset_due(of(OWN, 0.5), of(FSR, 0.5), false));
+        assert!(reset_due(of(OWN, 0.5), of(FSR, 0.5), true));
+    }
+
+    #[test]
+    fn nothing_is_asked_before_the_title_is_answered_or_without_a_change() {
+        let quality = of(FSR, 2.0 / 3.0);
+        assert!(!reset_due(NOT_TAKEN, quality, true));
+        assert!(!reset_due(quality, quality, true));
+    }
+}
+
+#[cfg(test)]
 mod wanted_tests {
     use super::wanted_for;
 
@@ -120,6 +145,7 @@ static RENDER_THREAD: AtomicBool = AtomicBool::new(false);
 
 /// Why neither DLSS nor FSR answers in this run, where neither can.
 static NOT_USED: OnceLock<String> = OnceLock::new();
+
 
 /// Both sides of the title's render size are multiples of this: it makes
 /// targets of a half, a quarter and a sixteenth of the size rounding down
@@ -273,16 +299,33 @@ fn taken() -> u64 {
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. Not before the title's render phases are built
+/// ([`reset_due`]): what is asked waits, and is taken at the first frame
+/// after them.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    if request != 0 && reset_due(taken, asked_for(), crate::pipeline::render_phases_built()) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
         unsafe { (request as *mut u8).write_volatile(1) };
     }
+}
+
+/// Whether the title's frame reset is to be asked for: it was answered
+/// (`taken`), what is asked differs, and its render phases are built.
+///
+/// The reset runs the title's list of reset callbacks
+/// (`g_frame_reset_request` at +0x75de420, the list at +0x75ddc18, walked
+/// at +0x24735d9), and some read renderer objects the title makes on its
+/// way to the world: +0x7b97610 (read at +0x577d590) and +0x8615fe8 (read
+/// at +0x577d44d). Asked for in the first seconds of a run, as a yes to the
+/// recommended settings is, the reset read them null: 0xc0000005 at
+/// +0x577d579 (read 0x13), and with only the FidelityFX context awaited at
+/// +0x577d480 (read 0xc68). The render phases are built after both.
+fn reset_due(taken: u64, asked: u64, phases_built: bool) -> bool {
+    taken != NOT_TAKEN && taken != asked && phases_built
 }
 
 /// The upscaler that answers as the title was last told, or as asked
