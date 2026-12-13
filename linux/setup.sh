@@ -13,6 +13,7 @@ CHECK_ONLY=0
 SKIP_D3DCOMPILER=0
 FORCE_D3DCOMPILER=0
 SKIP_FSR=0
+SKIP_DLSS=0
 DLSS_SOURCE_ARG=""
 
 usage() {
@@ -20,14 +21,15 @@ usage() {
 Usage: linux/setup.sh [options]
 
 Prepare runtime directories, Proton prefix, native d3dcompiler_47.dll (for ray tracing),
-and optional NVIDIA DLSS symlinks outside the larp repository.
+and AMD FSR 4 / NVIDIA DLSS + Frame Generation DLLs outside the larp repository.
 
 Options:
   --check              Check current Linux setup status without modifying anything
-  --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss.dll from <dir>
+  --dlss-dir <dir>     Copy/symlink user-provided nvngx_dlss*.dll from <dir>
   --skip-d3dcompiler   Skip winetricks installation of native d3dcompiler_47.dll
   --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
   --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
+  --skip-dlss          NVIDIA: do not fetch NVIDIA's signed DLSS DLLs (DLSS upscaling and frame generation)
   -h, --help           Show this help message
 EOF
 }
@@ -57,6 +59,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-fsr)
       SKIP_FSR=1
+      shift
+      ;;
+    --skip-dlss)
+      SKIP_DLSS=1
       shift
       ;;
     -h|--help)
@@ -186,7 +192,61 @@ if [[ "$SKIP_D3DCOMPILER" -eq 0 ]]; then
   fi
 fi
 
+# NVIDIA: DLSS upscaling + Frame Generation (DLSS 310.9.16 signed DLLs from
+# NVIDIA/DLSS at tag v310.9.16, pinned by SHA-256, same as release.yml).
+DLSS_BASE='https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689'
+DLSS_DLLS=(
+  'nvngx_dlss.dll d00b5b0ab29c3ca101b70c3a5ecb3a01b7ef33766a3383a28a18623083e6123e'
+  'nvngx_dlssg.dll 8d59d49b36410dd6b62fef2503a5871d347415bd85d943fa0848563a95dd50c7'
+)
 if [[ "$GPU_VENDOR" == "nvidia" ]]; then
+  dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
+  if [[ -n "$dlss_src" ]]; then
+    for dll in nvngx_dlss.dll nvngx_dlssg.dll nvngx_dlssd.dll; do
+      if [[ -f "$dlss_src/$dll" ]]; then
+        ln -sf "$(larp_abspath "$dlss_src/$dll")" "$LARP_LINUX_DLSS_DIR/$dll"
+        printf 'Linked user-supplied %s from %s\n' "$dll" "$dlss_src"
+      fi
+    done
+    if [[ ! -f "$dlss_src/nvngx_dlss.dll" ]]; then
+      printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
+    fi
+  fi
+
+  if [[ "$SKIP_DLSS" -eq 0 \
+        && -f "$REPO_ROOT/bin/dlss/nvngx_dlss.dll" \
+        && -f "$REPO_ROOT/bin/dlss/nvngx_dlssg.dll" ]]; then
+    printf 'NVIDIA DLSS + Frame Generation DLLs: in the package (bin/dlss), nothing to fetch.\n'
+  elif [[ "$SKIP_DLSS" -eq 0 ]]; then
+    dlss_ok=1
+    for entry in "${DLSS_DLLS[@]}"; do
+      name="${entry%% *}"
+      sum="${entry##* }"
+      dest="$LARP_LINUX_DLSS_DIR/$name"
+      if [[ -L "$dest" || -f "$dest" ]] && printf '%s  %s\n' "$sum" "$dest" | sha256sum -c --status 2>/dev/null; then
+        continue
+      fi
+      if [[ -n "$dlss_src" && -e "$dest" ]]; then
+        continue
+      fi
+      printf 'Fetching %s (NVIDIA DLSS 310.9.16)...\n' "$name"
+      if ! curl -fsSL --retry 3 "$DLSS_BASE/lib/Windows_x86_64/rel/$name" -o "$dest.part" \
+          || ! printf '%s  %s\n' "$sum" "$dest.part" | sha256sum -c --status; then
+        rm -f "$dest.part"
+        printf 'warning: could not fetch %s (or its SHA-256 differs): run setup again later, pass --dlss-dir, or --skip-dlss.\n' "$name" >&2
+        dlss_ok=0
+        break
+      fi
+      mv "$dest.part" "$dest"
+    done
+    if [[ "$dlss_ok" -eq 1 && ! -f "$LARP_LINUX_DLSS_DIR/LICENSE.txt" ]]; then
+      curl -fsSL --retry 3 "$DLSS_BASE/LICENSE.txt" -o "$LARP_LINUX_DLSS_DIR/LICENSE.txt" || true
+    fi
+    if [[ "$dlss_ok" -eq 1 ]]; then
+      printf 'NVIDIA DLSS + Frame Generation DLLs ready in %s.\n' "$LARP_LINUX_DLSS_DIR"
+    fi
+  fi
+
   nv_wine_dir="$(larp_find_nvidia_wine_dir || true)"
   if [[ -n "$nv_wine_dir" ]]; then
     for dll in nvngx_dlssg.dll nvngx_dlssd.dll; do
@@ -197,21 +257,10 @@ if [[ "$GPU_VENDOR" == "nvidia" ]]; then
     done
   fi
 
-  dlss_src="${DLSS_SOURCE_ARG:-${LARP_DLSS_SOURCE_DIR:-}}"
-  if [[ -n "$dlss_src" ]]; then
-    if [[ -f "$dlss_src/nvngx_dlss.dll" ]]; then
-      ln -sf "$(larp_abspath "$dlss_src/nvngx_dlss.dll")" "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll"
-      printf 'Linked user-supplied nvngx_dlss.dll from %s\n' "$dlss_src"
-    else
-      printf 'warning: --dlss-dir / LARP_DLSS_SOURCE_DIR (%s) does not contain nvngx_dlss.dll\n' "$dlss_src" >&2
-    fi
-  fi
-
   if [[ ! -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
     cat <<EOF
 note: nvngx_dlss.dll was not found in $LARP_LINUX_DLSS_DIR.
-NVIDIA DLSS upscaling requires you to supply your own nvngx_dlss.dll (not included with drivers or larp).
-Copy or symlink nvngx_dlss.dll into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
+Copy or symlink nvngx_dlss.dll (and nvngx_dlssg.dll for Frame Generation) into $LARP_LINUX_DLSS_DIR, or re-run with --dlss-dir /path/to/dir.
 EOF
   fi
 fi
