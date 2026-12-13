@@ -14,7 +14,7 @@
 - **`LARP_FSR_VERSION`:** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...), like upstream's `LARP_FSR_FG_VERSION` does for frame generation.
 - **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA4 defaults (`LARP_DSTORAGE_STAGING_MB=512`, `LARP_PIPELINE_WAIT_MS=8`).
 - **`flint-vi.exe`** and GitHub Releases with the exe and compiled replacement shaders. The **Windows zip** also bundles unmodified, signed redistributables that the release workflow fetches from their publishers and checks by SHA-256 and Authenticode: the Microsoft Direct3D 12 Agility SDK 1.620.2 (`bin\D3D12`), AMD FidelityFX SDK 2.4.0 / FSR 4 (`bin\fsr`) and the Microsoft Visual C++ runtime (`bin\*.dll`). The repository itself still holds none of them.
-- **Windows quick start:** extract the zip, run `Instalar-Flint-VI.bat` (picks the game folder, creates a **Flint-VI** desktop shortcut), then play from the shortcut. See `COMO-JOGAR-Windows.txt` in the zip.
+- **Windows quick start:** extract the zip, run `Install-Flint-VI.bat` (picks the game folder, creates a **Flint-VI** desktop shortcut), then play from the shortcut. See `HOW-TO-PLAY-Windows.txt` in the zip.
 
 ### Reference hardware
 CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, 1920x1080 @ 144 Hz, Valve `Proton - Experimental` via `umu-launcher`.
