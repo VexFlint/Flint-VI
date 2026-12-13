@@ -187,6 +187,10 @@ jobs:
             cd dist
             7z a -tzip "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-linux-proton"
             7z a -tzip "Flint-VI-${TAG}-windows.zip" "Flint-VI-${TAG}-windows"
+            # 7z on Windows stores no Unix mode bits: without 100755 the Linux
+            # scripts unzip non-executable and gamescope cannot re-exec run.sh.
+            python ../tools/release/fix_linux_zip_permissions.py "Flint-VI-${TAG}-linux-proton.zip" --fix
+            python ../tools/release/fix_linux_zip_permissions.py "Flint-VI-${TAG}-linux-proton.zip" --check
             sha256sum "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-windows.zip" > SHA256SUMS.txt
           )
 
