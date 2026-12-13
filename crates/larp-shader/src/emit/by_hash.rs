@@ -396,9 +396,26 @@ pub(super) fn lowering_of(h: u64) -> Lowering {
         bounded_scalar_reads: BOUNDED_SCALAR_READS.contains(&h),
         rounded_points: ROUNDED_POINT_SAMPLES.contains(&h),
         // The shadow and raster classifiers access packed tile flags through R32_UINT.
-        uint_buffer: matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272)
+        // On for AMD hosts, off for others (LARP_CLASSIFIER_UINT=1 / =0 decides): with it
+        // on the tiled shadows broke on RTX 50-series NVIDIA GPUs, while AMD GPUs need it
+        // on to render shaded areas and tiles cleanly (from Vodka #1159 / larp-amd).
+        uint_buffer: (classifier_uint()
+            && matches!(h, 0x9991e29feaa26e3e | 0x67353810417f6c19 | 0x4e9b58cc637d9272))
             .then_some((4, 480)),
     }
+}
+
+/// Whether the classifiers' packed tile flags are typed R32_UINT
+/// (`LARP_CLASSIFIER_UINT`, `1` on, `0` off): unset defaults to `true` on AMD
+/// hosts and `false` on NVIDIA/others.
+fn classifier_uint() -> bool {
+    static ASKED: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+    let asked = *ASKED.get_or_init(|| {
+        std::env::var("LARP_CLASSIFIER_UINT")
+            .ok()
+            .map(|v| !matches!(v.trim(), "0" | "off"))
+    });
+    asked.unwrap_or_else(super::lower::host_is_amd)
 }
 
 thread_local! {
