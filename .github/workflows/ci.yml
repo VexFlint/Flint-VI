@@ -109,6 +109,12 @@ jobs:
                           continue
                       if BIDI.search(text):
                           errors.append(f'::error file={p}::Hidden bidirectional Unicode character (Trojan-Source) detected.')
+                      # Reviewed exception (Vex, 2026-12-13): the Windows updater downloads
+                      # only this repo's latest release and checks it against that
+                      # release's SHA256SUMS.txt before applying it. Every other launcher
+                      # stays under the rule.
+                      if p == 'docs/launchers/Update-Flint-VI.bat':
+                          continue
                       if p.startswith(('docs/launchers/', 'linux/')) or p.endswith('/build.rs') or p == 'build.rs':
                           m = DROPPER.search(text)
                           if m:
