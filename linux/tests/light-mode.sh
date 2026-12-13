@@ -18,7 +18,7 @@ print_env() {
   env -i PATH="$PATH" HOME="$tmp" LARP_LINUX_CONFIG="$config" \
     PROTONPATH="$tmp/proton" LARP_FSR_PATH="Z:${tmp//\//\\}\\fsr" \
     LARP_PRELOAD_THREADS=1 LARP_LINUX_GAMESCOPE=0 \
-    bash "$tmp/package/linux/run.sh" --print-env --gpu amd "$@" "$tmp/game.exe"
+    bash "$tmp/package/linux/run.sh" --print-env --gpu amd "$tmp/game.exe" "$@"
 }
 
 assert_value() {
