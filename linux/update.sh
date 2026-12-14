@@ -55,7 +55,7 @@ for tool in curl sha256sum; do
   fi
 done
 
-if pgrep -f 'flint-vi\.exe' >/dev/null 2>&1; then
+if flint_game_running; then
   printf 'error: flint-vi.exe is currently running. Close the game before updating.\n' >&2
   exit 1
 fi
