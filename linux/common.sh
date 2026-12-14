@@ -1023,3 +1023,67 @@ larp_inhibit_idle_stop() {
   fi
   return 0
 }
+
+# The user's linux.env, where setup.sh saves the game's path.
+larp_config_file() {
+  printf '%s\n' "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+}
+
+# Saves LARP_GAME_EXE (arg 1) in linux.env, replacing an earlier line. An
+# existing file is copied to linux.env.bak-<date> first.
+larp_save_game_exe() {
+  local exe="$1" cfg rest=""
+  cfg="$(larp_config_file)"
+  mkdir -p "$(dirname "$cfg")"
+  if [[ -f "$cfg" ]]; then
+    cp -p "$cfg" "$cfg.bak-$(date +%Y%m%d-%H%M%S)"
+    rest="$(grep -v -E '^[[:space:]]*(export[[:space:]]+)?LARP_GAME_EXE=' "$cfg" || true)"
+  fi
+  {
+    [[ -n "$rest" ]] && printf '%s\n' "$rest"
+    printf 'LARP_GAME_EXE=%q\n' "$exe"
+  } > "$cfg.new"
+  mv "$cfg.new" "$cfg"
+}
+
+# The desktop folder (xdg-user-dir, else ~/Desktop).
+larp_desktop_dir() {
+  local dir=""
+  if command -v xdg-user-dir >/dev/null 2>&1; then
+    dir="$(xdg-user-dir DESKTOP 2>/dev/null || true)"
+  fi
+  if [[ -z "$dir" || "$dir" == "$HOME" ]]; then
+    dir="$HOME/Desktop"
+  fi
+  printf '%s\n' "$dir"
+}
+
+# Writes a launcher (.desktop) file: arg 1 the file, arg 2 its name, arg 3
+# the package root, arg 4 extra run.sh arguments (may be empty).
+larp_write_shortcut() {
+  local file="$1" name="$2" root="$3" args="${4:-}" quoted
+  # Desktop Entry spec: inside a quoted Exec argument, \ " ` $ are escaped.
+  quoted="$(printf '%s' "$root/linux/run.sh" | sed -e 's/[\\"`$]/\\&/g')"
+  mkdir -p "$(dirname "$file")"
+  {
+    printf '[Desktop Entry]\n'
+    printf 'Type=Application\n'
+    printf 'Name=%s\n' "$name"
+    printf 'Comment=GTA VI on Linux (larp + Proton): %s\n' "$name"
+    printf 'Exec="%s"%s\n' "$quoted" "${args:+ $args}"
+    printf 'Path=%s\n' "$root"
+    printf 'Icon=applications-games\n'
+    printf 'Terminal=false\n'
+    printf 'Categories=Game;\n'
+  } > "$file"
+  chmod +x "$file"
+}
+
+# Writes the launcher to the desktop and the applications menu: arg 1 the
+# file name (flint-vi.desktop), then larp_write_shortcut's name, root, args.
+larp_install_shortcut() {
+  local base="$1"; shift
+  larp_write_shortcut "$(larp_desktop_dir)/$base" "$@"
+  larp_write_shortcut "${XDG_DATA_HOME:-$HOME/.local/share}/applications/$base" "$@"
+}
+
