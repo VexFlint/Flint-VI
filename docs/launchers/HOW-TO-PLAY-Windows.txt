@@ -27,6 +27,10 @@ Flint-VI ships none of the game's files.
    - Double-click Update-Flint-VI.bat (while the game is closed).
    - It downloads and verifies the latest release while keeping your saves
      (data\), shader/pipeline cache (cache\), and game-dir.txt intact.
+   - IMPORTANT: the updater does NOT create desktop shortcuts. To get the
+     "Flint-VI (Light)" shortcut after updating from an older version, run
+     Install-Flint-VI.bat again and answer Y to "Create the Light shortcut too".
+     Your saves and cache are not touched.
 
 On an error the console window shows the exit code and zips the logs.
 Send that zip (check it for personal data first) and your GPU model.

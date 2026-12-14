@@ -37,6 +37,9 @@ Both Windows and Linux ship with the same two launch modes (installers offer des
 4. On a new install, Flint-VI offers **recommended settings** for your PC. Saying yes is safe at any time: frame generation changes at once, the upscaler change is taken once the game world is up.
 5. **Updating later:** close the game and double-click **`Update-Flint-VI.bat`**. It downloads and SHA-256-verifies the latest release while keeping your saves (`data\`), shader/pipeline cache (`cache\`), and `game-dir.txt` intact.
 
+   > [!IMPORTANT]
+   > **Updated from an older version and want the Light shortcut? Run `Install-Flint-VI.bat` again after the update.** The updater replaces the files but does **not** create desktop shortcuts: only the installer does. Run it, keep your game folder, and answer **Y** to *"Create the Light shortcut too"*. Your saves and cache are not touched.
+
 `HOW-TO-PLAY-Windows.txt` in the zip has the same steps.
 
 What the Windows package holds:
@@ -83,6 +86,9 @@ From the extracted Linux package, or from a source checkout:
 ./linux/run.sh --light                            # Light mode (alias: --leve)
 ./linux/update.sh                                 # update to the latest release in place (--check to check only)
 ```
+
+> [!IMPORTANT]
+> **Updated from an older version and want the Light shortcut? Run `./linux/setup.sh` again after `./linux/update.sh`**, from a terminal. The updater replaces the files but does **not** create desktop shortcuts: only setup does. Answer **y** to *"Create the Light shortcut too?"*. Your saves, prefix and cache are not touched.
 
 In an interactive terminal, `./linux/setup.sh` mirrors `Install-Flint-VI.bat`: it asks for your game folder (`kdialog`/`zenity` or terminal prompt), saves it to `~/.config/larp/linux.env`, creates desktop & application-menu shortcuts (**Flint-VI** and optional **Flint-VI (Light)**), and offers to start the game (`--no-shortcuts` skips shortcuts).
 
