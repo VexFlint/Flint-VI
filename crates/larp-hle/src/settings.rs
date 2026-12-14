@@ -818,21 +818,20 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
 /// Soft defaults applied in memory when `LARP_LIGHT_MODE=1` (from
 /// `linux/run.sh --light` or `Play-Flint-VI-Light.bat`), only for options left
 /// at `default` in `settings.ini` and not pinned by an environment variable.
+///
+/// Only proven `Page::Picture` options belong here — never `Page::Untested`
+/// raw struct fields. Xbox Series S (`--console series-s`) already configures
+/// the title's own native Lockhart low profile (`local_shadow_quality=low`,
+/// `reflection_quality=low`, `bvh_quality=low`, `rt_directional_shadows=low`,
+/// `rt_local_shadows=low`, `rt_lod_light_shadows=off`, `tree_quality=low`,
+/// `tree_tessellation_enabled=off`, `vehicle_hd_count=0`, custom low
+/// volumetrics/water), and overriding `Page::Untested` fields on top of
+/// Lockhart triggered `+0x8f67e7` assertions during world load.
 /// None of these pin their F10 row, and `upscaler_mode` is intentionally left
 /// out so the player chooses it freely in F10.
 const LIGHT_DEFAULTS: &[(&str, &str)] = &[
     ("texture_detail", "1 level down"),
     ("frame_rate", "30"),
-    ("rt_lod_light_shadows", "off"),
-    ("rt_dynamic_shadows", "off"),
-    ("volumetrics_quality", "low"),
-    ("water_quality", "low"),
-    ("reflection_quality", "low"),
-    ("local_shadow_quality", "low"),
-    ("tree_tessellation_enabled", "off"),
-    ("grass_lod", "0.5"),
-    ("object_detail_distance", "0.75"),
-    ("vehicle_hd_count", "2"),
 ];
 
 fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
@@ -2292,6 +2291,8 @@ mod vendor_default_tests {
 
 #[cfg(test)]
 mod light_mode_tests {
+    use larp_game::settings::Page;
+
     use super::{LIGHT_DEFAULTS, Opt, SETTINGS, apply_light_defaults, parse};
 
     fn blank_opts() -> Vec<Opt> {
@@ -2309,7 +2310,7 @@ mod light_mode_tests {
     }
 
     #[test]
-    fn every_light_default_is_a_valid_setting_and_leaves_upscaler_free() {
+    fn every_light_default_is_a_tested_picture_setting_and_leaves_upscaler_free() {
         assert!(
             !LIGHT_DEFAULTS
                 .iter()
@@ -2321,6 +2322,11 @@ mod light_mode_tests {
                 .iter()
                 .find(|s| s.key == key)
                 .unwrap_or_else(|| panic!("unknown LIGHT_DEFAULTS key `{key}`"));
+            assert_eq!(
+                def.page,
+                Page::Picture,
+                "LIGHT_DEFAULTS must never touch Page::Untested fields (`{key}`)"
+            );
             assert!(
                 matches!(parse(def, value), Some(Some(_))),
                 "invalid LIGHT_DEFAULTS value `{value}` for `{key}`"
@@ -2331,35 +2337,32 @@ mod light_mode_tests {
     #[test]
     fn light_defaults_fill_only_unset_options_without_pinning_env() {
         let mut opts = blank_opts();
-        // Simulate a user who chose 60 fps in settings.ini and pinned texture_detail via env.
+        // Simulate a user who chose 60 fps in settings.ini while leaving texture_detail unset.
         let fps = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
         fps.wanted = parse(fps.def, "60").unwrap();
-        let tex = opts
-            .iter_mut()
-            .find(|o| o.def.key == "texture_detail")
-            .unwrap();
-        tex.env = Some(("2 levels down".to_owned(), 2.0));
 
         let applied = apply_light_defaults(&mut opts);
-        assert_eq!(applied.len(), LIGHT_DEFAULTS.len() - 2);
+        assert_eq!(applied, vec!["texture_detail=1 level down"]);
 
         // User's settings.ini choice (60 fps) was preserved.
         let fps = opts.iter().find(|o| o.def.key == "frame_rate").unwrap();
         assert_eq!(fps.text(fps.wanted), "60");
         assert!(fps.env.is_none());
 
-        // Env-pinned texture_detail was left alone.
+        // Applied light default sets `wanted` without pinning `env` (so F10 stays editable).
         let tex = opts.iter().find(|o| o.def.key == "texture_detail").unwrap();
-        assert!(tex.wanted.is_none());
-        assert!(tex.env.is_some());
+        assert_eq!(tex.text(tex.wanted), "1 level down");
+        assert!(tex.env.is_none());
 
-        // Applied light defaults set `wanted` without pinning `env` (so F10 stays editable).
-        let vol = opts
-            .iter()
-            .find(|o| o.def.key == "volumetrics_quality")
+        // Env-pinned options are never overwritten either.
+        let mut opts_env = blank_opts();
+        let tex_env = opts_env
+            .iter_mut()
+            .find(|o| o.def.key == "texture_detail")
             .unwrap();
-        assert_eq!(vol.text(vol.wanted), "low");
-        assert!(vol.env.is_none());
+        tex_env.env = Some(("2 levels down".to_owned(), 2.0));
+        let applied_env = apply_light_defaults(&mut opts_env);
+        assert_eq!(applied_env, vec!["frame_rate=30"]);
 
         // Upscaler mode stays completely untouched.
         let upscaler = opts.iter().find(|o| o.def.key == "upscaler_mode").unwrap();

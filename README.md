@@ -23,7 +23,7 @@ Both Windows and Linux ship with the same two launch modes (installers offer des
 | Mode | Who it's for | Windows | Linux | What it does |
 |---|---|---|---|---|
 | **Normal** | 12+ GB GPUs (default) | **Flint-VI** shortcut / `Play-Flint-VI.bat` | **Flint-VI** shortcut / `./linux/run.sh` | Uses your F10 console choice (Xbox Series X by default) and your own F10 settings. On Linux, pass `--hd`, `--2k`, or `--4k` for display-aware resolution/supersampling. |
-| **Light** | 6–8 GB GPUs, 6-core CPUs | **Flint-VI (Light)** shortcut / `Play-Flint-VI-Light.bat` | **Flint-VI (Light)** shortcut / `./linux/run.sh --light` (or `--leve`) | Pins **Xbox Series S** mode and **1080p** (unless overridden) and starts with lighter **editable** F10 defaults: textures 1 level down, 30 fps cap, RT LOD & dynamic shadows off, low volumetrics/water/reflections/local shadows, tree tessellation off, grass LOD `0.5`, object detail distance `0.75`, HD vehicles `2`. |
+| **Light** | 6–8 GB GPUs, 6-core CPUs | **Flint-VI (Light)** shortcut / `Play-Flint-VI-Light.bat` | **Flint-VI (Light)** shortcut / `./linux/run.sh --light` (or `--leve`) | Pins **Xbox Series S** mode (the game's own native Lockhart low profile for shadows, RT, water, volumetrics, trees, and 0 HD vehicles) and **1080p** (unless overridden), plus **editable** F10 defaults: textures 1 level down and 30 fps cap. |
 
 - **Upscaler mode stays free in F10** in Light mode — pick Quality, Balanced, or Performance yourself.
 - Light defaults live in memory unless you edit a row in F10, so switching back to **Normal** keeps your normal `settings.ini` intact.
@@ -96,7 +96,7 @@ See [docs/linux.md](docs/linux.md).
 
 ## What Flint-VI adds over upstream `larp`
 
-- **Normal & Light modes (Windows + Linux 1-to-1):** `Play-Flint-VI-Light.bat` and `linux/run.sh --light|--leve` run Xbox Series S + 1080p with 12 editable F10 soft defaults (`LARP_LIGHT_MODE=1`) for 6–8 GB GPUs / 6-core CPUs, leaving the upscaler mode free in F10 and never overwriting your Normal `settings.ini`.
+- **Normal & Light modes (Windows + Linux 1-to-1):** `Play-Flint-VI-Light.bat` and `linux/run.sh --light|--leve` run Xbox Series S (native Lockhart low profile) + 1080p with editable F10 soft defaults (`LARP_LIGHT_MODE=1`: textures 1 level down, 30 fps cap) for 6–8 GB GPUs / 6-core CPUs, leaving the upscaler mode free in F10 and never overwriting your Normal `settings.ini`.
 - **Native "Exit game" in the pause menu:** closes the game cleanly from inside the pause menu instead of Alt+F4, preventing false safe-mode starts.
 - **In-place auto-updaters (Windows + Linux):** `Update-Flint-VI.bat` and `linux/update.sh` download and SHA-256-verify the latest GitHub release while preserving saves, shader/pipeline caches, and game path configuration.
 - **1-to-1 installers & desktop shortcuts:** `Install-Flint-VI.bat` (Windows) and `linux/setup.sh` (Linux) pick the game folder, verify/fetch runtimes (including NVIDIA DLSS + Frame Generation and AMD FSR on Linux), and create **Flint-VI** / **Flint-VI (Light)** shortcuts.
