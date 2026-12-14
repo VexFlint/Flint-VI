@@ -54,6 +54,20 @@ set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 set "LARP_DISPLAY_MODE=borderless"
 set "LARP_PRELOAD_THREADS=high"
 
+rem Light mode (Play-Flint-VI-Light.bat passes "light"): the settings players
+rem with 6-8 GB cards report as working (docs/recommended-settings.md). Only
+rem what is still unset is filled in, so a value you set yourself wins.
+set "LARP_EXTRA="
+if /i not "%~1"=="light" goto :larp_light_done
+if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1080p"
+if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=balanced"
+if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=1 level down"
+if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=30"
+set "LARP_EXTRA=--console series-s"
+title Flint-VI (Light)
+echo Light mode: Series S, 1080p, balanced upscaling, textures 1 level down, 30 fps cap.
+:larp_light_done
+
 echo Starting Flint-VI...
 echo Game:     %LARP_GAME_DIR%
 echo Data:     %LARP_DATA_DIR%
@@ -62,7 +76,7 @@ echo The first start takes a while: it compiles shaders (bar at the top of the s
 echo.
 
 pushd "%LARP_ROOT%"
-powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('flint-vi-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') run $env:LARP_GAME_EXE --execute 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
+powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$log = Join-Path (Join-Path $env:LARP_ROOT 'logs') ('flint-vi-{0:yyyyMMdd-HHmmss}.log' -f (Get-Date)); Write-Host ('Log: ' + $log); & (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') run $env:LARP_GAME_EXE --execute @(if ($env:LARP_EXTRA) { $env:LARP_EXTRA -split ' ' }) 2>&1 | ForEach-Object { $_.ToString() } | Tee-Object -LiteralPath $log; exit $LASTEXITCODE"
 set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (

@@ -17,6 +17,7 @@ ZIP_LOGS=0
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
+LIGHT=0
 
 usage() {
   cat <<'EOF'
@@ -33,6 +34,9 @@ Options:
   --hd, --HD               Run at 1920x1080 (Full HD)
   --2k, --2K               Run at 2560x1440 (auto-uses gamescope if screen is smaller)
   --4k, --4K               Run at 3840x2160 (auto-uses gamescope if screen is smaller)
+  --light, --leve          Light mode for weaker PCs: Series S, 1080p, balanced
+                           upscaling, textures 1 level down, 30 fps cap. A value
+                           set in linux.env or the environment wins over these.
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -107,6 +111,10 @@ while [[ $# -gt 0 ]]; do
       export LARP_RESOLUTION="3840x2160"
       shift
       ;;
+    --light|--leve)
+      LIGHT=1
+      shift
+      ;;
     --no-tail)
       NO_TAIL=1
       shift
@@ -138,6 +146,19 @@ while [[ $# -gt 0 ]]; do
       ;;
   esac
 done
+
+# Light mode: the settings players with 6-8 GB cards report as working
+# (docs/recommended-settings.md). Only what is still unset is filled in, so
+# linux.env, the environment and --hd/--2k/--4k keep the last word.
+if [[ "$LIGHT" -eq 1 ]]; then
+  export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
+  export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
+  export LARP_TEXTURE_DETAIL="${LARP_TEXTURE_DETAIL:-1 level down}"
+  export LARP_FRAME_RATE="${LARP_FRAME_RATE:-30}"
+  if [[ " ${PASS_ARGS[*]} " != *" --console "* ]]; then
+    PASS_ARGS+=("--console" "series-s")
+  fi
+fi
 
 case "$PROFILE" in
   release|diag|tracy) ;;
@@ -431,6 +452,10 @@ LARP_FRAME_GENERATION:        ${LARP_FRAME_GENERATION:-}
 LARP_FRAME_GENERATOR:         ${LARP_FRAME_GENERATOR:-}
 LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
+LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
+LARP_FRAME_RATE:              ${LARP_FRAME_RATE:-}
+Light mode:                   $LIGHT
+larp args:                    ${PASS_ARGS[*]}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
 LARP_DSTORAGE_WORKERS:        ${LARP_DSTORAGE_WORKERS:-}
