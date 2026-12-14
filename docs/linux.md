@@ -73,6 +73,14 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
 
+   For weaker PCs or 6–8 GB graphics cards, pass `--light` (or `--leve`):
+
+   ```bash
+   ./linux/run.sh --light
+   ```
+
+   This selects Xbox Series S mode (`--console series-s`), pins `1920x1080` (`LARP_RESOLUTION=1920x1080`), and sets `LARP_LIGHT_MODE=1` so `larp` starts with lighter **editable** defaults in F10 (textures 1 level down, 30 fps cap, low volumetrics/water/reflections/local shadows, RT LOD & dynamic shadows off, tree tessellation off, grass LOD `0.5`, object detail distance `0.75`, HD vehicles `2`). Any option you change in F10 or `settings.ini` overrides the light default, and the upscaler mode stays unlocked in F10 so you can pick Quality/Balanced/Performance freely.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)

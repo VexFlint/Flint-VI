@@ -37,6 +37,7 @@ assert_value() {
 
 normal="$(print_env /dev/null)"
 assert_value "$normal" "Light mode" 0
+assert_value "$normal" LARP_LIGHT_MODE ''
 assert_value "$normal" LARP_RESOLUTION ''
 assert_value "$normal" LARP_FRAME_RATE 60
 assert_value "$normal" "larp args" ''
@@ -44,15 +45,17 @@ assert_value "$normal" "larp args" ''
 for flag in --light --leve; do
   light="$(print_env /dev/null "$flag")"
   assert_value "$light" "Light mode" 1
+  assert_value "$light" LARP_LIGHT_MODE 1
   assert_value "$light" LARP_RESOLUTION 1920x1080
-  assert_value "$light" LARP_UPSCALER_SCALE balanced
-  assert_value "$light" LARP_TEXTURE_DETAIL '1 level down'
-  assert_value "$light" LARP_FRAME_RATE 30
+  assert_value "$light" LARP_UPSCALER_SCALE ''
+  assert_value "$light" LARP_TEXTURE_DETAIL ''
+  assert_value "$light" LARP_FRAME_RATE ''
   assert_value "$light" "larp args" '--console series-s'
 done
 
 printf 'LARP_FRAME_RATE=60\nLARP_UPSCALER_SCALE=quality\n' > "$tmp/linux.env"
 mine="$(print_env "$tmp/linux.env" --light --2k -- --console series-x)"
+assert_value "$mine" LARP_LIGHT_MODE 1
 assert_value "$mine" LARP_FRAME_RATE 60
 assert_value "$mine" LARP_UPSCALER_SCALE quality
 assert_value "$mine" LARP_RESOLUTION 2560x1440

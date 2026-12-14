@@ -52,20 +52,23 @@ set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
 set "LARP_DATA_DIR=%LARP_ROOT%\data"
 set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"
 set "LARP_DISPLAY_MODE=borderless"
-set "LARP_PRELOAD_THREADS=high"
 
-rem Light mode (Play-Flint-VI-Light.bat passes "light"): the settings players
-rem with 6-8 GB cards report as working (docs/recommended-settings.md). Only
-rem what is still unset is filled in, so a value you set yourself wins.
+rem Light mode (Play-Flint-VI-Light.bat passes "light"): pin Series S + 1080p
+rem (unless overridden by the environment) and enable LARP_LIGHT_MODE=1 soft
+rem defaults inside larp so textures, 30 fps cap, and lighter RT/shadow/
+rem volumetric/LOD knobs stay editable in F10 (upscaler mode stays free in F10).
+rem Also leave LARP_PRELOAD_THREADS unset in light mode so 6-core / 16 GB PCs
+rem use larp's RAM/core-aware worker count instead of forcing high.
 set "LARP_EXTRA="
-if /i not "%~1"=="light" goto :larp_light_done
-if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1080p"
-if not defined LARP_UPSCALER_SCALE set "LARP_UPSCALER_SCALE=balanced"
-if not defined LARP_TEXTURE_DETAIL set "LARP_TEXTURE_DETAIL=1 level down"
-if not defined LARP_FRAME_RATE set "LARP_FRAME_RATE=30"
+if /i not "%~1"=="light" (
+    if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=high"
+    goto :larp_light_done
+)
+if not defined LARP_LIGHT_MODE set "LARP_LIGHT_MODE=1"
+if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"
 set "LARP_EXTRA=--console series-s"
 title Flint-VI (Light)
-echo Light mode: Series S, 1080p, balanced upscaling, textures 1 level down, 30 fps cap.
+echo Light mode: Series S + 1080p, editable F10 light defaults (upscaler mode free in F10).
 :larp_light_done
 
 echo Starting Flint-VI...

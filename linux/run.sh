@@ -34,9 +34,10 @@ Options:
   --hd, --HD               Run at 1920x1080 (Full HD)
   --2k, --2K               Run at 2560x1440 (auto-uses gamescope if screen is smaller)
   --4k, --4K               Run at 3840x2160 (auto-uses gamescope if screen is smaller)
-  --light, --leve          Light mode for weaker PCs: Series S, 1080p, balanced
-                           upscaling, textures 1 level down, 30 fps cap. A value
-                           set in linux.env or the environment wins over these.
+  --light, --leve          Light mode for weaker PCs (6-8 GB GPUs, 6-core CPUs):
+                           Series S + 1080p, plus editable F10 light defaults
+                           (textures 1 level down, 30 fps, lighter RT/shadows/
+                           volumetrics/water/LOD). Upscaler mode stays free in F10.
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -147,14 +148,14 @@ while [[ $# -gt 0 ]]; do
   esac
 done
 
-# Light mode: the settings players with 6-8 GB cards report as working
-# (docs/recommended-settings.md). Only what is still unset is filled in, so
-# linux.env, the environment and --hd/--2k/--4k keep the last word.
+# Light mode for weaker PCs (6-8 GB cards, 6-core CPUs): pin Series S + 1080p
+# (unless overridden by linux.env, env, --hd/--2k/--4k, or --console) and enable
+# LARP_LIGHT_MODE=1 soft defaults inside larp so textures, 30 fps cap, and
+# lighter RT/shadow/volumetric/LOD knobs stay editable in F10 (upscaler mode
+# stays completely free in F10).
 if [[ "$LIGHT" -eq 1 ]]; then
+  export LARP_LIGHT_MODE="${LARP_LIGHT_MODE:-1}"
   export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
-  export LARP_UPSCALER_SCALE="${LARP_UPSCALER_SCALE:-balanced}"
-  export LARP_TEXTURE_DETAIL="${LARP_TEXTURE_DETAIL:-1 level down}"
-  export LARP_FRAME_RATE="${LARP_FRAME_RATE:-30}"
   if [[ " ${PASS_ARGS[*]} " != *" --console "* ]]; then
     PASS_ARGS+=("--console" "series-s")
   fi
@@ -343,7 +344,9 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+if [[ "$LIGHT" -eq 0 ]]; then
+  export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
+fi
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 # LARP_SUBRENDER_WORKERS left unset: larp then records with 8 threads and the
@@ -454,6 +457,7 @@ LARP_REFLEX:                  ${LARP_REFLEX:-}
 LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
 LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
 LARP_FRAME_RATE:              ${LARP_FRAME_RATE:-}
+LARP_LIGHT_MODE:              ${LARP_LIGHT_MODE:-}
 Light mode:                   $LIGHT
 larp args:                    ${PASS_ARGS[*]}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
