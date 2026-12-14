@@ -74,9 +74,9 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "      Copy-Item -Recurse -Force $src $dst " ^
   "    } " ^
   "  }; " ^
-  "  foreach ($f in @('Install-Flint-VI.bat', 'Play-Flint-VI.bat', 'Update-Flint-VI.bat', 'HOW-TO-PLAY-Windows.txt', 'LICENSE', 'README.md', 'VERSION')) { " ^
-  "    $src = Join-Path $pkgRoot $f; " ^
-  "    if (Test-Path $src) { Copy-Item -Force $src (Join-Path $root $f) } " ^
+  "  Get-ChildItem -LiteralPath $pkgRoot -File | Where-Object { $_.Name -ne 'game-dir.txt' } | ForEach-Object { " ^
+  "    $name = $_.Name; if ($name -eq 'Update-Flint-VI.bat') { $name = 'Update-Flint-VI.bat.new' }; " ^
+  "    Copy-Item -Force -LiteralPath $_.FullName -Destination (Join-Path $root $name) " ^
   "  }; " ^
   "  Write-Host ''; " ^
   "  Write-Host ('Updated Flint-VI: ' + $current + ' -> ' + $latest); " ^
@@ -93,4 +93,8 @@ if not "%RC%"=="0" (
 )
 echo.
 pause
-exit /b %RC%
+rem Every file at the package root is copied, so new launchers (such as
+rem Play-Flint-VI-Light.bat) arrive too. This script's own new copy is
+rem written beside it and swapped in on the last line: cmd.exe reads a batch
+rem file while it runs, and that line is read whole before the move.
+if exist "%FLINT_ROOT%\Update-Flint-VI.bat.new" (move /y "%FLINT_ROOT%\Update-Flint-VI.bat.new" "%FLINT_ROOT%\Update-Flint-VI.bat" >nul & exit /b %RC%) else exit /b %RC%
