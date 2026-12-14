@@ -63,7 +63,7 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    ./linux/setup.sh
    ```
 
-   Run from a terminal, setup then works like `Install-Flint-VI.bat` on Windows: it asks for the game folder if `LARP_GAME_EXE` is not set yet (KDE/GNOME folder picker when available) and saves it in `~/.config/larp/linux.env` (backing up an existing file), creates the **Flint-VI** shortcut on the desktop and in the applications menu, offers a **Flint-VI (Light)** one (`run.sh --light`: Series S, 1080p, balanced upscaling, textures 1 level down, 30 fps cap), and offers to start the game. `--no-shortcuts` skips all of that; a non-interactive run never asks.
+   Run from a terminal, setup then works like `Install-Flint-VI.bat` on Windows: it asks for the game folder if `LARP_GAME_EXE` is not set yet (KDE/GNOME folder picker when available) and saves it in `~/.config/larp/linux.env` (backing up an existing file), creates the **Flint-VI** shortcut on the desktop and in the applications menu, offers a **Flint-VI (Light)** one (`run.sh --light`: Series S and 1080p, with lighter defaults you can still change in F10), and offers to start the game. `--no-shortcuts` skips all of that; a non-interactive run never asks.
 
    If using NVIDIA DLSS upscaling, pass `--dlss-dir /path/to/folder/with/nvngx_dlss.dll` (or copy `nvngx_dlss.dll` into `~/.local/share/larp/dlss/`). Run `./linux/setup.sh --check` at any time for a read-only status summary.
 
@@ -74,6 +74,14 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
    ```
 
    Full output is written to `play.log` inside your data directory and streamed to the terminal (`--no-tail` disables streaming; `--dry-run` skips `--execute`).
+
+   For weaker PCs or 6–8 GB graphics cards, pass `--light` (or `--leve`):
+
+   ```bash
+   ./linux/run.sh --light
+   ```
+
+   This selects Xbox Series S mode (`--console series-s`), pins `1920x1080` (`LARP_RESOLUTION=1920x1080`), and sets `LARP_LIGHT_MODE=1` so `larp` starts with lighter **editable** defaults in F10 (textures 1 level down, 30 fps cap, low volumetrics/water/reflections/local shadows, RT LOD & dynamic shadows off, tree tessellation off, grass LOD `0.5`, object detail distance `0.75`, HD vehicles `2`). Any option you change in F10 or `settings.ini` overrides the light default, and the upscaler mode stays unlocked in F10 so you can pick Quality/Balanced/Performance freely.
 
 ---
 

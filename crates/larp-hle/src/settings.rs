@@ -815,6 +815,43 @@ pub fn requested_resolution() -> Option<(u32, u32)> {
     None
 }
 
+/// Soft defaults applied in memory when `LARP_LIGHT_MODE=1` (from
+/// `linux/run.sh --light` or `Play-Flint-VI-Light.bat`), only for options left
+/// at `default` in `settings.ini` and not pinned by an environment variable.
+/// None of these pin their F10 row, and `upscaler_mode` is intentionally left
+/// out so the player chooses it freely in F10.
+const LIGHT_DEFAULTS: &[(&str, &str)] = &[
+    ("texture_detail", "1 level down"),
+    ("frame_rate", "30"),
+    ("rt_lod_light_shadows", "off"),
+    ("rt_dynamic_shadows", "off"),
+    ("volumetrics_quality", "low"),
+    ("water_quality", "low"),
+    ("reflection_quality", "low"),
+    ("local_shadow_quality", "low"),
+    ("tree_tessellation_enabled", "off"),
+    ("grass_lod", "0.5"),
+    ("object_detail_distance", "0.75"),
+    ("vehicle_hd_count", "2"),
+];
+
+fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
+    let mut applied = Vec::new();
+    for &(key, value) in LIGHT_DEFAULTS {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            continue;
+        };
+        if o.wanted.is_some() || o.env.is_some() {
+            continue;
+        }
+        if let Some(pick) = parse(o.def, value) {
+            o.wanted = pick;
+            applied.push(format!("{key}={value}"));
+        }
+    }
+    applied
+}
+
 pub fn load(path: PathBuf) {
     let text = match read_text(&path) {
         Ok(text) => text,
@@ -898,6 +935,16 @@ pub fn load(path: PathBuf) {
                 e.key,
                 file::values(o.def)
             ),
+        }
+    }
+    if larp_core::switch::on("LARP_LIGHT_MODE") {
+        let applied = apply_light_defaults(&mut opts);
+        if !applied.is_empty() {
+            println!(
+                "light mode     {} soft defaults applied (editable in F10): {}",
+                applied.len(),
+                applied.join(", ")
+            );
         }
     }
     for o in &mut opts {
@@ -2240,5 +2287,83 @@ mod vendor_default_tests {
         assert_eq!(default_maker(Vendor::Amd), Some("FSR"));
         assert_eq!(default_maker(Vendor::Nvidia), Some("DLSS"));
         assert_eq!(default_maker(Vendor::Intel), None);
+    }
+}
+
+#[cfg(test)]
+mod light_mode_tests {
+    use super::{LIGHT_DEFAULTS, Opt, SETTINGS, apply_light_defaults, parse};
+
+    fn blank_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt {
+                def,
+                wanted: None,
+                running: None,
+                queued: None,
+                title: None,
+                env: None,
+            })
+            .collect()
+    }
+
+    #[test]
+    fn every_light_default_is_a_valid_setting_and_leaves_upscaler_free() {
+        assert!(
+            !LIGHT_DEFAULTS
+                .iter()
+                .any(|&(k, _)| matches!(k, "upscaler" | "upscaler_mode" | "resolution")),
+            "light defaults must not touch upscaler, upscaler_mode, or resolution"
+        );
+        for &(key, value) in LIGHT_DEFAULTS {
+            let def = SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("unknown LIGHT_DEFAULTS key `{key}`"));
+            assert!(
+                matches!(parse(def, value), Some(Some(_))),
+                "invalid LIGHT_DEFAULTS value `{value}` for `{key}`"
+            );
+        }
+    }
+
+    #[test]
+    fn light_defaults_fill_only_unset_options_without_pinning_env() {
+        let mut opts = blank_opts();
+        // Simulate a user who chose 60 fps in settings.ini and pinned texture_detail via env.
+        let fps = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        fps.wanted = parse(fps.def, "60").unwrap();
+        let tex = opts
+            .iter_mut()
+            .find(|o| o.def.key == "texture_detail")
+            .unwrap();
+        tex.env = Some(("2 levels down".to_owned(), 2.0));
+
+        let applied = apply_light_defaults(&mut opts);
+        assert_eq!(applied.len(), LIGHT_DEFAULTS.len() - 2);
+
+        // User's settings.ini choice (60 fps) was preserved.
+        let fps = opts.iter().find(|o| o.def.key == "frame_rate").unwrap();
+        assert_eq!(fps.text(fps.wanted), "60");
+        assert!(fps.env.is_none());
+
+        // Env-pinned texture_detail was left alone.
+        let tex = opts.iter().find(|o| o.def.key == "texture_detail").unwrap();
+        assert!(tex.wanted.is_none());
+        assert!(tex.env.is_some());
+
+        // Applied light defaults set `wanted` without pinning `env` (so F10 stays editable).
+        let vol = opts
+            .iter()
+            .find(|o| o.def.key == "volumetrics_quality")
+            .unwrap();
+        assert_eq!(vol.text(vol.wanted), "low");
+        assert!(vol.env.is_none());
+
+        // Upscaler mode stays completely untouched.
+        let upscaler = opts.iter().find(|o| o.def.key == "upscaler_mode").unwrap();
+        assert!(upscaler.wanted.is_none());
+        assert!(upscaler.env.is_none());
     }
 }

@@ -19,10 +19,13 @@ Flint-VI ships none of the game's files.
    - Keyboard and pad work together. Button prompts follow the last device
      used: keys for the keyboard, buttons for the pad (Xbox or PlayStation).
    - Weaker PC or a 6-8 GB graphics card? Use the "Flint-VI (Light)" shortcut
-     (or Play-Flint-VI-Light.bat): Series S, 1080p, balanced upscaling,
-     textures 1 level down, 30 fps cap. The game runs at about 20-30 fps on
-     every card (the processor is the limit), so Light mostly saves video
-     memory and keeps the frame rate steady.
+     (or Play-Flint-VI-Light.bat): runs in Xbox Series S mode at 1080p and
+     starts with lighter editable defaults in F10 (textures 1 level down,
+     30 fps cap, lower volumetrics/water/reflections/local shadows, RT LOD &
+     dynamic shadows off, reduced grass/object detail and HD vehicles). The
+     upscaler mode stays free in F10 so you can pick Quality/Balanced/Performance.
+     The game runs at about 20-30 fps on every card (the processor is the limit),
+     so Light mostly saves video memory and keeps the frame rate steady.
 4. To update to a newer release later:
    - Double-click Update-Flint-VI.bat (while the game is closed).
    - It downloads and verifies the latest release while keeping your saves
