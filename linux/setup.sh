@@ -15,6 +15,7 @@ FORCE_D3DCOMPILER=0
 SKIP_FSR=0
 SKIP_DLSS=0
 DLSS_SOURCE_ARG=""
+SHORTCUTS=1
 
 usage() {
   cat <<'EOF'
@@ -30,6 +31,11 @@ Options:
   --force-d3dcompiler  Reinstall native d3dcompiler_47.dll via winetricks even if present
   --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
   --skip-dlss          NVIDIA: do not fetch NVIDIA's signed DLSS DLLs (DLSS upscaling and frame generation)
+  --no-shortcuts       Do not ask for the game folder or create desktop/menu shortcuts
+
+Run from a terminal, it also asks for the game folder (if not set yet), creates the
+"Flint-VI" shortcut, offers a "Flint-VI (Light)" one, and offers to start the game,
+as Install-Flint-VI.bat does on Windows.
   -h, --help           Show this help message
 EOF
 }
@@ -63,6 +69,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --skip-dlss)
       SKIP_DLSS=1
+      shift
+      ;;
+    --no-shortcuts)
+      SHORTCUTS=0
       shift
       ;;
     -h|--help)
@@ -304,3 +314,49 @@ elif [[ "$GPU_VENDOR" == "amd" && "$SKIP_FSR" -eq 0 ]]; then
 fi
 
 printf 'Setup complete.\n'
+
+# Like Install-Flint-VI.bat: the game folder, the shortcuts, and starting the
+# game. Only from a terminal; a script or CI run gets none of it.
+ask_yes() {
+  local answer
+  read -r -p "$1 [y/N] " answer || return 1
+  [[ "$answer" =~ ^[YySs] ]]
+}
+
+if [[ "$SHORTCUTS" -eq 1 && -t 0 && -t 1 ]]; then
+  if [[ -z "${LARP_GAME_EXE:-}" || ! -f "$LARP_GAME_EXE" ]]; then
+    printf '\nThe game folder (with game_scarlett_master.exe) is not set yet.\n'
+    game_dir=""
+    if command -v kdialog >/dev/null 2>&1; then
+      game_dir="$(kdialog --title 'Pick the GTA VI game folder' --getexistingdirectory "$HOME" 2>/dev/null || true)"
+    elif command -v zenity >/dev/null 2>&1; then
+      game_dir="$(zenity --file-selection --directory --title='Pick the GTA VI game folder' 2>/dev/null || true)"
+    fi
+    if [[ -z "$game_dir" ]]; then
+      read -r -p 'Game folder: ' game_dir || true
+    fi
+    game_dir="${game_dir%/}"
+    if [[ -f "$game_dir/game_scarlett_master.exe" ]]; then
+      larp_save_game_exe "$game_dir/game_scarlett_master.exe"
+      printf 'OK: game folder saved in %s\n' "$(larp_config_file)"
+    else
+      printf 'warning: game_scarlett_master.exe not found in "%s". Run setup again, or set LARP_GAME_EXE in %s.\n' \
+        "$game_dir" "$(larp_config_file)" >&2
+    fi
+  fi
+
+  printf '\nCreating the "Flint-VI" shortcut (desktop and applications menu)...\n'
+  larp_install_shortcut flint-vi.desktop 'Flint-VI' "$REPO_ROOT"
+  printf 'OK: %s/flint-vi.desktop\n' "$(larp_desktop_dir)"
+
+  printf '\nA second shortcut, "Flint-VI (Light)", starts the game with lighter settings\n'
+  printf '(Series S, 1080p, 30 fps cap) for weaker PCs and 6-8 GB graphics cards.\n'
+  if ask_yes 'Create the Light shortcut too?'; then
+    larp_install_shortcut flint-vi-light.desktop 'Flint-VI (Light)' "$REPO_ROOT" --light
+    printf 'OK: %s/flint-vi-light.desktop\n' "$(larp_desktop_dir)"
+  fi
+
+  if ask_yes $'\nOpen Flint-VI now?'; then
+    exec "$REPO_ROOT/linux/run.sh"
+  fi
+fi
