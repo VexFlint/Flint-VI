@@ -16,12 +16,26 @@ Get the latest build from the **[Releases page](https://github.com/VexFlint/Flin
 - **`Flint-VI-<version>-linux-proton.zip`**: the Linux / Proton package.
 - **`SHA256SUMS.txt`**: check the zip against it before extracting.
 
+## Two launch modes: Normal and Light
+
+Both Windows and Linux ship with the same two launch modes (installers offer desktop shortcuts for both):
+
+| Mode | Who it's for | Windows | Linux | What it does |
+|---|---|---|---|---|
+| **Normal** | 12+ GB GPUs (default) | **Flint-VI** shortcut / `Play-Flint-VI.bat` | **Flint-VI** shortcut / `./linux/run.sh` | Uses your F10 console choice (Xbox Series X by default) and your own F10 settings. On Linux, pass `--hd`, `--2k`, or `--4k` for display-aware resolution/supersampling. |
+| **Light** | 6–8 GB GPUs, 6-core CPUs | **Flint-VI (Light)** shortcut / `Play-Flint-VI-Light.bat` | **Flint-VI (Light)** shortcut / `./linux/run.sh --light` (or `--leve`) | Pins **Xbox Series S** mode and **1080p** (unless overridden) and starts with lighter **editable** F10 defaults: textures 1 level down, 30 fps cap, RT LOD & dynamic shadows off, low volumetrics/water/reflections/local shadows, tree tessellation off, grass LOD `0.5`, object detail distance `0.75`, HD vehicles `2`. |
+
+- **Upscaler mode stays free in F10** in Light mode — pick Quality, Balanced, or Performance yourself.
+- Light defaults live in memory unless you edit a row in F10, so switching back to **Normal** keeps your normal `settings.ini` intact.
+- Because the CPU is the main limit (~20–30 fps on most hardware), Light mode focuses on cutting VRAM use and keeping frame pacing steady.
+
 ## Windows: quick start
 
 1. **Extract the WHOLE zip** to a folder (for example `C:\Games\Flint-VI`). Do not run anything from inside the zip.
-2. **Double-click `Install-Flint-VI.bat`** (no Administrator needed). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Pick your game folder (the one with `game_scarlett_master.exe`). The installer puts a **Flint-VI** shortcut on the desktop.
-3. **Start the game from the Flint-VI shortcut** (or `Play-Flint-VI.bat`). The first start compiles shaders: wait for the bar at the top of the screen to finish before using the pad or keyboard.
+2. **Double-click `Install-Flint-VI.bat`** (no Administrator needed). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Pick your game folder (the one with `game_scarlett_master.exe`). The installer puts a **Flint-VI** shortcut on the desktop and offers a **Flint-VI (Light)** shortcut too.
+3. **Start the game** from the **Flint-VI** or **Flint-VI (Light)** shortcut (or `Play-Flint-VI.bat` / `Play-Flint-VI-Light.bat`). The first start compiles shaders: wait for the bar at the top of the screen to finish before using the pad or keyboard.
 4. On a new install, Flint-VI offers **recommended settings** for your PC. Saying yes is safe at any time: frame generation changes at once, the upscaler change is taken once the game world is up.
+5. **Updating later:** close the game and double-click **`Update-Flint-VI.bat`**. It downloads and SHA-256-verifies the latest release while keeping your saves (`data\`), shader/pipeline cache (`cache\`), and `game-dir.txt` intact.
 
 `HOW-TO-PLAY-Windows.txt` in the zip has the same steps.
 
@@ -29,8 +43,10 @@ What the Windows package holds:
 
 | Path | What it is |
 |---|---|
-| `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, creates the desktop shortcut |
-| `Play-Flint-VI.bat` | Starts the game; writes a log to `logs\` |
+| `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
+| `Play-Flint-VI.bat` | Starts the game in **Normal** mode; writes a log to `logs\` |
+| `Play-Flint-VI-Light.bat` | Starts the game in **Light** mode (Series S + 1080p + editable F10 light defaults) |
+| `Update-Flint-VI.bat` | Downloads and verifies the latest release in place while preserving saves, cache, and `game-dir.txt` |
 | `bin\flint-vi.exe` | Flint-VI itself |
 | `bin\shader-replace\` | Compiled replacement shaders |
 | `bin\D3D12\` | Microsoft DirectX 12 Agility SDK 1.620.2 (unmodified, signed) |
@@ -42,12 +58,13 @@ What the Windows package holds:
 
 ### In game
 
-| Key | Action |
+| Key / Menu | Action |
 |---|---|
 | `F10` | Settings: upscaler, frame generation, Series S / X console, graphics, language, controls |
 | `F9` | Performance overlay |
 | `F7` | First-person camera |
 | `Alt+Enter` | Fullscreen |
+| Pause menu → **Exit game** | Cleanly closes the game without Alt+F4 (avoids triggering safe mode on the next launch) |
 
 Keyboard, mouse and pad work together. Button prompts follow the last device used (keys, Xbox or PlayStation). DualSense and DualShock 4 work over USB and Bluetooth without extra files.
 
@@ -60,22 +77,29 @@ Reference machine: CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB 
 From the extracted Linux package, or from a source checkout:
 
 ```bash
-./linux/setup.sh                                  # first time: Proton prefix and its DLLs
+./linux/setup.sh                                  # first time: Proton prefix, DLLs (FSR/DLSS), game folder, desktop shortcuts
 ./linux/build.sh                                  # source checkout only
-./linux/run.sh /path/to/game_scarlett_master.exe  # later: ./linux/run.sh, or --hd / --2k / --4k
+./linux/run.sh                                    # Normal mode (or --hd / --2k / --4k)
+./linux/run.sh --light                            # Light mode (alias: --leve)
+./linux/update.sh                                 # update to the latest release in place (--check to check only)
 ```
+
+In an interactive terminal, `./linux/setup.sh` mirrors `Install-Flint-VI.bat`: it asks for your game folder (`kdialog`/`zenity` or terminal prompt), saves it to `~/.config/larp/linux.env`, creates desktop & application-menu shortcuts (**Flint-VI** and optional **Flint-VI (Light)**), and offers to start the game (`--no-shortcuts` skips shortcuts).
 
 See [docs/linux.md](docs/linux.md).
 
 ## What Flint-VI adds over upstream `larp`
 
+- **Normal & Light modes (Windows + Linux 1-to-1):** `Play-Flint-VI-Light.bat` and `linux/run.sh --light|--leve` run Xbox Series S + 1080p with 12 editable F10 soft defaults (`LARP_LIGHT_MODE=1`) for 6–8 GB GPUs / 6-core CPUs, leaving the upscaler mode free in F10 and never overwriting your Normal `settings.ini`.
+- **Native "Exit game" in the pause menu:** closes the game cleanly from inside the pause menu instead of Alt+F4, preventing false safe-mode starts.
+- **In-place auto-updaters (Windows + Linux):** `Update-Flint-VI.bat` and `linux/update.sh` download and SHA-256-verify the latest GitHub release while preserving saves, shader/pipeline caches, and game path configuration.
+- **1-to-1 installers & desktop shortcuts:** `Install-Flint-VI.bat` (Windows) and `linux/setup.sh` (Linux) pick the game folder, verify/fetch runtimes (including NVIDIA DLSS + Frame Generation and AMD FSR on Linux), and create **Flint-VI** / **Flint-VI (Light)** shortcuts.
 - **Windows on AMD Radeon RX 9000:** the shadow ray-query shaders keep the form AMD's Windows compiler (`amdxc64`) accepts; upstream's rewrite in larpcity/larp#6234 removes the device with `ParseAddress` on RDNA 4.
 - **Safe settings changes at startup:** an upscaler change waits for the game's render phases, so a yes to the recommended settings in the first seconds no longer crashes the game.
-- **Windows installer and complete zip:** `Install-Flint-VI.bat`, `Play-Flint-VI.bat`, and the runtimes in `bin\`.
 - **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`). Each checks its prologue bytes first; a function `larp` already patches is left alone.
 - **F9 panel scale under gamescope:** the corner panel uses the larger of the system DPI and the window height over 1080, so it stays legible at `4K -> 1080p` supersampling.
 - **`LARP_FSR_VERSION`:** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...), like upstream's `LARP_FSR_FG_VERSION` does for frame generation.
-- **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA 4 defaults.
+- **`linux/run.sh` ergonomics:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, `--light`/`--leve`, Proton `SDL3.dll` auto-detection for DualSense, `Proton-CachyOS` lookup, and RDNA 4 defaults.
 
 Everything else comes from upstream `larp`, merged regularly.
 
