@@ -1087,3 +1087,11 @@ larp_install_shortcut() {
   larp_write_shortcut "${XDG_DATA_HOME:-$HOME/.local/share}/applications/$base" "$@"
 }
 
+# Whether the game is running: a process named flint-vi.exe (Wine names the
+# process after the .exe), or one whose command line starts with a path to
+# flint-vi.exe. A shell, editor or other command that only mentions the path
+# in its arguments does not count.
+flint_game_running() {
+  pgrep -x 'flint-vi.exe' >/dev/null 2>&1 && return 0
+  pgrep -f '^[^ ]*[/\\]flint-vi\.exe( |$)' >/dev/null 2>&1
+}
