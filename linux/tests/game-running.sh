@@ -45,8 +45,11 @@ pids+=($!)
 expect no "a shell that only mentions the path"
 stop_all
 
-cp "$(command -v sleep)" "$tmp/flint-vi.exe"
-"$tmp/flint-vi.exe" 30 &
+# A copy of bash, not of sleep: some distributions ship sleep as one multi-call
+# binary that refuses to run under another name. The trailing ':' keeps bash
+# from exec'ing sleep, so the process keeps the name flint-vi.exe.
+cp "$(command -v bash)" "$tmp/flint-vi.exe"
+"$tmp/flint-vi.exe" -c 'sleep 30; :' &
 pids+=($!)
 expect yes "a process named flint-vi.exe"
 stop_all
