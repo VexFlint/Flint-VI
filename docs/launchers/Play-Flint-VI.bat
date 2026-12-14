@@ -55,10 +55,10 @@ set "LARP_DISPLAY_MODE=borderless"
 
 rem Light mode (Play-Flint-VI-Light.bat passes "light"): pin Series S + 1080p
 rem (unless overridden by the environment) and enable LARP_LIGHT_MODE=1 soft
-rem defaults inside larp so textures, 30 fps cap, and lighter RT/shadow/
-rem volumetric/LOD knobs stay editable in F10 (upscaler mode stays free in F10).
-rem Also leave LARP_PRELOAD_THREADS unset in light mode so 6-core / 16 GB PCs
-rem use larp's RAM/core-aware worker count instead of forcing high.
+rem defaults inside larp so textures 1 level down and 30 fps cap stay editable
+rem in F10 while Series S handles the native low profile (upscaler mode stays
+rem free in F10). Also leave LARP_PRELOAD_THREADS unset in light mode so 6-core
+rem / 16 GB PCs use larp's RAM/core-aware worker count instead of forcing high.
 set "LARP_EXTRA="
 if /i not "%~1"=="light" (
     if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=high"

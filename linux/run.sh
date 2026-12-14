@@ -35,9 +35,9 @@ Options:
   --2k, --2K               Run at 2560x1440 (auto-uses gamescope if screen is smaller)
   --4k, --4K               Run at 3840x2160 (auto-uses gamescope if screen is smaller)
   --light, --leve          Light mode for weaker PCs (6-8 GB GPUs, 6-core CPUs):
-                           Series S + 1080p, plus editable F10 light defaults
-                           (textures 1 level down, 30 fps, lighter RT/shadows/
-                           volumetrics/water/LOD). Upscaler mode stays free in F10.
+                           Series S (native low profile) + 1080p, plus editable
+                           F10 defaults (textures 1 level down, 30 fps).
+                           Upscaler mode stays free in F10.
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
