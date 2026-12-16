@@ -92,7 +92,9 @@ static THROUGH: Mutex<Option<HashMap<usize, Arc<Through>>>> = Mutex::new(None);
 /// layer are copied as they are, through a buffer (the host copies between
 /// two formats of one texel width in no other way). Recorded the first time
 /// the list reads the view and again whenever the list used `source` in
-/// another way since (wrote it). False if the copy cannot be made: the view
+/// another way since (wrote it). False if the copy cannot be made (or, with
+/// `LARP_KEEP_SRV_LAYOUT`, the layout of `source` is not known in the list,
+/// `crate::barriers::bracket_in_list`): the view
 /// shows what `placed`'s own host copy holds.
 pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     const COPY_DEST: u32 = 0x400;
@@ -203,14 +205,41 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             }
         }
     };
+    // The source's host copy, and what holds the copy's read of it where
+    // the title reads the view. By default the layout the title's shaders
+    // read it in holds a copy's read (`crate::barriers`); with
+    // `LARP_KEEP_SRV_LAYOUT` it does not, and the copy is bracketed from
+    // the layout the list's own barriers leave the source in. Where the
+    // list does not say, the copy is not made, and not counted as made:
+    // the first use of the view stays its first.
+    let source_copy = crate::resource::host_side(source).map(|(copy, _)| copy);
+    let (to_copy, back_from_copy, source_is_depth_read) = match &source_copy {
+        Some(copy) => {
+            let Some(bracket) = crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) else {
+                return false;
+            };
+            bracket
+        }
+        None => (Vec::new(), Vec::new(), false),
+    };
     let first = list.first_use(placed as usize);
     // Copied at the list's first use of the view and again after a write
     // of the source in the list (its last use is then another than this
-    // read). The copy stands where the title reads the view: the source in
-    // a layout shaders read it in, which holds a copy's read
-    // (`crate::barriers`); the view's own texture is one the title does
-    // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    // read). The copy stands where the title reads the view: the view's
+    // own texture is one the title does not track, in the common layout,
+    // which holds the copy's write.
+    let written = source_copy.as_ref().is_some_and(|copy| {
+        // (What the list notes of the use is a read either way; the state
+        // is what the diagnostics check the title's layout against.)
+        const DEPTH_READ: u32 = 0x20;
+        const SHADER_READ: u32 = 0x40 | 0x80;
+        let state = if crate::barriers::keep_srv_layout() && copy.rest().is_none() {
+            if source_is_depth_read { DEPTH_READ } else { SHADER_READ }
+        } else {
+            COPY_SOURCE
+        };
+        list.uses(source, copy, state)
+    });
     if !first && !written {
         return true;
     }
@@ -274,14 +303,18 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
         );
     }
     // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
+    // the footprints and rests in the common state between copies; the
+    // source is in a layout that holds the copy's read (by default the
+    // title's, else the bracket's, which takes it back after the reads).
     unsafe {
+        crate::barriers::record_textures(&list.list, &to_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, common, written)]);
         for (index, (of_written, _)) in through.parts.iter().enumerate() {
             list.list
                 .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
         }
+        crate::barriers::record_textures(&list.list, &back_from_copy);
         list.list
             .ResourceBarrier(&[crate::host::transition(buffer, written, read)]);
         for (index, (_, of_read)) in through.parts.iter().enumerate() {

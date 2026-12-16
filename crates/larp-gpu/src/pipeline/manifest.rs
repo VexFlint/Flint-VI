@@ -77,6 +77,9 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_SWEEP_SETTLE",
     "LARP_INLINE_SMALL_COPIES",
     "LARP_HEAP_DIRECT",
+    // Which layout a texture the title's shaders read is kept in on the host: no
+    // pipeline's description or translation follows from it.
+    "LARP_KEEP_SRV_LAYOUT",
     "LARP_UMA_SINGLE_COPY",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
@@ -957,6 +960,7 @@ mod tests {
             ("LARP_EVEN_PACING", "1"),
             ("LARP_SWEEP_SETTLE", "1"),
             ("LARP_INLINE_SMALL_COPIES", "1"),
+            ("LARP_KEEP_SRV_LAYOUT", "1"),
             ("LARP_UMA_SINGLE_COPY", "1"),
             ("LARP_FSR_VERSION", "3.1"),
         ] {

@@ -1251,19 +1251,49 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
-    let (Some(depth), Some(vectors)) = (crate::resource::host_resource(d.depth), crate::resource::host_resource(d.vectors)) else {
+    let (Some(depth_copy), Some(vectors_copy)) = (
+        crate::resource::host_side(d.depth).map(|(copy, _)| copy),
+        crate::resource::host_side(d.vectors).map(|(copy, _)| copy),
+    ) else {
         return;
     };
+    let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
     let Some(copies) = input_copies(depth, vectors) else { return };
+    // The layer's copies of the two read them where the title hands them
+    // to its upscaler: in the layout its shaders read them in, which holds
+    // a copy's read by default (`crate::barriers`). With the title's
+    // SHADER_RESOURCE kept (`LARP_KEEP_SRV_LAYOUT`) the copies are
+    // bracketed from the layout the list's own barriers say; where the list
+    // says none, no copy is made and the dispatch's inputs are not kept.
+    let (Some((depth_to, depth_back, depth_is_read)), Some((vectors_to, vectors_back, vectors_is_read))) = (
+        crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
+        crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
+    ) else {
+        discard_recording(title_list);
+        return;
+    };
     const COPY_SOURCE: u32 = 0x800;
-    crate::list::uses(list, d.depth, COPY_SOURCE);
-    crate::list::uses(list, d.vectors, COPY_SOURCE);
+    const DEPTH_READ: u32 = 0x20;
+    const SHADER_READ: u32 = 0x40;
+    // (What the list notes of the use is a read either way; the state is
+    // what the diagnostics check the title's layout against.)
+    let state = |copy: &crate::resource::HostTexture, depth_read: bool| {
+        if crate::barriers::keep_srv_layout() && copy.rest().is_none() {
+            if depth_read { DEPTH_READ } else { SHADER_READ }
+        } else {
+            COPY_SOURCE
+        }
+    };
+    list.uses(d.depth, &depth_copy, state(&depth_copy, depth_is_read));
+    list.uses(d.vectors, &vectors_copy, state(&vectors_copy, vectors_is_read));
     crate::cardzones::own(list, CARD_INPUTS);
-    // SAFETY: an open host list; the title's two textures in the layouts
-    // it hands them to its upscaler in, which shaders read and so a copy
-    // may (`crate::barriers`); our two, which every list leaves in their
-    // state of rest.
+    // SAFETY: an open host list; the title's two textures in layouts that
+    // hold a copy's read (the layouts it hands them to its upscaler in,
+    // which shaders read, or the brackets' that take them back after); our
+    // two, which every list leaves in their state of rest.
     unsafe {
+        crate::barriers::record_textures(&list.list, &depth_to);
+        crate::barriers::record_textures(&list.list, &vectors_to);
         list.list.ResourceBarrier(&[
             transition(&copies.depth, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
             transition(&copies.vectors, INPUT_REST, D3D12_RESOURCE_STATE_COPY_DEST),
@@ -1274,6 +1304,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
             transition(&copies.depth, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
             transition(&copies.vectors, D3D12_RESOURCE_STATE_COPY_DEST, INPUT_REST),
         ]);
+        crate::barriers::record_textures(&list.list, &depth_back);
+        crate::barriers::record_textures(&list.list, &vectors_back);
     }
     list.hold(Box::new(copies.clone()));
     COPIED.fetch_add(1, Relaxed);

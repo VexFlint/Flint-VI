@@ -46,7 +46,17 @@
 //!   title's shaders read is one the layer's copies read too (frame
 //!   generation's copies of the upscaler's inputs, a cast view's copy),
 //!   with no barrier of the layer's. A list cannot bracket such a read: it
-//!   does not know the layout a texture has at its start.
+//!   does not know the layout a texture has at its start. The widening
+//!   costs the card its compression of the texture (DCC, HTILE: a
+//!   GENERIC_READ layout must be readable by a copy). With
+//!   `LARP_KEEP_SRV_LAYOUT=1` (off by default, [`keep_srv_layout`]) the
+//!   layout SHADER_RESOURCE is kept as the title states it, and only that
+//!   one: GENERIC_READ stays widened. A copy of the layer's inside a title
+//!   list ([`bracket_in_list`]) is then bracketed explicitly, from the
+//!   layout the list's own barriers say; where the list says none the
+//!   layout is unknown at recording (the lists before it have not run), so
+//!   the copy is skipped or refused rather than recorded in a layout that
+//!   may not hold it.
 //! - Layout 31, the back buffer handed to the display (state 22), becomes
 //!   the common layout with any access: the layer reads the frame from it
 //!   there (`crate::host` `present`).
@@ -123,7 +133,7 @@ const LAYOUT_RENDER_TARGET: u32 = 2;
 pub(crate) const LAYOUT_UNORDERED_ACCESS: u32 = 3;
 const LAYOUT_DEPTH_STENCIL_WRITE: u32 = 4;
 const LAYOUT_DEPTH_STENCIL_READ: u32 = 5;
-const LAYOUT_SHADER_RESOURCE: u32 = 6;
+pub(crate) const LAYOUT_SHADER_RESOURCE: u32 = 6;
 pub(crate) const LAYOUT_COPY_SOURCE: u32 = 7;
 pub(crate) const LAYOUT_COPY_DEST: u32 = 8;
 const LAYOUT_RESOLVE_SOURCE: u32 = 9;
@@ -227,11 +237,30 @@ fn written_layout(layout: u32) -> bool {
     matches!(layout, 2 | 3 | 4 | 8 | 10 | 20 | 23)
 }
 
+/// Whether the title's SHADER_RESOURCE layout is kept as it is on the host
+/// (`LARP_KEEP_SRV_LAYOUT=1`; off unless asked, and an unrecognised value
+/// is off too: the setting gives up the copies' free read of every texture
+/// the title's shaders read). Read once.
+pub(crate) fn keep_srv_layout() -> bool {
+    static KEEP: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *KEEP.get_or_init(|| keep_from(std::env::var_os("LARP_KEEP_SRV_LAYOUT").as_deref()))
+}
+
+/// [`keep_srv_layout`] for the setting's value `value` (None: unset).
+fn keep_from(value: Option<&std::ffi::OsStr>) -> bool {
+    larp_core::switch::asked_in("LARP_KEEP_SRV_LAYOUT", value).unwrap_or(false)
+}
+
 /// One side of a title texture entry on the host: the layout, access and
 /// sync of the title's `(layout, access, sync)` (the module's notes say why
 /// each). `depth_unordered`: the texture is a depth texture the title also
 /// asks unordered access for.
 fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+    side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+/// [`side`] with [`keep_srv_layout`] given: `keep_srv`.
+fn side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, keep_srv: bool) -> (u32, u32, u32) {
     // (ALL names every stage: no other bit goes with it. NONE goes with no
     // access.)
     let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
@@ -244,7 +273,11 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
                 (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
             }
         }
-        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+        // (Kept, SHADER_RESOURCE alone passes as the title states it: the
+        // two generic read layouts hold a copy's read of their own.)
+        LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ
+            if !(layout == LAYOUT_SHADER_RESOURCE && keep_srv) =>
+        {
             let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
             if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
                 (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
@@ -275,7 +308,12 @@ fn side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32
 /// Return the terminal bit separately: allowing an in-list copy must not
 /// allow a later list to reuse this texture in the same execution scope.
 fn after_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> ((u32, u32, u32), bool) {
-    let (layout, access, sync) = side(layout, access, sync, depth_unordered);
+    after_side_with(layout, access, sync, depth_unordered, keep_srv_layout())
+}
+
+/// [`after_side`] with [`keep_srv_layout`] given: `keep_srv`.
+fn after_side_with(layout: u32, access: u32, sync: u32, depth_unordered: bool, keep_srv: bool) -> ((u32, u32, u32), bool) {
+    let (layout, access, sync) = side_with(layout, access, sync, depth_unordered, keep_srv);
     let terminal = sync == SYNC_NONE;
     let native = if layout != LAYOUT_UNDEFINED && terminal {
         (layout, ACCESS_COMMON, SYNC_ALL)
@@ -424,6 +462,55 @@ pub(crate) fn bracket(texture: &crate::resource::HostTexture, access: u32) -> (V
     (there, back)
 }
 
+/// What brackets a copy of the layer's from title texture `texture` that
+/// stands inside a title list `list`: the barriers that take each
+/// subresource whose layout does not hold `access` to the layout that does
+/// and the barriers that take it back, and whether a subresource is in the
+/// depth read layout (the copy's state then is a depth read, not a shader
+/// read). Nothing for any of it where the layout is not kept
+/// ([`keep_srv_layout`]: the title's SHADER_RESOURCE is widened to hold the
+/// copy) or the texture is the layer's own (kept in a legacy state,
+/// `crate::host::HostList::uses`). None where the layouts are not known at
+/// this point of the recording ([`HostList::layouts_for_read_copy`]): the
+/// caller leaves the copy out. (The layouts the lists submitted before
+/// say nothing of them: the title records its lists in another order than
+/// it submits them.)
+pub(crate) fn bracket_in_list(
+    list: &HostList,
+    texture: &std::sync::Arc<crate::resource::HostTexture>,
+    access: u32,
+) -> Option<(Vec<Texture>, Vec<Texture>, bool)> {
+    if !keep_srv_layout() || texture.rest().is_some() {
+        return Some((Vec::new(), Vec::new(), false));
+    }
+    let layouts = list.layouts_for_read_copy(texture)?;
+    Some(bracket_plan(&texture.texture, &layouts, access))
+}
+
+/// The subresource ranges of `layouts` (each with the layout it is in) that
+/// a copy with `access` needs moved, and whether any is in the depth read
+/// layout ([`bracket_in_list`]).
+fn to_move(layouts: &[([u32; 6], u32)], access: u32) -> (Vec<([u32; 6], u32)>, bool) {
+    let depth_read = layouts.iter().any(|&(_, layout)| layout == LAYOUT_DEPTH_STENCIL_READ);
+    let moved = layouts.iter().copied().filter(|&(_, layout)| !holds(layout, access)).collect();
+    (moved, depth_read)
+}
+
+/// [`bracket_in_list`] for the layouts `layouts` of the subresource ranges
+/// of `texture`.
+fn bracket_plan(texture: &ID3D12Resource, layouts: &[([u32; 6], u32)], access: u32) -> (Vec<Texture>, Vec<Texture>, bool) {
+    let (moved, depth_read) = to_move(layouts, access);
+    let (mut there, mut back) = (Vec::new(), Vec::new());
+    for (sub, layout) in moved {
+        let [to, from] = around(texture, sub, layout, access);
+        there.push(to);
+        back.push(from);
+    }
+    #[cfg(feature = "diagnostics")]
+    stats::add(stats::BRACKETS, there.len() as u64);
+    (there, back, depth_read)
+}
+
 /// The two barriers that take the subresources `sub` of `texture` from
 /// `layout` to the layout of `access` ([`ACCESS_COPY_SOURCE`],
 /// [`ACCESS_COPY_DEST`] or [`ACCESS_SHADER_RESOURCE`]) and back.
@@ -464,6 +551,43 @@ pub(crate) fn read_first(texture: &ID3D12Resource, last: u32, depth: bool) -> Op
         _ => return None,
     };
     Some(around(texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE))
+}
+
+/// Whether a depth texture the title last used with legacy state `last`
+/// has nothing to move for a copy of its first subresource: unordered
+/// access to a depth texture is its twin's, and the host texture is in the
+/// common layout, which holds the copy ([`side`]).
+#[cfg(any(feature = "diagnostics", test))]
+#[inline]
+fn depth_uav_already_copy_source(last: u32, depth: bool) -> bool {
+    last == 0x8 && depth
+}
+
+/// [`read_first`] for a copy inside the title list `list` of the first
+/// subresource of `texture`: with the title's SHADER_RESOURCE kept
+/// ([`keep_srv_layout`]) the layouts that hold a shader's read do not all
+/// hold the copy's, so a use `last` that [`read_first`] has no layout for
+/// is moved by the layout `list`'s own barriers left the subresource in.
+/// `Some(None)`: nothing to move; `Some(Some(pair))`: bracket the copy with
+/// `pair`; `None`: the layout is not known here, leave the copy out.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn read_first_in_list(
+    list: &HostList,
+    texture: &crate::resource::HostTexture,
+    last: u32,
+    depth: bool,
+) -> Option<Option<[Texture; 2]>> {
+    if let Some(pair) = read_first(&texture.texture, last, depth) {
+        return Some(Some(pair));
+    }
+    if depth_uav_already_copy_source(last, depth) || !keep_srv_layout() || texture.rest().is_some() {
+        return Some(None);
+    }
+    let layout = list.layout_for_first_subresource(texture)?;
+    if holds(layout, ACCESS_COPY_SOURCE) {
+        return Some(None);
+    }
+    Some(Some(around(&texture.texture, [0, 0, 0, 0, 0, 0], layout, ACCESS_COPY_SOURCE)))
 }
 
 /// One `Barrier` call of the texture barriers `barriers` into `list`, a
@@ -2037,8 +2161,14 @@ fn layout_holds(layout: u32) -> u32 {
         3 => 0x8,
         4 => 0x10 | 0x20,
         5 => 0x20,
-        // (GENERIC_READ on the host, [`side`].)
-        6 => SHADER | 0x800,
+        // (GENERIC_READ on the host unless kept, [`side`].)
+        6 => {
+            if keep_srv_layout() {
+                SHADER
+            } else {
+                SHADER | 0x800
+            }
+        }
         7 => 0x800,
         8 => 0x400,
         9 => 0x2000,
@@ -3252,5 +3382,179 @@ mod tests {
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE2D, true), Some(RtvKind::Texture2DArray));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_TEXTURE3D, true), Some(RtvKind::Texture3D));
         assert_eq!(rtv_kind(D3D12_RESOURCE_DIMENSION_BUFFER, false), None);
+    }
+}
+
+#[cfg(test)]
+mod keep_srv_layout_tests {
+    use super::*;
+    use std::ffi::OsStr;
+
+    /// [`side`] as it was before the switch ([`side_with`] with it off must
+    /// be this, entry for entry).
+    fn legacy_side(layout: u32, access: u32, sync: u32, depth_unordered: bool) -> (u32, u32, u32) {
+        let with_copy = |sync: u32| if sync & SYNC_ALL != 0 || sync == SYNC_NONE { sync } else { sync | SYNC_COPY };
+        let (layout, access, sync) = match layout {
+            LAYOUT_DISPLAYED => (LAYOUT_COMMON, ACCESS_COMMON, SYNC_ALL),
+            LAYOUT_UNORDERED_ACCESS if depth_unordered => {
+                if access == ACCESS_NO_ACCESS {
+                    (LAYOUT_COMMON, access, sync)
+                } else {
+                    (LAYOUT_COMMON, ACCESS_COMMON, with_copy(sync))
+                }
+            }
+            LAYOUT_SHADER_RESOURCE | LAYOUT_GENERIC_READ | LAYOUT_DIRECT_GENERIC_READ => {
+                let layout = if layout == LAYOUT_SHADER_RESOURCE { LAYOUT_GENERIC_READ } else { layout };
+                if access != ACCESS_NO_ACCESS && access & ACCESS_SHADER_RESOURCE != 0 {
+                    (layout, access | ACCESS_COPY_SOURCE, with_copy(sync))
+                } else {
+                    (layout, access, sync)
+                }
+            }
+            _ => (layout, access, sync),
+        };
+        let sync = if sync & SYNC_ALL != 0 || (sync == SYNC_NONE && access != ACCESS_NO_ACCESS) { SYNC_ALL } else { sync };
+        (layout, access, sync)
+    }
+
+    const ACCESSES: [u32; 6] =
+        [ACCESS_NO_ACCESS, ACCESS_COMMON, ACCESS_SHADER_RESOURCE, ACCESS_COPY_SOURCE, ACCESS_COPY_DEST, ACCESS_UNORDERED_ACCESS];
+    const SYNCS: [u32; 5] = [SYNC_NONE, SYNC_ALL, SYNC_COMPUTE_SHADING, SYNC_COPY, SYNC_ALL_SHADING];
+
+    /// Default off changes nothing: every layout of the console's (and the
+    /// undefined one) with a spread of accesses and scopes comes out as it
+    /// did.
+    #[test]
+    fn default_off_is_the_widening_it_was() {
+        let layouts = (0..=31).chain([LAYOUT_UNDEFINED]);
+        for layout in layouts {
+            for access in ACCESSES {
+                for sync in SYNCS {
+                    for depth_unordered in [false, true] {
+                        assert_eq!(
+                            side_with(layout, access, sync, depth_unordered, false),
+                            legacy_side(layout, access, sync, depth_unordered),
+                            "layout {layout} access {access:#x} sync {sync:#x} depth {depth_unordered}",
+                        );
+                    }
+                }
+            }
+        }
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+        );
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
+            (LAYOUT_GENERIC_READ, ACCESS_NO_ACCESS, SYNC_NONE),
+        );
+    }
+
+    /// Kept, SHADER_RESOURCE (layout 6) alone is the title's, with its own
+    /// access and sync; no other entry changes, and the generic read
+    /// layouts still hold the copy's read.
+    #[test]
+    fn kept_layout_is_the_titles_and_only_that_one() {
+        for access in ACCESSES {
+            for sync in SYNCS {
+                let kept = side_with(LAYOUT_SHADER_RESOURCE, access, sync, false, true);
+                assert_eq!(kept.0, LAYOUT_SHADER_RESOURCE, "access {access:#x} sync {sync:#x}");
+                assert_eq!(kept.1, access, "no COPY_SOURCE added: access {access:#x} sync {sync:#x}");
+                assert_eq!(kept.1 & ACCESS_COPY_SOURCE != 0, access & ACCESS_COPY_SOURCE != 0);
+                for layout in (0..=31).chain([LAYOUT_UNDEFINED]).filter(|&l| l != LAYOUT_SHADER_RESOURCE) {
+                    assert_eq!(
+                        side_with(layout, access, sync, false, true),
+                        legacy_side(layout, access, sync, false),
+                        "layout {layout}"
+                    );
+                }
+            }
+        }
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING),
+        );
+        for layout in [LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            assert_eq!(
+                side_with(layout, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+                (layout, ACCESS_SHADER_RESOURCE | ACCESS_COPY_SOURCE, SYNC_COMPUTE_SHADING | SYNC_COPY),
+                "layout {layout} still widens",
+            );
+        }
+        // The malformed-scope repair still applies to the kept layout.
+        assert_eq!(
+            side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_NONE, false, true),
+            (LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_ALL),
+        );
+    }
+
+    /// An entry's after-side follows the switch: kept, a title entry that
+    /// leaves the texture in layout 6 leaves it there; a terminal NONE is
+    /// still given a defined, accessible state.
+    #[test]
+    fn after_side_follows_the_switch() {
+        assert_eq!(
+            after_side_with(LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING, false, true),
+            ((LAYOUT_SHADER_RESOURCE, ACCESS_SHADER_RESOURCE, SYNC_COMPUTE_SHADING), false),
+        );
+        assert_eq!(
+            after_side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            ((LAYOUT_SHADER_RESOURCE, ACCESS_COMMON, SYNC_ALL), true),
+        );
+        assert_eq!(
+            after_side_with(LAYOUT_SHADER_RESOURCE, ACCESS_NO_ACCESS, SYNC_NONE, false, false),
+            ((LAYOUT_GENERIC_READ, ACCESS_COMMON, SYNC_ALL), true),
+        );
+        assert_eq!(
+            after_side_with(LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE, false, true),
+            ((LAYOUT_UNDEFINED, ACCESS_NO_ACCESS, SYNC_NONE), true),
+        );
+    }
+
+    /// Only an asked-for on word turns it on.
+    #[test]
+    fn the_switch_is_off_unless_asked() {
+        assert!(!keep_from(None));
+        for on in ["1", "on", "true", "yes"] {
+            assert!(keep_from(Some(OsStr::new(on))), "{on}");
+        }
+        for off in ["0", "off", "false", "no", "", "  ", "maybe", "2"] {
+            assert!(!keep_from(Some(OsStr::new(off))), "{off:?}");
+        }
+    }
+
+    const SHADER: u32 = LAYOUT_SHADER_RESOURCE;
+
+    /// A copy's bracket moves the subresources whose layout does not hold
+    /// its read, and only those; the depth read layout is told.
+    #[test]
+    fn a_copy_is_bracketed_where_the_layout_does_not_hold_it() {
+        let whole = |layout| [(WHOLE, layout)];
+        // SHADER_RESOURCE does not hold a copy's read; COPY_SOURCE, COMMON
+        // and the generic read layouts do.
+        assert_eq!(to_move(&whole(SHADER), ACCESS_COPY_SOURCE), (vec![(WHOLE, SHADER)], false));
+        for holding in [LAYOUT_COPY_SOURCE, LAYOUT_COMMON, LAYOUT_GENERIC_READ, LAYOUT_DIRECT_GENERIC_READ] {
+            assert_eq!(to_move(&whole(holding), ACCESS_COPY_SOURCE), (vec![], false), "layout {holding}");
+        }
+        // Depth read does not hold it either, and is told.
+        assert_eq!(to_move(&whole(LAYOUT_DEPTH_STENCIL_READ), ACCESS_COPY_SOURCE), (vec![(WHOLE, 5)], true));
+        // Per subresource: only the ones that need it.
+        let each = [([0, 0, 0, 0, 0, 0], SHADER), ([1, 0, 0, 0, 0, 0], LAYOUT_COPY_SOURCE), ([2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET)];
+        assert_eq!(
+            to_move(&each, ACCESS_COPY_SOURCE).0,
+            vec![([0, 0, 0, 0, 0, 0], SHADER), ([2, 0, 0, 0, 0, 0], LAYOUT_RENDER_TARGET)],
+        );
+        // A layout nothing is known of leaves nothing to say it holds.
+        assert_eq!(to_move(&[], ACCESS_COPY_SOURCE), (vec![], false));
+    }
+
+    /// Unordered access to a depth texture is its twin's: the copy of its
+    /// first subresource has nothing to move.
+    #[test]
+    fn depth_unordered_access_needs_no_move_for_a_copy() {
+        assert!(depth_uav_already_copy_source(0x8, true));
+        assert!(!depth_uav_already_copy_source(0x8, false));
+        assert!(!depth_uav_already_copy_source(0x4, true));
+        assert!(!depth_uav_already_copy_source(0x10, true));
     }
 }
