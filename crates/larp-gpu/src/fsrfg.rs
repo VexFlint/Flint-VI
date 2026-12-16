@@ -705,7 +705,6 @@ impl Proxy {
         desc: &DXGI_SWAP_CHAIN_DESC1,
     ) -> Option<(IDXGISwapChain3, Self)> {
         if !proxy_enabled(is_amd, crate::host::on_wine())
-            || crate::xefg::on()
             || crate::slfg::ready()
             || desc.Format != DXGI_FORMAT_R8G8B8A8_UNORM
         {

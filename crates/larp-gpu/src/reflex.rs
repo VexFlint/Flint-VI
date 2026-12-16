@@ -152,7 +152,7 @@ pub fn set(mode: Mode) {
 
 /// For the settings menu: how the mode stands now.
 pub fn status() -> String {
-    if crate::xefg::on() {
+    if crate::xefg::presents() {
         return "Paused while XeSS frame generation uses Intel XeLL.".to_owned();
     }
     let wanted = wanted_now();
@@ -174,7 +174,7 @@ pub fn status() -> String {
 /// which needs Reflex.
 fn wanted_now() -> u8 {
     // XeSS frame generation brings Intel's latency library (XeLL), which replaces Reflex's markers.
-    if crate::xefg::on() {
+    if crate::xefg::presents() {
         return Mode::Off as u8;
     }
     let wanted = WANTED.load(Relaxed);

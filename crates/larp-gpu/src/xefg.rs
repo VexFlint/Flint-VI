@@ -11,7 +11,7 @@
 //! ([`crate::dlssfg::dispatched`]: our copies of its depth and motion vectors, its jitter and motion-vector scale,
 //! the camera), tagged on the list that copies the frame into the back buffer ([`tag`]), with the picture before
 //! the title's interface as the HUD-less picture: the interface is kept out of the generated frames. Works with any
-//! upscaler of the layer's (FSR, XeSS, DLSS), not with the title's own (no dispatch of ours gives the inputs).
+//! upscaler of the layer's (DLSS, FSR, DittoSR), not with the title's own (no dispatch of ours gives the inputs).
 //!
 //! Ported from vodka 0.7.6's `xefg.rs` (GPL-3.0, as larp). While Intel's swap chain presents, FSR/DLSS frame
 //! generation ([`crate::dlssfg`]), Streamline's ([`crate::slfg`]), AMD's swap chain ([`crate::fsrfg`]) and Reflex

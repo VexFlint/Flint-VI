@@ -85,13 +85,13 @@ Delete from `Larp\bin\`: `dxgi.dll`, `winmm.dll`, `OptiScaler.ini`, `libxess_fg.
 The 4 GB laptop route: no OptiScaler, Streamline or MFG Unlocker. Flint-VI loads Intel's frame generation itself and Intel's swap chain presents and paces the frames.
 
 1. Get Intel's XeSS frame generation SDK from Intel (its own licence; Flint-VI does not ship it) and copy **`libxess_fg.dll`** and **`libxell.dll`** into `bin\xess\` (the `xess` folder beside `flint-vi.exe`), or into the folder `LARP_XESS_PATH` names.
-2. Set `LARP_XESS_FG=2` before starting (for example `set LARP_XESS_FG=2` in a copy of the launcher), and turn on one of Flint-VI's upscalers in F10 (DLSS, FSR or XeSS): its dispatch gives frame generation the depth, motion vectors and camera.
+2. Set `LARP_XESS_FG=2` before starting (for example `set LARP_XESS_FG=2` in a copy of the launcher), and turn on one of Flint-VI's upscalers in F10 (DLSS, FSR or DittoSR): its dispatch gives frame generation the depth, motion vectors and camera.
 3. F10 → Frames says how it stands. Without the two DLLs it says which folders were looked in, and the title is presented as it is.
 
 What to expect:
 
 - **2x only on non-Intel cards.** Intel's library caps NVIDIA and AMD at one generated frame; `3` or `4` are cut to 2x, and `play.log` and F10 say so. 3x and 4x are for an Intel Arc.
-- **One generator at a time.** While `LARP_XESS_FG` is on, FSR/DLSS frame generation, the Streamline backend and AMD's swap chain stay off, whatever F10 says.
+- **One generator at a time.** While Intel's swap chain presents, FSR/DLSS frame generation and AMD's swap chain stay off, whatever F10 says; with `LARP_XESS_FG` set the Streamline backend is not used at all (it is chosen before any swap chain exists). If Intel's DLLs or card refuse, the title falls back to the plain swap chain and FSR/DLSS frame generation, and Reflex works as before.
 - **Reflex is paused.** Intel's latency library (XeLL) is the one sleeping and marking each frame; F10 says so.
 - **The interface stays out of the generated frames** when the title's picture before its interface composite can be copied (`LARP_FG_HUDLESS=0` turns that copy off); else the whole picture is used.
 - **Not with the title's own upscaler:** the inputs come from the layer's.
