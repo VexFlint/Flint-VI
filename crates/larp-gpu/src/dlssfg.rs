@@ -1258,7 +1258,6 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         return;
     };
     let (depth, vectors) = (&depth_copy.texture, &vectors_copy.texture);
-    let Some(copies) = input_copies(depth, vectors) else { return };
     // The layer's copies of the two read them where the title hands them
     // to its upscaler: in the layout its shaders read them in, which holds
     // a copy's read by default (`crate::barriers`). With the title's
@@ -1272,6 +1271,7 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         discard_recording(title_list);
         return;
     };
+    let Some(copies) = input_copies(depth, vectors) else { return };
     const COPY_SOURCE: u32 = 0x800;
     const DEPTH_READ: u32 = 0x20;
     const SHADER_READ: u32 = 0x40;
