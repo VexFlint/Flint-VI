@@ -29,7 +29,9 @@ fn relative(path: &Path) -> String {
 /// (`larp_shader::emit::rules_for`).
 fn exempt(relative: &str) -> bool {
     relative == "emit/sites/table.rs"
-        || (relative.starts_with("emit/by_hash/") && relative.ends_with(".rs"))
+        || (relative.starts_with("emit/by_hash/")
+            && relative.ends_with(".rs")
+            && relative != "emit/by_hash/reflection_tests.rs")
 }
 
 /// The files `sources()` should list, with their bytes, sorted by path.

@@ -92,6 +92,22 @@ pub fn code_key(bytes: &[u8]) -> u64 {
     })
 }
 
+/// Shared memory required by replacement code on every host, keyed by the same
+/// (length, FNV-1a) as [`CODE`]. The last field is the allocation in bytes.
+const LDS_BYTES: &[(usize, u64, u32)] = include!("by_hash/lds_bytes.rs");
+
+fn lds_rule(len: usize, fnv: u64) -> Option<u32> {
+    LDS_BYTES.iter().find(|e| e.0 == len && e.1 == fnv).map(|e| e.2)
+}
+
+/// Only hash candidates. This runs once per lowering attempt, on the original code.
+pub(super) fn lds_bytes(code: &[u8], cs: &crate::native::ComputeIo) -> u32 {
+    if !LDS_BYTES.iter().any(|e| e.0 == code.len()) {
+        return cs.lds_bytes();
+    }
+    lds_rule(code.len(), code_key(code)).unwrap_or_else(|| cs.lds_bytes())
+}
+
 /// What is overridden for one program. The default overrides nothing.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub(super) struct Rules {
@@ -829,16 +845,8 @@ fn rules_digest_with_scoped(
     }
     // [`CODE`], by the code of the program `translate` builds from
     // (`NativeProgram::patched_code`), on this host
-    for rule in code.into_iter().flat_map(|(len, fnv)| code_rules_for_key(len as usize, fnv)) {
-        let Code { len, fnv, from, to, words, every_host } = rule;
-        push_tag!(1);
-        f.usize(*len);
-        f.u64(*fnv);
-        f.usize(*from);
-        f.usize(*to);
-        f.list(words, |f, &w| f.u32(w));
-        f.bool(*every_host);
-        any = true;
+    if let Some((len, fnv)) = code {
+        any |= feed_code_logged(&mut f, len as usize, fnv, &mut log);
     }
     let (fed, has_site) = feed_static(h, r, &mut f, &mut log);
     any |= fed;
@@ -879,6 +887,35 @@ fn rules_digest_with_scoped(
         any = true;
     }
     if any { *f.0.finalize().as_bytes() } else { NO_RULES }
+}
+
+fn feed_code_logged(f: &mut Feed, len: usize, fnv: u64, log: &mut dyn FnMut(u64)) -> bool {
+    let mut any = false;
+    for rule in code_rules_for_key(len, fnv) {
+        let Code { len, fnv, from, to, words, every_host } = rule;
+        f.u64(1);
+        log(1);
+        f.usize(*len);
+        f.u64(*fnv);
+        f.usize(*from);
+        f.usize(*to);
+        f.list(words, |f, &w| f.u32(w));
+        f.bool(*every_host);
+        any = true;
+    }
+    // [`LDS_BYTES`], by the same code
+    if let Some(bytes) = lds_rule(len, fnv) {
+        f.u64(10);
+        log(10);
+        f.u32(bytes);
+        any = true;
+    }
+    any
+}
+
+#[cfg(test)]
+fn feed_code(f: &mut Feed, len: usize, fnv: u64) -> bool {
+    feed_code_logged(f, len, fnv, &mut |_| {})
 }
 
 /// The encoding [`rules_for`] digests: every number as 8 bytes little-endian, a list with its
@@ -1035,7 +1072,7 @@ mod tests {
         let aux = crate::aux_sources();
         assert!(!core.is_empty());
         assert_eq!(scoped.len(), 8);
-        assert_eq!(aux.len(), 7);
+        assert_eq!(aux.len(), 8);
         for s in scoped {
             assert!(!core.contains(s), "scoped source leaked into core sources");
             assert!(!aux.contains(s), "scoped source overlapped aux sources");
@@ -1417,3 +1454,6 @@ mod tiled_shadow_tests {
         }
     }
 }
+
+#[cfg(test)]
+mod reflection_tests;
