@@ -1713,21 +1713,84 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let state = &unsafe { &*request.source.cast::<Instance<File>>() }.state;
     let reader = state.reader();
     let file = reader.as_ref().unwrap_or(&state.file);
-    let mut done = 0;
-    let read = loop {
-        if done == out.len() {
-            break Ok(());
-        }
-        match file.seek_read(&mut out[done..], request.offset + done as u64) {
-            Ok(0) => break Err(END_OF_FILE),
-            Ok(n) => done += n,
-            Err(error) => break Err(from_win32(&error)),
-        }
-    };
+    let read = read_exact_with(out, request.offset, |buf, at| file.seek_read(buf, at), pressure_pause)
+        .map_err(|(done, hr)| {
+            tracing::warn!(
+                done,
+                wanted = out.len(),
+                offset = request.offset,
+                hr = ?format_args!("{hr:#010x}"),
+                "dstorage: reading the source failed"
+            );
+            hr
+        });
     if let Some(reader) = reader {
         state.readers.lock().unwrap_or_else(|e| e.into_inner()).push(reader);
     }
     read
+}
+
+/// `ERROR_NO_SYSTEM_RESOURCES` (1450): the system has no memory for the call
+/// just now (the commit limit, or the non-paged pool a large `ReadFile`
+/// locks its buffer in). It passes as the memory is given back.
+const NO_SYSTEM_RESOURCES: i32 = 1450;
+/// Retries in a row, with no byte read between, before a read fails with it.
+const PRESSURE_RETRIES: u32 = 4;
+/// Retries in all for one read: bounds it however often the pressure comes
+/// back between bytes read.
+const PRESSURE_RETRIES_MOST: u32 = 64;
+/// The most bytes asked of one read once pressure was seen: a smaller
+/// buffer to lock, which the system can find room for where it had none for
+/// a large one.
+const PRESSURE_CHUNK: usize = 1 << 20;
+
+/// The wait before retry `attempt` (from 1) after `ERROR_NO_SYSTEM_RESOURCES`:
+/// 10 ms, doubled each time.
+fn pressure_pause(attempt: u32) {
+    std::thread::sleep(std::time::Duration::from_millis(5 << attempt.min(6)));
+}
+
+/// Fills `out` from `offset` by `read(buffer, at)`, which returns the bytes
+/// read at `at` (a file's `seek_read`). The range has been checked against
+/// the file's length. On error, returns the bytes of `out` read (its prefix)
+/// and the HRESULT: a read of 0 bytes is [`END_OF_FILE`].
+///
+/// A read that fails with `ERROR_NO_SYSTEM_RESOURCES` is not the file's fault
+/// and is retried from the first byte not read, after `pause(attempt)` and
+/// with no more than [`PRESSURE_CHUNK`] bytes asked of it from then on. It
+/// fails with that error after [`PRESSURE_RETRIES`] retries with no byte read
+/// between them, or [`PRESSURE_RETRIES_MOST`] in all. Any other error fails
+/// at once.
+fn read_exact_with(
+    out: &mut [u8],
+    offset: u64,
+    mut read: impl FnMut(&mut [u8], u64) -> std::io::Result<usize>,
+    mut pause: impl FnMut(u32),
+) -> Result<(), (usize, HRESULT)> {
+    let mut done = 0;
+    let (mut in_a_row, mut in_all) = (0, 0);
+    let mut chunk = usize::MAX;
+    while done < out.len() {
+        let end = done + chunk.min(out.len() - done);
+        match read(&mut out[done..end], offset + done as u64) {
+            Ok(0) => return Err((done, END_OF_FILE)),
+            Ok(n) => {
+                done += n;
+                in_a_row = 0;
+            }
+            Err(error) if error.raw_os_error() == Some(NO_SYSTEM_RESOURCES) => {
+                in_a_row += 1;
+                in_all += 1;
+                if in_a_row > PRESSURE_RETRIES || in_all > PRESSURE_RETRIES_MOST {
+                    return Err((done, from_win32(&error)));
+                }
+                chunk = PRESSURE_CHUNK;
+                pause(in_a_row);
+            }
+            Err(error) => return Err((done, from_win32(&error))),
+        }
+    }
+    Ok(())
 }
 
 /// Runs `fill` on the destination's first `len` bytes; `fill` returns how
@@ -2081,6 +2144,184 @@ mod queue_tests {
             clock: [0; PRIORITY_CLASSES],
             now: 0,
             lane_now: [0; PRIORITY_CLASSES],
+        }
+    }
+
+    const PRESSURE: HRESULT = 0x8007_05aa_u32 as i32;
+    const DENIED: HRESULT = 0x8007_0005_u32 as i32;
+
+    fn os(code: i32) -> std::io::Error {
+        std::io::Error::from_raw_os_error(code)
+    }
+
+    #[test]
+    fn a_read_in_pieces_fills_the_buffer() {
+        let mut out = [0; 5];
+        let mut reads = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            100,
+            |buf, at| {
+                reads.push((at, buf.len()));
+                let n = buf.len().min(2);
+                buf[..n].fill(7);
+                Ok(n)
+            },
+            |_| unreachable!(),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(reads, [(100, 5), (102, 3), (104, 1)]);
+        assert_eq!(out, [7; 5]);
+    }
+
+    #[test]
+    fn pressure_resumes_at_the_unread_suffix_after_a_pause() {
+        let mut out = [0; 4];
+        let mut calls = 0;
+        let mut pauses = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            17,
+            |buf, at| {
+                calls += 1;
+                match calls {
+                    1 => {
+                        assert_eq!(at, 17);
+                        buf[..2].copy_from_slice(b"ab");
+                        Ok(2)
+                    }
+                    2 => Err(os(1450)),
+                    3 => {
+                        assert_eq!(at, 19);
+                        buf.copy_from_slice(b"cd");
+                        Ok(2)
+                    }
+                    _ => unreachable!(),
+                }
+            },
+            |attempt| pauses.push(attempt),
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(&out, b"abcd");
+        assert_eq!(pauses, [1]);
+    }
+
+    /// After the first 1450 no read asks for more than `PRESSURE_CHUNK`
+    /// bytes, but the bytes it reads are kept and the next starts after them.
+    #[test]
+    fn pressure_caps_what_one_read_asks_for() {
+        const LEN: usize = 3 * PRESSURE_CHUNK + 5;
+        let mut out = vec![0u8; LEN];
+        let mut asked = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, at| {
+                asked.push((at as usize, buf.len()));
+                if asked.len() == 1 {
+                    return Err(os(1450));
+                }
+                buf.fill(1);
+                Ok(buf.len())
+            },
+            |_| {},
+        );
+        assert_eq!(result, Ok(()));
+        assert_eq!(asked[0], (0, LEN));
+        assert!(asked[1..].iter().all(|&(_, n)| n <= PRESSURE_CHUNK), "{asked:?}");
+        assert_eq!(asked.len(), 1 + 4);
+        assert_eq!(asked.last(), Some(&(3 * PRESSURE_CHUNK, 5)));
+        assert!(out.iter().all(|&b| b == 1));
+    }
+
+    /// Pressure that never lifts fails with the system's error, after the
+    /// retries in a row, with the bytes read before it counted.
+    #[test]
+    fn persistent_pressure_fails_after_bounded_retries() {
+        let mut out = [0; 6];
+        let mut calls = 0;
+        let mut pauses = Vec::new();
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, _| {
+                calls += 1;
+                if calls == 1 {
+                    buf[..2].fill(1);
+                    return Ok(2);
+                }
+                Err(os(1450))
+            },
+            |attempt| pauses.push(attempt),
+        );
+        assert_eq!(result, Err((2, PRESSURE)));
+        assert_eq!(calls, 1 + PRESSURE_RETRIES as usize + 1);
+        assert_eq!(pauses, [1, 2, 3, 4]);
+        assert_eq!(out, [1, 1, 0, 0, 0, 0]);
+    }
+
+    /// A byte read between two failures starts the count again, but the
+    /// retries for the whole read are bounded all the same.
+    #[test]
+    fn pressure_between_bytes_is_bounded_in_all() {
+        let mut out = vec![0u8; 1000];
+        let mut calls = 0u32;
+        let mut pauses = 0u32;
+        let result = read_exact_with(
+            &mut out,
+            0,
+            |buf, _| {
+                calls += 1;
+                if calls % 2 == 1 {
+                    Err(os(1450))
+                } else {
+                    buf[0] = 1;
+                    Ok(1)
+                }
+            },
+            |_| pauses += 1,
+        );
+        let done = (PRESSURE_RETRIES_MOST) as usize;
+        assert_eq!(result, Err((done, PRESSURE)));
+        assert_eq!(pauses, PRESSURE_RETRIES_MOST);
+    }
+
+    #[test]
+    fn other_errors_and_the_end_of_the_file_fail_at_once() {
+        for (first, expected, done) in [(Err(5), DENIED, 2), (Ok(0), END_OF_FILE, 2)] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), first].into_iter();
+            let mut pauses = 0;
+            let result = read_exact_with(
+                &mut out,
+                17,
+                |buf, at| {
+                    assert_eq!(at + buf.len() as u64, 21);
+                    match steps.next().unwrap() {
+                        Ok(n) => {
+                            buf[..n].fill(1);
+                            Ok(n)
+                        }
+                        Err(code) => Err(os(code)),
+                    }
+                },
+                |_| pauses += 1,
+            );
+            assert_eq!(result, Err((done, expected)));
+            assert_eq!(pauses, 0);
+            assert_eq!(out, [1, 1, 0, 0]);
+        }
+        // After pressure, too: the error that follows is the one reported.
+        for (last, expected) in [(Err(5), DENIED), (Ok(0), END_OF_FILE)] {
+            let mut out = [0; 4];
+            let mut steps = [Ok(2), Err(1450), last].into_iter();
+            let result = read_exact_with(
+                &mut out,
+                0,
+                |_, _| steps.next().unwrap().map_err(os),
+                |_| {},
+            );
+            assert_eq!(result, Err((2, expected)));
         }
     }
 
