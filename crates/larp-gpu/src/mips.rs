@@ -2059,6 +2059,14 @@ fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: 
     }
 }
 
+/// Whether the card's memory is under the compaction threshold (and the
+/// mode is not `always`): there is then nothing for a pass to look for.
+fn dormant() -> bool {
+    let always = current_compaction_mode() == CompactionMode::Always;
+    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    compaction_pressure(figures, always).is_none()
+}
+
 /// The compaction since the start (the budget's line, `crate::cardmem`):
 /// textures moved, their bytes, kept textures dropped from sparse heaps,
 /// moves refused for room.

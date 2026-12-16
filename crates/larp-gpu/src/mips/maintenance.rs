@@ -52,6 +52,13 @@ pub(super) fn submit(frame: u64) {
     if !publish_ready(&READY, &MIPS) {
         return;
     }
+    // With the card's memory under the compaction threshold there is nothing
+    // to look for: no wake, no thread started, no heap statistics, no handle
+    // lock; the cost is one cached budget read per frame.
+    if dormant() {
+        LAST_REQUEST.store(frame, Relaxed);
+        return;
+    }
     if mode == CompactionMode::Worker {
         let worker = WORKER.get_or_init(|| {
             let lowered = std::sync::Once::new();
