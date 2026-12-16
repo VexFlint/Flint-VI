@@ -19,7 +19,8 @@
 //! ([`Want::make`]), takes the lock again and cuts the piece from what was
 //! made ([`Staging::cut_with`]). An arena made by a thread that another
 //! thread's arena overtook meanwhile is a spare. Idle spares go back
-//! after the load ([`Staging::trim`]).
+//! after the load ([`Staging::trim`]): after 5 s on a card with a tight
+//! budget, after 60 s on one with memory to spare.
 //!
 //! What the users keep for it: a piece's bytes are read and its copy queued
 //! in one section of the user's lock, the cut included, so that a later
@@ -33,7 +34,29 @@ use crate::host::host;
 const ARENA: u64 = 16 << 20;
 /// An upload of more than this gets a buffer of its own.
 const ARENA_PIECE_MOST: u64 = 4 << 20;
-const IDLE_MS: u64 = 5_000;
+/// How long a spare arena may sit idle on a card with a tight budget (or one
+/// over it): it goes back quickly, the card's memory is short.
+const TIGHT_IDLE_MS: u64 = 5_000;
+/// How long it may sit idle on a card with memory to spare (a budget of
+/// 10 GiB or more, within it): a pause in the load does not free the arena
+/// only to make it again at the next upload.
+const GENEROUS_IDLE_MS: u64 = 60_000;
+
+/// How long a spare arena may sit idle, by the card's `figures` and whether
+/// its budget is `tight`: [`GENEROUS_IDLE_MS`] only for a known budget,
+/// not tight and not past; [`TIGHT_IDLE_MS`] otherwise, an unknown budget
+/// included.
+fn idle_ms_by(figures: Option<crate::cardmem::Figures>, tight: bool) -> u64 {
+    match figures {
+        Some(f) if f.budget != 0 && !tight && !f.over_budget() => GENEROUS_IDLE_MS,
+        _ => TIGHT_IDLE_MS,
+    }
+}
+
+/// [`idle_ms_by`] for the card as the layer sees it now.
+fn idle_ms() -> u64 {
+    idle_ms_by(crate::cardmem::figures(), crate::cardmem::tight_budget())
+}
 
 /// Upload memory cut for one upload: the CPU writes the piece, and the
 /// copy of the submission that takes it reads it.
@@ -71,8 +94,9 @@ impl Usage {
         self.waiting == 0 && self.sent_in <= finished
     }
 
-    fn expired(&mut self, finished: u64, now: u64) -> bool {
-        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= IDLE_MS
+    /// Whether the arena has been reusable for `idle_ms` as of `now`.
+    fn expired(&mut self, finished: u64, now: u64, idle_ms: u64) -> bool {
+        self.reusable(finished) && now.saturating_sub(*self.idle_since.get_or_insert(now)) >= idle_ms
     }
 }
 
@@ -200,13 +224,18 @@ impl Staging {
         }
     }
 
-    /// Takes spare arenas no upload has used for a while. Keep the current
-    /// arena ready for the next cut. The caller drops the returned buffers
-    /// outside its lock.
+    /// Takes spare arenas no upload has used for a while (see [`idle_ms`]).
+    /// Keep the current arena ready for the next cut. The caller drops the
+    /// returned buffers outside its lock.
     pub(crate) fn trim(&mut self, finished: u64, now: u64) -> Vec<ID3D12Resource> {
+        self.trim_with(finished, now, idle_ms())
+    }
+
+    /// [`Staging::trim`] with the idle time given.
+    fn trim_with(&mut self, finished: u64, now: u64, idle_ms: u64) -> Vec<ID3D12Resource> {
         let mut released = Vec::new();
         for (i, slot) in self.arenas.iter_mut().enumerate() {
-            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now)) {
+            if Some(i) != self.current && slot.as_mut().is_some_and(|a| a.usage.expired(finished, now, idle_ms)) {
                 released.push(slot.take().unwrap().buffer);
             }
         }
@@ -290,16 +319,45 @@ mod tests {
 
     #[test]
     fn a_spare_waits_for_every_piece_and_its_last_submission() {
-        let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
-        assert!(!usage.expired(12, 0));
-        assert!(!usage.expired(12, IDLE_MS));
-        usage.waiting = 0;
-        usage.sent_in = 14;
-        assert!(!usage.expired(13, 2 * IDLE_MS));
-        let idle_since = 3 * IDLE_MS;
-        assert!(!usage.expired(14, idle_since));
-        assert!(!usage.expired(14, idle_since + IDLE_MS - 1));
-        assert!(usage.expired(14, idle_since + IDLE_MS));
+        for idle in [TIGHT_IDLE_MS, GENEROUS_IDLE_MS] {
+            let mut usage = Usage { waiting: 1, sent_in: 12, idle_since: None };
+            assert!(!usage.expired(12, 0, idle));
+            assert!(!usage.expired(12, idle, idle));
+            usage.waiting = 0;
+            usage.sent_in = 14;
+            assert!(!usage.expired(13, 2 * idle, idle));
+            let idle_since = 3 * idle;
+            assert!(!usage.expired(14, idle_since, idle));
+            assert!(!usage.expired(14, idle_since + idle - 1, idle));
+            assert!(usage.expired(14, idle_since + idle, idle));
+        }
+    }
+
+    /// The same spare, idle since the same time, goes after 5 s on a tight
+    /// card and only after 60 s on a card with memory to spare.
+    #[test]
+    fn a_spare_stays_longer_on_a_generous_card() {
+        let idle_since = 1_000;
+        let spare = || Usage { waiting: 0, sent_in: 3, idle_since: Some(idle_since) };
+        assert!(!spare().expired(3, idle_since + TIGHT_IDLE_MS - 1, TIGHT_IDLE_MS));
+        assert!(spare().expired(3, idle_since + TIGHT_IDLE_MS, TIGHT_IDLE_MS));
+        assert!(!spare().expired(3, idle_since + TIGHT_IDLE_MS, GENEROUS_IDLE_MS));
+        assert!(!spare().expired(3, idle_since + GENEROUS_IDLE_MS - 1, GENEROUS_IDLE_MS));
+        assert!(spare().expired(3, idle_since + GENEROUS_IDLE_MS, GENEROUS_IDLE_MS));
+    }
+
+    #[test]
+    fn the_idle_time_follows_the_card() {
+        let f = |budget: u64, used: u64| Some(crate::cardmem::Figures { budget, system: budget, used });
+        let gib = 1u64 << 30;
+        // 16 GB card within its budget: generous.
+        assert_eq!(idle_ms_by(f(15 * gib, 4 * gib), false), GENEROUS_IDLE_MS);
+        // A tight card (4 GB), a card past its budget, no figures, no budget.
+        assert_eq!(idle_ms_by(f(3 * gib, gib), true), TIGHT_IDLE_MS);
+        assert_eq!(idle_ms_by(f(15 * gib, 16 * gib), false), TIGHT_IDLE_MS);
+        assert_eq!(idle_ms_by(None, false), TIGHT_IDLE_MS);
+        assert_eq!(idle_ms_by(f(0, 0), false), TIGHT_IDLE_MS);
+        const { assert!(TIGHT_IDLE_MS < GENEROUS_IDLE_MS) };
     }
 
     #[test]
@@ -371,11 +429,11 @@ mod tests {
         assert_eq!(first.arena, Some(0));
         assert_eq!(active.arena, Some(1));
 
-        assert!(staging.trim(7, IDLE_MS).is_empty());
+        assert!(staging.trim_with(7, TIGHT_IDLE_MS, TIGHT_IDLE_MS).is_empty());
         staging.taken(first.arena, 8);
-        assert!(staging.trim(7, IDLE_MS * 2).is_empty());
-        assert!(staging.trim(8, IDLE_MS * 3).is_empty());
-        let released = staging.trim(8, IDLE_MS * 4);
+        assert!(staging.trim_with(7, TIGHT_IDLE_MS * 2, TIGHT_IDLE_MS).is_empty());
+        assert!(staging.trim_with(8, TIGHT_IDLE_MS * 3, TIGHT_IDLE_MS).is_empty());
+        let released = staging.trim_with(8, TIGHT_IDLE_MS * 4, TIGHT_IDLE_MS);
         assert_eq!(released.as_slice(), &[first.buffer]);
         assert!(staging.arenas[0].is_none());
         staging.taken(active.arena, 9);
