@@ -8,8 +8,8 @@
 //! `false`, `no`) never; `=1` (or `on`, `true`, `yes`) whenever the host has
 //! `GPU_UPLOAD` heaps; unset, whenever it has them and the card's budget is
 //! not tight ([`crate::cardmem::tight_budget`]: under 10 GiB, a 4 GB laptop
-//! card): a card that small keeps its memory for the title, and its heap on
-//! the copy queue. Hosts without `GPU_UPLOAD` heaps (Windows 11 before 24H2,
+//! card) and known ([`crate::cardmem::budget_known`]; unknown is held off): a
+//! card that small keeps its memory for the title, and its heap on the copy queue. Hosts without `GPU_UPLOAD` heaps (Windows 11 before 24H2,
 //! or no large BAR) feed the heap through the copy queue whatever the switch
 //! says.
 //!
@@ -98,8 +98,16 @@ pub(crate) fn wanted(upload_heaps: bool) -> bool {
     if said.is_none() && !upload_heaps {
         return false;
     }
-    let tight = said.is_none() && crate::cardmem::tight_budget();
+    let tight = said.is_none() && keeps_off(crate::cardmem::tight_budget(), crate::cardmem::budget_known());
     decide(said, upload_heaps, tight)
+}
+
+/// Whether the automatic state is held off by the card's budget: it is tight, or
+/// it is not known yet (the system reported no figures when the heap's buffer
+/// was made, which is asked once): a small card must not get the write-in-place
+/// memory on a guess.
+pub(crate) fn keeps_off(tight: bool, known: bool) -> bool {
+    tight || !known
 }
 
 /// A stripe's `COPY` mark while its newest queued copy waits for a cut.
@@ -542,6 +550,19 @@ mod tests {
             assert!(!decide(said, false, false), "{auto:?}");
             assert!(!decide(said, false, true), "{auto:?}");
         }
+    }
+
+    #[test]
+    fn an_unknown_budget_holds_the_automatic_state_off_but_not_a_known_roomy_one() {
+        assert!(!super::keeps_off(false, true), "a known budget that is not tight: on");
+        assert!(super::keeps_off(true, true), "tight");
+        assert!(super::keeps_off(false, false), "not known yet: off, whatever tight says");
+        assert!(super::keeps_off(true, false));
+        // Through `decide`: the 16 GB card with a known budget is on, with none it is not.
+        assert!(decide(None, true, super::keeps_off(false, true)));
+        assert!(!decide(None, true, super::keeps_off(false, false)));
+        // An explicit `1` is not held back by the budget either way (`wanted` does not ask).
+        assert!(decide(Some(true), true, false));
     }
 
     #[test]

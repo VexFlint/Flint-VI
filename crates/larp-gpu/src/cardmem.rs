@@ -620,6 +620,12 @@ pub(crate) fn tight_budget() -> bool {
     }
 }
 
+/// Whether the card's budget is known (the system reports a nonzero one now), as
+/// [`tight_budget`] needs it to be: unknown reads as not tight there.
+pub(crate) fn budget_known() -> bool {
+    pressure_figures(figures()).is_some()
+}
+
 /// The budget under which the AMD card's small host copies are packed
 /// ([`pack_copies`]) and, on native Windows, the alias pool's host copies
 /// share memory ([`share_pool`]): as a Series S, with a host copy each, the
