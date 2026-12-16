@@ -49,6 +49,7 @@ What the Windows package holds:
 | `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
 | `Play-Flint-VI.bat` | Starts the game in **Normal** mode; writes a log to `logs\` |
 | `Play-Flint-VI-Light.bat` | Starts the game in **Light** mode (Series S + 1080p + editable F10 light defaults) |
+| `Play-Flint-VI-4GB.bat` | Starts the game in **4 GB** mode (Light at 720p with the smallest card heap, for 4 GB laptop GPUs) |
 | `Update-Flint-VI.bat` | Downloads and verifies the latest release in place while preserving saves, cache, and `game-dir.txt` |
 | `bin\flint-vi.exe` | Flint-VI itself |
 | `bin\shader-replace\` | Compiled replacement shaders |

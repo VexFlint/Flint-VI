@@ -155,7 +155,7 @@ jobs:
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
           # Installer, play launcher, and updater at the root: the installer picks
           # the game folder and puts a "Flint-VI" shortcut on the desktop.
-          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
+          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Play-Flint-VI-4GB.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
           cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
           # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS, VC++ runtime.
           cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss "dist/Flint-VI-${TAG}-windows/bin/"

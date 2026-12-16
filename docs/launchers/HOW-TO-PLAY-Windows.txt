@@ -25,6 +25,12 @@ Flint-VI ships none of the game's files.
      The upscaler mode stays free in F10 so you can pick Quality/Balanced/Performance.
      The game runs at about 20-30 fps on every card (the processor is the limit),
      so Light mostly saves video memory and keeps the frame rate steady.
+   - Laptop with a 4 GB graphics card (for example an RTX 3050 4 GB)? Use
+     Play-Flint-VI-4GB.bat: the same Light settings at 720p, with the smallest
+     card heap. In F10 try DLSS Quality (about 480p inside) or Balanced/Performance,
+     plus FSR frame generation 2x. With Intel's XeSS frame generation DLLs
+     (libxess_fg.dll and libxell.dll, in bin\xess) you can instead start with the
+     environment variable LARP_XESS_FG=2.
 4. To update to a newer release later:
    - Double-click Update-Flint-VI.bat (while the game is closed).
    - It downloads and verifies the latest release while keeping your saves

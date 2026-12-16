@@ -83,6 +83,8 @@ Install **Proton - Experimental** through Steam (or set `PROTONPATH=/path/to/pro
 
    This selects Xbox Series S mode (`--console series-s`, which uses the title's own native Lockhart low profile for shadows, RT, water, volumetrics, trees, and 0 HD vehicles), pins `1920x1080` (`LARP_RESOLUTION=1920x1080`), and sets `LARP_LIGHT_MODE=1` so `larp` starts with lighter **editable** defaults in F10 (textures 1 level down and 30 fps cap). Any option you change in F10 or `settings.ini` overrides the light default, and the upscaler mode stays unlocked in F10 so you can pick Quality/Balanced/Performance freely.
 
+   For a 4 GB laptop GPU (RTX 3050 4 GB and similar), pass `--4gb`: it is light mode at `1280x720` (`LARP_RESOLUTION`) with the smallest card heap (`LARP_CARD_HEAP_MB=32`), each only where you have not set it yourself. The upscaler and frame generation stay free in F10.
+
 ---
 
 ## Persistent Configuration (`~/.config/larp/linux.env`)

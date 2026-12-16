@@ -59,16 +59,29 @@ rem defaults inside larp so textures 1 level down and 30 fps cap stay editable
 rem in F10 while Series S handles the native low profile (upscaler mode stays
 rem free in F10). Also leave LARP_PRELOAD_THREADS unset in light mode so 6-core
 rem / 16 GB PCs use larp's RAM/core-aware worker count instead of forcing high.
+rem 4 GB mode (Play-Flint-VI-4GB.bat passes "4gb"): the same, at 720p with the
+rem smallest card heap (LARP_CARD_HEAP_MB=32), for 4 GB laptop GPUs. Upscaler
+rem and frame generation stay free in F10. Anything set in the environment wins.
 set "LARP_EXTRA="
-if /i not "%~1"=="light" (
-    if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=high"
-    goto :larp_light_done
-)
+set "FLINT_MODE="
+if /i "%~1"=="light" set "FLINT_MODE=light"
+if /i "%~1"=="4gb" set "FLINT_MODE=4gb"
+if defined FLINT_MODE goto :larp_mode_chosen
+if not defined LARP_PRELOAD_THREADS set "LARP_PRELOAD_THREADS=high"
+goto :larp_light_done
+:larp_mode_chosen
 if not defined LARP_LIGHT_MODE set "LARP_LIGHT_MODE=1"
-if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"
 set "LARP_EXTRA=--console series-s"
+if /i "%FLINT_MODE%"=="4gb" goto :larp_mode_4gb
+if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1920x1080"
 title Flint-VI (Light)
 echo Light mode: Series S + 1080p, editable F10 light defaults (upscaler mode free in F10).
+goto :larp_light_done
+:larp_mode_4gb
+if not defined LARP_RESOLUTION set "LARP_RESOLUTION=1280x720"
+if not defined LARP_CARD_HEAP_MB set "LARP_CARD_HEAP_MB=32"
+title Flint-VI (4 GB)
+echo 4 GB mode: Series S + 720p, smallest card heap; upscaler and frame generation free in F10.
 :larp_light_done
 
 echo Starting Flint-VI...

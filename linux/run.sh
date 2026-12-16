@@ -18,6 +18,7 @@ PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
 LIGHT=0
+FOURGB=0
 
 usage() {
   cat <<'EOF'
@@ -38,6 +39,9 @@ Options:
                            Series S (native low profile) + 1080p, plus editable
                            F10 defaults (textures 1 level down, 30 fps).
                            Upscaler mode stays free in F10.
+  --4gb, --4GB             4 GB laptop GPUs (RTX 3050 4 GB): light mode at 720p with
+                           the smallest card heap (LARP_CARD_HEAP_MB=32).
+                           Upscaler and frame generation stay free in F10.
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -116,6 +120,11 @@ while [[ $# -gt 0 ]]; do
       LIGHT=1
       shift
       ;;
+    --4gb|--4GB)
+      LIGHT=1
+      FOURGB=1
+      shift
+      ;;
     --no-tail)
       NO_TAIL=1
       shift
@@ -153,8 +162,14 @@ done
 # LARP_LIGHT_MODE=1 soft defaults inside larp so textures, 30 fps cap, and
 # lighter RT/shadow/volumetric/LOD knobs stay editable in F10 (upscaler mode
 # stays completely free in F10).
+# --4gb is light mode for 4 GB laptop GPUs: 720p and the smallest card heap
+# (LARP_CARD_HEAP_MB=32), each only where nothing else set it.
 if [[ "$LIGHT" -eq 1 ]]; then
   export LARP_LIGHT_MODE="${LARP_LIGHT_MODE:-1}"
+  if [[ "$FOURGB" -eq 1 ]]; then
+    export LARP_RESOLUTION="${LARP_RESOLUTION:-1280x720}"
+    export LARP_CARD_HEAP_MB="${LARP_CARD_HEAP_MB:-32}"
+  fi
   export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
   if [[ " ${PASS_ARGS[*]} " != *" --console "* ]]; then
     PASS_ARGS+=("--console" "series-s")
@@ -458,7 +473,9 @@ LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
 LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
 LARP_FRAME_RATE:              ${LARP_FRAME_RATE:-}
 LARP_LIGHT_MODE:              ${LARP_LIGHT_MODE:-}
+LARP_CARD_HEAP_MB:            ${LARP_CARD_HEAP_MB:-}
 Light mode:                   $LIGHT
+4 GB mode:                    $FOURGB
 larp args:                    ${PASS_ARGS[*]}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
