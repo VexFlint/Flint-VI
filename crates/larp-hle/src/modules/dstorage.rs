@@ -1715,13 +1715,16 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
     let file = reader.as_ref().unwrap_or(&state.file);
     let read = read_exact_with(out, request.offset, |buf, at| file.seek_read(buf, at), pressure_pause)
         .map_err(|(done, hr)| {
-            tracing::warn!(
-                done,
-                wanted = out.len(),
-                offset = request.offset,
-                hr = ?format_args!("{hr:#010x}"),
-                "dstorage: reading the source failed"
-            );
+            // The caller logs the request and the failure; only what it cannot
+            // know, the bytes read before the system ran out of resources.
+            if hr == NO_SYSTEM_RESOURCES_HR {
+                tracing::warn!(
+                    done,
+                    wanted = out.len(),
+                    offset = request.offset,
+                    "dstorage: reading the source kept failing with ERROR_NO_SYSTEM_RESOURCES"
+                );
+            }
             hr
         });
     if let Some(reader) = reader {
@@ -1734,6 +1737,8 @@ fn read_from(request: &Request, out: &mut [u8]) -> Result<(), HRESULT> {
 /// just now (the commit limit, or the non-paged pool a large `ReadFile`
 /// locks its buffer in). It passes as the memory is given back.
 const NO_SYSTEM_RESOURCES: i32 = 1450;
+/// Its HRESULT.
+const NO_SYSTEM_RESOURCES_HR: HRESULT = 0x8007_05aa_u32 as i32;
 /// Retries in a row, with no byte read between, before a read fails with it.
 const PRESSURE_RETRIES: u32 = 4;
 /// Retries in all for one read: bounds it however often the pressure comes
@@ -2147,7 +2152,7 @@ mod queue_tests {
         }
     }
 
-    const PRESSURE: HRESULT = 0x8007_05aa_u32 as i32;
+    const PRESSURE: HRESULT = NO_SYSTEM_RESOURCES_HR;
     const DENIED: HRESULT = 0x8007_0005_u32 as i32;
 
     fn os(code: i32) -> std::io::Error {

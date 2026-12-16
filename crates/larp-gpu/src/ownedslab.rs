@@ -203,7 +203,10 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
     let tight = crate::cardmem::tight_budget();
-    let (allow_grow, slack) = growth(tight, crate::cardmem::figures());
+    // The card's figures only where they decide something: a look at them takes
+    // the sample's lock, and every copy placed asks.
+    let figures = if tight { crate::cardmem::figures() } else { None };
+    let (allow_grow, slack) = growth(tight, figures);
     let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
