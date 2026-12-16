@@ -314,6 +314,10 @@ pub fn ask_generator(which: Option<u32>) {
 /// For the settings menu: how frame generation stands against what was
 /// asked for, and which generator generates; empty while none is asked for.
 pub fn status() -> String {
+    // XeSS frame generation (`LARP_XESS_FG`) generates in place of the others, whatever they are asked for.
+    if crate::xefg::on() {
+        return crate::xefg::status_line();
+    }
     let asked = asked();
     if asked == 0 {
         return String::new();
@@ -1246,8 +1250,8 @@ pub(crate) const CARD_INPUTS: &str = "layer: frame generation's copies of depth 
 /// `title_list`: the frame's depth and motion vectors are copied where the
 /// dispatch stands, and its camera is read.
 pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
-    // Streamline's frame generation (`crate::slfg`) tags the same copies.
-    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) {
+    // Streamline's frame generation (`crate::slfg`) and Intel's (`crate::xefg`) tag the same copies.
+    if generated_each() == 0 && !(crate::slfg::live() && asked() != 0) && !crate::xefg::presents() {
         return;
     }
     let _zone = larp_tracy::zone!("frame generation: copy the frame's inputs");
@@ -4462,6 +4466,47 @@ pub(crate) fn for_streamline(enabled: bool) -> Option<ForStreamline> {
         *held(&SL_EARLIER) = None;
     }
     frame
+}
+
+/// The layout of the copies [`take_for_xefg`] gives, which Intel's swap chain reads them in.
+pub(crate) const XEFG_INPUT_STATE: D3D12_RESOURCE_STATES = INPUT_REST;
+
+/// A frame's inputs for XeSS frame generation (`crate::xefg`): the copies of its depth and motion vectors and
+/// what its constants are made of.
+pub(crate) struct XefgInputs {
+    pub depth: ID3D12Resource,
+    pub vectors: ID3D12Resource,
+    /// The part of the motion vector texture the frame uses.
+    pub vectors_size: [u32; 2],
+    pub vectors_scale: [f32; 2],
+    pub jitter: [f32; 2],
+    pub reset: bool,
+    pub depth_inverted: bool,
+    pub vectors_jittered: bool,
+    pub vectors_at_output: bool,
+    /// The title's camera: the world to its view and its view to clip space (rows, as the title has them);
+    /// `None` when the viewport record is not the camera of the dispatch.
+    pub camera: Option<([[f32; 4]; 4], [[f32; 4]; 4])>,
+}
+
+/// The inputs of the frame last submitted, taken (each frame's once), for XeSS frame generation. Consumed
+/// whether or not it is used, so a frame's inputs never wait for the next present.
+pub(crate) fn take_for_xefg() -> Option<XefgInputs> {
+    let inputs = held(&SUBMITTED).take()?;
+    let camera = inputs.camera.as_ref().and_then(|camera| View::of(camera, &inputs)).map(|v| (single(&v.from_world), single(&v.to_clip)));
+    TITLE_FRAMES.fetch_add(1, Relaxed);
+    Some(XefgInputs {
+        depth: inputs.copies.depth.clone(),
+        vectors: inputs.copies.vectors.clone(),
+        vectors_size: inputs.vectors_size,
+        vectors_scale: inputs.vectors_scale,
+        jitter: inputs.jitter,
+        reset: inputs.reset,
+        depth_inverted: inputs.depth_inverted,
+        vectors_jittered: inputs.vectors_jittered,
+        vectors_at_output: inputs.vectors_at_output,
+        camera,
+    })
 }
 
 fn streamline_frame(enabled: bool) -> Option<ForStreamline> {

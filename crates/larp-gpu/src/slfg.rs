@@ -78,10 +78,16 @@ pub fn backend_streamline() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
         let on = asks_streamline(std::env::var_os("LARP_FG_BACKEND").as_deref());
+        let on = on || PREFERRED.load(Acquire);
+        // XeSS frame generation (`LARP_XESS_FG`) makes the swap chain itself: one generator at a time.
+        if on && crate::xefg::on() {
+            tracing::warn!("frame generation: LARP_XESS_FG is set, so the Streamline backend is not used");
+            return false;
+        }
         if on {
             tracing::info!("frame generation: Streamline backend asked for (LARP_FG_BACKEND=streamline)");
         }
-        on || PREFERRED.load(Acquire)
+        on
     })
 }
 

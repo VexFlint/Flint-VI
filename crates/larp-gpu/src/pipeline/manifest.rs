@@ -80,6 +80,8 @@ const RUNTIME_ONLY: &[&str] = &[
     // Which layout a texture the title's shaders read is kept in on the host: no
     // pipeline's description or translation follows from it.
     "LARP_KEEP_SRV_LAYOUT",
+    // Intel XeSS frame generation: a swap chain made at the window's creation, no pipeline's description.
+    "LARP_XESS_FG",
     "LARP_UMA_SINGLE_COPY",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
@@ -132,7 +134,7 @@ const RUNTIME_ONLY_PREFIXES: [&str; 2] = ["LARP_PRELOAD_", "LARP_LOG_"];
 /// with its own rules). Not
 /// `LARP_SHADER_REPLACE`, whose replacements a description is made from, nor
 /// `LARP_GAME_DIR`, the title itself.
-const PLACES: [&str; 11] = [
+const PLACES: [&str; 12] = [
     "LARP_DATA_DIR",
     "LARP_CACHE_DIR",
     "LARP_CAPTURE",
@@ -142,6 +144,7 @@ const PLACES: [&str; 11] = [
     "LARP_FSR_PATH",
     "LARP_DITTOSR_PATH",
     "LARP_STREAMLINE_DIR",
+    "LARP_XESS_PATH",
     "LARP_SDL_PATH",
     "LARP_MFG_UNLOCKER_DLL",
 ];
@@ -961,6 +964,7 @@ mod tests {
             ("LARP_SWEEP_SETTLE", "1"),
             ("LARP_INLINE_SMALL_COPIES", "1"),
             ("LARP_KEEP_SRV_LAYOUT", "1"),
+            ("LARP_XESS_FG", "2"),
             ("LARP_UMA_SINGLE_COPY", "1"),
             ("LARP_FSR_VERSION", "3.1"),
         ] {
@@ -1046,6 +1050,7 @@ mod tests {
                 ("LARP_CAPTURE", "\"D:\\runs\\a\\cap\""),
                 ("LARP_INPUT_SCRIPT", "0:A;3:A"),
                 ("LARP_DLSS_PATH", "D:\\dlss"),
+                ("LARP_XESS_PATH", "D:\\intel"),
             ]
             .into_iter()
             .map(|(k, v)| (OsString::from(k), OsString::from(v))),
