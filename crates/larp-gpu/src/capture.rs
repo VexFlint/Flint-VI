@@ -52,7 +52,7 @@ fn parse_capture_frames(value: Option<&str>) -> u64 {
 
 #[cfg(test)]
 mod tests {
-    use super::parse_capture_frames;
+    use super::{encode_png, parse_capture_frames, shoot, take_shot};
 
     #[test]
     fn parse_capture_frames_reads_a_padded_number_and_defaults_to_1() {
@@ -64,6 +64,30 @@ mod tests {
         assert_eq!(parse_capture_frames(Some("0 ")), 1);
         assert_eq!(parse_capture_frames(Some("soon")), 1);
         assert_eq!(parse_capture_frames(Some("-1")), 1);
+    }
+
+    #[test]
+    fn shoot_queues_and_clears_a_single_pending_path() {
+        let _ = take_shot();
+        let path = std::path::PathBuf::from("shot.png");
+        shoot(path.clone());
+        assert_eq!(take_shot(), Some(path));
+        assert_eq!(take_shot(), None);
+    }
+
+    #[test]
+    fn encode_png_writes_valid_signature_and_dimensions() {
+        // 2x2 BGRA frame (pitch 8 bytes), encoded at full res (step 1).
+        let rows = [
+            10, 20, 30, 255, 40, 50, 60, 255,
+            70, 80, 90, 255, 100, 110, 120, 255,
+        ];
+        let png = encode_png(1, 2, 2, 8, true, &rows);
+        assert!(png.starts_with(b"\x89PNG\r\n\x1a\n"));
+        assert_eq!(&png[12..16], b"IHDR");
+        assert_eq!(u32::from_be_bytes(png[16..20].try_into().unwrap()), 2);
+        assert_eq!(u32::from_be_bytes(png[20..24].try_into().unwrap()), 2);
+        assert!(png.ends_with(b"IEND\xae\x42\x60\x82"));
     }
 }
 
@@ -267,6 +291,20 @@ pub(crate) fn frame_drew(frame: u64, drawn: u64) {
     }
 }
 
+/// Where the next presented frame goes ([`shoot`]).
+static SHOT: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
+
+/// Saves the next presented frame as `path` (PNG, full size), the layer's
+/// panel left out. Returns at once: the thread that asks may be the one
+/// that presents.
+pub fn shoot(path: PathBuf) {
+    *SHOT.lock().unwrap_or_else(|e| e.into_inner()) = Some(path);
+}
+
+pub(crate) fn take_shot() -> Option<PathBuf> {
+    SHOT.lock().unwrap_or_else(|e| e.into_inner()).take()
+}
+
 /// Whether frame `n` is saved.
 pub(crate) fn wanted(n: u64) -> bool {
     // Before the world, with `LARP_CAPTURE_WORLD`: every 16th frame too
@@ -292,20 +330,22 @@ pub(crate) fn save(n: u64, width: u32, height: u32, pitch: usize, bgra: bool, ro
     save_as(&format!("frame-{n}"), width, height, pitch, bgra, rows);
 }
 
-/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size. The rows
-/// are taken here; the picture is compressed and written by a thread of
-/// its own (on the submitting thread that was 18% of its time with every
-/// 8th frame saved: a run's profile).
+/// Saves 8-bit RGBA or BGRA rows as `<name>.png`, at half size.
 fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
     let Some(folder) = folder() else { return };
-    let (w, h) = ((width / 2).max(1), (height / 2).max(1));
-    // Filter byte 0 per row, then RGB of every other pixel of every other row.
+    save_png(folder.join(format!("{name}.png")), 2, width, height, pitch, bgra, rows);
+}
+
+/// Packs every `step`-th pixel of 8-bit RGBA or BGRA rows into filter-0 RGB scanlines.
+fn pack_rgb_rows(step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> (u32, u32, Vec<u8>) {
+    let (w, h) = ((width / step as u32).max(1), (height / step as u32).max(1));
+    // Filter byte 0 per row, then RGB of every `step`-th pixel of every `step`-th row.
     let mut raw = Vec::with_capacity((w as usize * 3 + 1) * h as usize);
     for y in 0..h as usize {
         raw.push(0);
-        let row = &rows[(2 * y).min(height as usize - 1) * pitch..];
+        let row = &rows[(step * y).min(height as usize - 1) * pitch..];
         for x in 0..w as usize {
-            let p = &row[(2 * x).min(width as usize - 1) * 4..][..3];
+            let p = &row[(step * x).min(width as usize - 1) * 4..][..3];
             if bgra {
                 raw.extend([p[2], p[1], p[0]]);
             } else {
@@ -313,19 +353,40 @@ fn save_as(name: &str, width: u32, height: u32, pitch: usize, bgra: bool, rows: 
             }
         }
     }
-    let path = folder.join(format!("{name}.png"));
+    (w, h, raw)
+}
+
+/// Compresses packed filter-0 RGB scanlines into an 8-bit RGB PNG.
+fn encode_png_from_rgb(w: u32, h: u32, raw: &[u8]) -> Vec<u8> {
+    let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
+    let mut header = Vec::new();
+    header.extend(w.to_be_bytes());
+    header.extend(h.to_be_bytes());
+    header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
+    chunk(&mut png, b"IHDR", &header);
+    let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
+    let (idat, rc) = zlib_rs::compress_slice(&mut compressed, raw, zlib_rs::DeflateConfig::new(3));
+    debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
+    chunk(&mut png, b"IDAT", idat);
+    chunk(&mut png, b"IEND", &[]);
+    png
+}
+
+/// Encodes every `step`-th pixel of 8-bit RGBA or BGRA rows as an 8-bit RGB PNG.
+#[cfg(test)]
+fn encode_png(step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) -> Vec<u8> {
+    let (w, h, raw) = pack_rgb_rows(step, width, height, pitch, bgra, rows);
+    encode_png_from_rgb(w, h, &raw)
+}
+
+/// Saves every `step`-th pixel of 8-bit RGBA or BGRA rows. The rows
+/// are taken here; the picture is compressed and written by a thread of
+/// its own (on the submitting thread that was 18% of its time with every
+/// 8th frame saved: a run's profile).
+fn save_png(path: PathBuf, step: usize, width: u32, height: u32, pitch: usize, bgra: bool, rows: &[u8]) {
+    let (w, h, raw) = pack_rgb_rows(step, width, height, pitch, bgra, rows);
     let write = move || {
-        let mut png = b"\x89PNG\r\n\x1a\n".to_vec();
-        let mut header = Vec::new();
-        header.extend(w.to_be_bytes());
-        header.extend(h.to_be_bytes());
-        header.extend([8, 2, 0, 0, 0]); // 8-bit RGB
-        chunk(&mut png, b"IHDR", &header);
-        let mut compressed = vec![0u8; zlib_rs::compress_bound(raw.len())];
-        let (idat, rc) = zlib_rs::compress_slice(&mut compressed, &raw, zlib_rs::DeflateConfig::new(3));
-        debug_assert_eq!(rc, zlib_rs::ReturnCode::Ok);
-        chunk(&mut png, b"IDAT", idat);
-        chunk(&mut png, b"IEND", &[]);
+        let png = encode_png_from_rgb(w, h, &raw);
         match std::fs::write(&path, png) {
             Ok(()) => tracing::trace!(path = %path.display(), "capture: picture saved"),
             Err(e) => tracing::warn!(error = %e, path = %path.display(), "capture: picture not saved"),
@@ -441,9 +502,11 @@ fn read_back_of(
     }
 }
 
-/// Saves a frame read back by [`read_back`] (8-bit color only).
+/// Saves a frame read back by [`read_back`] (8-bit color only), as `shot`
+/// ([`take_shot`]) if that asked for it.
 pub(crate) fn save_read_back(
     frame: u64,
+    shot: Option<PathBuf>,
     buffer: &ID3D12Resource,
     footprint: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
 ) {
@@ -465,7 +528,10 @@ pub(crate) fn save_read_back(
         }
         let len = f.RowPitch as usize * f.Height as usize;
         let rows = std::slice::from_raw_parts(data.cast::<u8>(), len);
-        save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows);
+        match shot {
+            Some(path) => save_png(path, 1, f.Width, f.Height, f.RowPitch as usize, bgra, rows),
+            None => save(frame, f.Width, f.Height, f.RowPitch as usize, bgra, rows),
+        }
         buffer.Unmap(0, None);
     }
 }
