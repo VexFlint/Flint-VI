@@ -978,6 +978,7 @@ mod tests {
 
     #[test]
     fn kinds_lock_independently() {
+        let _card_pool = CARD_POOL_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
         let kinds = [Kind::Card, Kind::Upload, Kind::ReadBack, Kind::Shared, Kind::CardTilesFixed];
         let mut guards = Vec::new();
         for kind in kinds {
@@ -991,7 +992,7 @@ mod tests {
         assert_eq!(heap_size_for(6 << 30), SMALL_CARD_HEAP);
         assert_eq!(heap_size_for(12 << 30), HEAP);
         assert_eq!(heap_size_for(0), HEAP);
-        assert!(SMALL_CARD_HEAP >= 2 * MOST);
+        const { assert!(SMALL_CARD_HEAP >= 2 * MOST); }
         assert_eq!(SMALL_CARD_HEAP % STEP, 0);
     }
 
@@ -1023,7 +1024,7 @@ mod tests {
         assert!(matches!(Kind::CardTilesFixed.place(), crate::hostmem::Place::Card));
         assert_eq!(Kind::CardTilesFixed as usize, KINDS - 1);
         assert!(FIXED_TILE_HEAP < HEAP && FIXED_TILE_HEAP.is_multiple_of(STEP));
-        assert!(FIXED_TILE_HEAP >= 4 * (1 << 20));
+        const { assert!(FIXED_TILE_HEAP >= 4 * (1 << 20)); }
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 1 << 20), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::RayTracing, 64 << 10), Kind::CardTilesFixed);
         assert_eq!(fixed_kind(Kind::Card, crate::hostmem::Pool::Geometry, 4 << 20), Kind::Card);

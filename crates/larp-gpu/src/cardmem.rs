@@ -122,7 +122,7 @@ impl Figures {
         self.budget.saturating_sub((self.budget / 32).max(MARGIN_LEAST))
     }
 
-    /// The card's use is past the layer's target.
+    /// The card's use is past its budget.
     pub(crate) fn over_budget(&self) -> bool {
         self.budget != 0 && self.used > self.budget
     }
