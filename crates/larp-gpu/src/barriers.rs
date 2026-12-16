@@ -487,6 +487,19 @@ pub(crate) fn bracket_in_list(
     Some(bracket_plan(&texture.texture, &layouts, access))
 }
 
+/// A copy of the layer's of a title texture was left out because the list
+/// says no layout for it ([`bracket_in_list`] gave None): said once for each
+/// `site` (a static of the caller's), as a warning, because what the copy
+/// feeds (an alias view, frame generation's inputs) then goes without it.
+pub(crate) fn said_layout_unknown(site: &'static str, said: &std::sync::atomic::AtomicBool) {
+    if !said.swap(true, std::sync::atomic::Ordering::Relaxed) {
+        tracing::warn!(
+            "LARP_KEEP_SRV_LAYOUT: the layout of a title texture is not stated in the list that {site}; \
+             the layer's copy of it is left out (said once)"
+        );
+    }
+}
+
 /// The subresource ranges of `layouts` (each with the layout it is in) that
 /// a copy with `access` needs moved, and whether any is in the depth read
 /// layout ([`bracket_in_list`]).

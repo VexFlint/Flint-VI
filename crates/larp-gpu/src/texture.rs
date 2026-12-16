@@ -216,6 +216,8 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     let (to_copy, back_from_copy, source_is_depth_read) = match &source_copy {
         Some(copy) => {
             let Some(bracket) = crate::barriers::bracket_in_list(list, copy, crate::barriers::ACCESS_COPY_SOURCE) else {
+                static SAID: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+                crate::barriers::said_layout_unknown("reads a view of it in another format", &SAID);
                 return false;
             };
             bracket

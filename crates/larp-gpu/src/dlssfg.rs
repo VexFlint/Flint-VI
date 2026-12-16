@@ -1268,6 +1268,8 @@ pub(crate) fn dispatched(list: &HostList, title_list: This, d: &Dispatched) {
         crate::barriers::bracket_in_list(list, &depth_copy, crate::barriers::ACCESS_COPY_SOURCE),
         crate::barriers::bracket_in_list(list, &vectors_copy, crate::barriers::ACCESS_COPY_SOURCE),
     ) else {
+        static SAID: AtomicBool = AtomicBool::new(false);
+        crate::barriers::said_layout_unknown("hands it to the upscaler", &SAID);
         discard_recording(title_list);
         return;
     };
