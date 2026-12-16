@@ -25,8 +25,8 @@
 //! under them, whichever thread recorded, submitted or landed them.
 
 use std::cell::RefCell;
-use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, Weak};
+use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, Weak};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -78,6 +78,8 @@ struct Pooled {
     allocator: ID3D12CommandAllocator,
     kind: usize,
     home: Weak<Home<Arc<Pooled>>>,
+    /// Its resets since it was made ([`retire_after`]).
+    resets: AtomicU32,
     state: Mutex<State>,
 }
 
@@ -143,10 +145,64 @@ fn lock(pooled: &Pooled) -> std::sync::MutexGuard<'_, State> {
     pooled.state.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// About fifteen seconds for an allocator reset every frame at 40 FPS.
+const RETIRE_AFTER_WINE: u32 = 600;
+
+fn retirement_limit(asked: Option<&str>, wine: bool) -> u32 {
+    asked.and_then(|s| s.trim().parse().ok()).unwrap_or(if wine { RETIRE_AFTER_WINE } else { 0 })
+}
+
+/// A zero limit disables retirement.
+fn retire_after() -> u32 {
+    static AFTER: OnceLock<u32> = OnceLock::new();
+    *AFTER.get_or_init(|| {
+        let asked = std::env::var("LARP_ALLOCATOR_RESETS").ok();
+        let after = retirement_limit(asked.as_deref(), crate::host::on_wine());
+        if after != 0 {
+            tracing::info!(
+                "command allocators: each is released after {after} resets, one a frame at most, so the host driver \
+                 gives back the command buffers it keeps for it (LARP_ALLOCATOR_RESETS; 0 keeps them for good)"
+            );
+        }
+        after
+    })
+}
+
+/// The frame an allocator was last retired in: one a frame at most, so the
+/// release of its command buffers is no hitch.
+static RETIRED_AT: AtomicU64 = AtomicU64::new(u64::MAX);
+
+fn claim_retirement(last: &AtomicU64, frame: u64) -> bool {
+    // A delayed thread with an older frame must not reopen the current one.
+    last.fetch_update(Relaxed, Relaxed, |prev| (prev == u64::MAX || prev < frame).then_some(frame)).is_ok()
+}
+
+/// Whether `pooled`, with no lease and no thread, is to be released now
+/// rather than reset and kept.
+fn retires(pooled: &Pooled) -> bool {
+    let after = retire_after();
+    if after == 0 {
+        return false;
+    }
+    // Only free() can reach this allocator here. A due allocator that
+    // misses this frame's slot stays due without growing the counter.
+    let resets = pooled.resets.load(Relaxed);
+    if resets < after {
+        pooled.resets.store(resets + 1, Relaxed);
+        return false;
+    }
+    claim_retirement(&RETIRED_AT, crate::queue::presented())
+}
+
 /// Resets an allocator no lease and no thread holds and returns it to its
-/// owning thread's [`Home`] pool, or drops it if that thread has ended.
+/// owning thread's [`Home`] pool, or drops it if it is due for retirement
+/// ([`retires`]) or that thread has ended.
 /// (Nothing else can reach it: no thread takes it, no list is on it.)
 fn free(pooled: Arc<Pooled>) {
+    if retires(&pooled) {
+        COUNTS[RETIRED].fetch_add(1, Relaxed);
+        return;
+    }
     let Some(home) = pooled.home.upgrade() else {
         return;
     };
@@ -176,9 +232,29 @@ fn drain_preserving_capacity<T>(items: &mut Vec<T>, mut consume: impl FnMut(T)) 
 #[cfg(test)]
 mod tests {
     use std::sync::Arc;
-    use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
+    use std::sync::atomic::{AtomicU64, AtomicUsize, Ordering::Relaxed};
 
-    use super::{COPY, DIRECT, Home, drain_preserving_capacity};
+    use super::{COPY, DIRECT, Home, claim_retirement, drain_preserving_capacity, retirement_limit};
+
+    #[test]
+    fn retirement_defaults_to_wine_and_respects_explicit_limits() {
+        assert_eq!(retirement_limit(None, false), 0);
+        assert_eq!(retirement_limit(None, true), 600);
+        assert_eq!(retirement_limit(Some(" 0 "), true), 0);
+        assert_eq!(retirement_limit(Some("12"), false), 12);
+        assert_eq!(retirement_limit(Some("invalid"), true), 600);
+    }
+
+    #[test]
+    fn retirement_allows_one_release_per_frame_even_with_late_callers() {
+        let last = AtomicU64::new(u64::MAX);
+        assert!(claim_retirement(&last, 0));
+        assert!(!claim_retirement(&last, 0));
+        assert!(claim_retirement(&last, 2));
+        assert!(!claim_retirement(&last, 1));
+        assert!(!claim_retirement(&last, 2));
+        assert!(claim_retirement(&last, 3));
+    }
 
     #[test]
     fn draining_allocators_keeps_the_per_kind_vector_allocation() {
@@ -339,6 +415,7 @@ fn take(kind: usize, taken: bool, home: Option<&Arc<Home<Arc<Pooled>>>>) -> wind
                 allocator,
                 kind,
                 home: home.map(Arc::downgrade).unwrap_or_default(),
+                resets: AtomicU32::new(0),
                 state: Mutex::default(),
             })
         }
@@ -376,11 +453,13 @@ const RESET: usize = 1;
 const LISTS: usize = 2;
 const SKIPPED: usize = 3;
 const ALIVE: usize = 4;
+const RETIRED: usize = 5;
 /// Since the last report: allocators a list was opened on in a frame
 /// (counted once a frame each), allocator resets, lists opened on them,
 /// host lists a submission did not send as they held nothing
-/// ([`skipped`]); and allocators alive.
-static COUNTS: [AtomicU64; 5] = [const { AtomicU64::new(0) }; 5];
+/// ([`skipped`]); allocators alive; and, since the start, allocators
+/// released for their age ([`retires`]).
+static COUNTS: [AtomicU64; 6] = [const { AtomicU64::new(0) }; 6];
 
 /// A submission did not send a host list: it was given back with nothing
 /// recorded since (a title list submitted again with no reset).
@@ -414,12 +493,14 @@ pub(crate) fn log(frames: f64) {
     let untouched = "";
     tracing::debug!(
         "command allocators a frame: {:.1} recorded into, {:.1} lists opened on them ({:.1} an allocator), {:.1} reset; \
-         {} alive, {free} of them reset and free; host lists not sent as they held nothing {:.1}{untouched}",
+         {} alive, {free} of them reset and free, {} released for their age since the start; host lists not sent as \
+         they held nothing {:.1}{untouched}",
         used as f64 / frames,
         lists as f64 / frames,
         lists as f64 / used.max(1) as f64,
         reset as f64 / frames,
         COUNTS[ALIVE].load(Relaxed),
+        COUNTS[RETIRED].load(Relaxed),
         skipped as f64 / frames,
     );
 }
