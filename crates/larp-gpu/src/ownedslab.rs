@@ -42,6 +42,10 @@ const LARGEST: u64 = 1 << 20;
 const ALIGN: u64 = 1 << 16;
 /// What the heaps kept may hold past twice the copies alive.
 const SLACK: u64 = 64 << 20;
+/// What the heaps kept may hold past twice the copies alive on a card with a
+/// tight budget ([`crate::cardmem::tight_budget`]): one 16 MiB heap of
+/// slack instead of four, so a 4 GB card does not keep idle heaps pinned.
+const TIGHT_SLACK: u64 = 16 << 20;
 
 /// The bytes of copies placed and alive, and of the heaps that hold them
 /// (with the one placed in now).
@@ -91,13 +95,14 @@ fn fit(next: u64, size: u64) -> Option<(u64, u64)> {
 }
 
 /// Whether one more heap may be made for a copy of `size` bytes, with
-/// `live` bytes of copies alive and `kept` bytes of heaps kept.
-fn may_grow(live: u64, kept: u64, size: u64) -> bool {
+/// `live` bytes of copies alive, `kept` bytes of heaps kept and `slack`
+/// bytes allowed past twice the copies alive.
+fn may_grow_with_slack(live: u64, kept: u64, size: u64, slack: u64) -> bool {
     kept.saturating_add(HEAP)
         <= live
             .saturating_add(size)
             .saturating_mul(2)
-            .saturating_add(SLACK)
+            .saturating_add(slack)
 }
 
 /// The heap placed in now, and its next free offset.
@@ -126,8 +131,17 @@ struct Placing<H> {
 impl<H: Clone> Slabs<H> {
     /// A heap and an offset in it, never placed before, for a buffer of
     /// `size` bytes, made by `make` if the last does not hold it; no
-    /// placement for a copy to commit on its own.
-    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+    /// placement for a copy to commit on its own. A new heap is made only if
+    /// `allow_grow` (the card has room) and the heaps kept stay within twice
+    /// the copies alive plus `slack`; the heap placed in now still serves
+    /// copies that fit it either way.
+    fn place_with_gone(
+        &mut self,
+        size: u64,
+        allow_grow: bool,
+        slack: u64,
+        make: impl FnOnce() -> Option<H>,
+    ) -> Placing<H> {
         let mut out = Placing { placed: None, gone: None };
         if size == 0 || size > LARGEST {
             return out;
@@ -149,7 +163,9 @@ impl<H: Clone> Slabs<H> {
         // The last heap is let go here: the copies in it hold it. Its book
         // goes now (an atomic); the heap after the lock.
         out.gone = self.now.take().map(|n| n.heap);
-        if !may_grow(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes) {
+        if !allow_grow
+            || !may_grow_with_slack(counts.live.load(Relaxed), counts.kept.load(Relaxed), bytes, slack)
+        {
             return out;
         }
         let Some(heap) = make() else { return out };
@@ -169,6 +185,12 @@ impl<H: Clone> Slabs<H> {
         out.placed = Some((heap, at, placed));
         out
     }
+
+    /// [`Slabs::place_with_gone`] on a card with room and the usual slack.
+    #[cfg(test)]
+    fn place(&mut self, size: u64, make: impl FnOnce() -> Option<H>) -> Placing<H> {
+        self.place_with_gone(size, true, SLACK, make)
+    }
 }
 
 static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
@@ -180,13 +202,25 @@ static SLABS: Mutex<Slabs<ID3D12Heap>> = Mutex::new(Slabs {
 /// `size` bytes, and the place to keep with the copy; `None` for a copy to
 /// commit on its own.
 pub(crate) fn place(size: u64) -> Option<(ID3D12Heap, u64, Placed)> {
+    let tight = crate::cardmem::tight_budget();
+    let (allow_grow, slack) = growth(tight, crate::cardmem::figures());
     let p = SLABS
         .lock()
         .unwrap_or_else(|e| e.into_inner())
-        .place(size, make);
+        .place_with_gone(size, allow_grow, slack, make);
     // After the lock: the heap let go may be released here.
     drop(p.gone);
     p.placed
+}
+
+/// Whether a new heap may be made, and the slack the heaps kept may hold,
+/// on a card that is `tight` (a small budget) with `figures` of its memory:
+/// a tight card at its target makes no new heap (copies that fit the heap
+/// placed in still go there; the rest commit on their own), and a tight
+/// card keeps [`TIGHT_SLACK`] instead of [`SLACK`].
+fn growth(tight: bool, figures: Option<crate::cardmem::Figures>) -> (bool, u64) {
+    let allow_grow = !(tight && figures.is_some_and(|f| f.used >= f.target()));
+    (allow_grow, if tight { TIGHT_SLACK } else { SLACK })
 }
 
 fn make() -> Option<ID3D12Heap> {
@@ -304,6 +338,63 @@ mod tests {
         let refused = slabs.place(LARGEST, || unreachable!());
         assert!(refused.placed.is_none());
         assert_eq!(refused.gone, Some(2));
+    }
+
+    /// A tight card keeps one heap of slack, not four: the same copies
+    /// alive allow fewer heaps kept.
+    #[test]
+    fn a_tight_card_keeps_less_slack() {
+        const { assert!(TIGHT_SLACK < SLACK && TIGHT_SLACK == HEAP) };
+        // Nothing alive: the slack alone bounds the heaps kept.
+        assert!(may_grow_with_slack(0, 0, ALIGN, TIGHT_SLACK));
+        assert!(!may_grow_with_slack(0, HEAP, ALIGN, TIGHT_SLACK));
+        assert!(may_grow_with_slack(0, 3 * HEAP, ALIGN, SLACK));
+        assert!(!may_grow_with_slack(0, 4 * HEAP, ALIGN, SLACK));
+        // Past that, twice the copies alive are allowed on top.
+        assert!(may_grow_with_slack(HEAP, HEAP, ALIGN, TIGHT_SLACK));
+        let (_, slack) = growth(true, None);
+        assert_eq!(slack, TIGHT_SLACK);
+        assert_eq!(growth(false, None).1, SLACK);
+    }
+
+    #[test]
+    fn growth_stops_on_a_tight_card_at_its_target_only() {
+        let f = |used| crate::cardmem::Figures { budget: 3 << 30, system: 3 << 30, used };
+        let target = f(0).target();
+        assert!(growth(true, Some(f(target - 1))).0);
+        assert!(!growth(true, Some(f(target))).0);
+        assert!(!growth(true, Some(f(3 << 30))).0);
+        // Unknown figures, or a card with room to spare: no stop.
+        assert!(growth(true, None).0);
+        assert_eq!(growth(false, Some(f(3 << 30))), (true, SLACK));
+    }
+
+    /// With growth stopped, copies still go to the heap placed in now until
+    /// it is full; then no new heap is made (`make` is not called) and the
+    /// copy commits on its own. The heap let go still comes back.
+    #[test]
+    fn stopped_growth_fills_the_current_heap_and_makes_no_new_one() {
+        let c = counts();
+        let mut slabs = Slabs::<u32> { counts: c, now: None };
+        let first = slabs.place_with_gone(LARGEST, true, TIGHT_SLACK, || Some(1));
+        let mut alive = vec![first.placed.unwrap().2];
+        for _ in 1..HEAP / LARGEST {
+            let p = slabs.place_with_gone(LARGEST, false, TIGHT_SLACK, || unreachable!());
+            assert!(p.gone.is_none());
+            let (heap, _, keep) = p.placed.unwrap();
+            assert_eq!(heap, 1);
+            alive.push(keep);
+        }
+        assert_eq!(c.kept.load(Relaxed), HEAP);
+        let refused = slabs.place_with_gone(LARGEST, false, TIGHT_SLACK, || unreachable!());
+        assert!(refused.placed.is_none());
+        assert_eq!(refused.gone, Some(1));
+        assert_eq!(c.kept.load(Relaxed), HEAP, "the copies alive still hold the heap");
+        drop(alive);
+        assert_eq!(c.kept.load(Relaxed), 0);
+        // Growth allowed again: a heap is made.
+        let again = slabs.place_with_gone(LARGEST, true, TIGHT_SLACK, || Some(2));
+        assert_eq!(again.placed.as_ref().map(|p| p.0), Some(2));
     }
 
     /// Places 200,000 copies of 64 KiB, the `n`th let go `life(n)` copies
