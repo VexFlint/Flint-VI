@@ -82,6 +82,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_KEEP_SRV_LAYOUT",
     // Intel XeSS frame generation: a swap chain made at the window's creation, no pipeline's description.
     "LARP_XESS_FG",
+    // NVIDIA's shader-cache views trimmed from the working set by a background worker: no pipeline follows.
+    "LARP_DRIVER_CACHE_TRIM",
     "LARP_UMA_SINGLE_COPY",
     "LARP_FSR_VERSION",
     "LARP_STALL_S",
@@ -965,6 +967,7 @@ mod tests {
             ("LARP_INLINE_SMALL_COPIES", "1"),
             ("LARP_KEEP_SRV_LAYOUT", "1"),
             ("LARP_XESS_FG", "2"),
+            ("LARP_DRIVER_CACHE_TRIM", "report"),
             ("LARP_UMA_SINGLE_COPY", "1"),
             ("LARP_FSR_VERSION", "3.1"),
         ] {
