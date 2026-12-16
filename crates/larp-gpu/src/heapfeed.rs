@@ -60,6 +60,39 @@ use crate::host::{CopyClass, CopyRef};
 use crate::shadow::Shadow;
 use crate::staging::{Made, Piece, Staging, Want};
 
+mod direct;
+
+/// Whether the fed heap's card buffer is wanted in card memory the CPU maps
+/// ([`direct`], `LARP_HEAP_DIRECT`): `upload_heaps` is whether the host has
+/// `GPU_UPLOAD` heaps. Asked once, where the buffer is made.
+pub(crate) fn direct_wanted(upload_heaps: bool) -> bool {
+    direct::wanted(upload_heaps)
+}
+
+/// Host submission `number` is past its last take of the queued copies
+/// ([`send`], `Host::submit`, under the submission lock): a write in place
+/// decided from here on is first seen by the next submission, and the bytes
+/// of those decided before are waited for ([`direct`]). Nothing (one load)
+/// while no write in place is in use.
+pub(crate) fn cut(number: u64) {
+    if !direct::in_use() {
+        return;
+    }
+    // Under the feed's lock: the writes in place are decided there.
+    let epoch = {
+        let _feed = feed();
+        direct::cut_locked(number)
+    };
+    direct::wait_written(epoch);
+}
+
+/// Submission `number`'s lists were handed to the card (`Host::submit`, right
+/// after `send_groups` / `send_lists`, on every path past [`cut`] by a guard):
+/// closes the post-cut window ([`direct`]).
+pub(crate) fn executed(number: u64) {
+    direct::executed(number);
+}
+
 /// What the title's announcement was (for the counts only).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Event {
@@ -493,6 +526,9 @@ fn retain_unflushed_writes(writes: &mut Vec<SmallWrite>, first_unflushed: usize)
 /// lock again and goes on from that range ([`written`], [`fill`]).
 struct Feed {
     heap: Option<Heap>,
+    /// The card buffer's first byte as the CPU maps it, when announcements
+    /// are written in place ([`direct`]); 0 otherwise.
+    direct: usize,
     queued: Vec<Queued>,
     pending_small: Vec<SmallWrite>,
     pending_min_at: u64,
@@ -519,6 +555,7 @@ struct Feed {
 
 static FEED: Mutex<Feed> = Mutex::new(Feed {
     heap: None,
+    direct: 0,
     queued: Vec::new(),
     pending_small: Vec::new(),
     pending_min_at: u64::MAX,
@@ -804,6 +841,12 @@ impl Feed {
     /// offset and card-buffer destination.
     fn push_queued(&mut self, buffer: ID3D12Resource, offset: u64, arena: Option<usize>, at: u64, len: u64) {
         QUEUED_BYTES.fetch_add(len, Ordering::Relaxed);
+        // Every range queued holds its stripes against writes in place until a cut takes
+        // the copy and it has run, merged into the entry before it or not (a merged range
+        // may reach a stripe the entry did not).
+        if self.direct != 0 {
+            direct::queued(at as usize, (at + len) as usize);
+        }
         if let Some(prev) = self.queued.last_mut()
             && prev.buffer == buffer
             && let Some(merged_len) =
@@ -889,6 +932,52 @@ impl Feed {
         self.push_queued(buffer, offset, arena, (from - start) as u64, len);
         Ok(())
     }
+
+    /// `LARP_HEAP_DIRECT`: title bytes `[from, to)` of the heap to be written
+    /// in place into the card buffer, where [`direct::may`] allows it. The
+    /// decision and the stripes' marks are made in this section of the
+    /// feed's lock, so in order with the copies queued around it; the bytes
+    /// themselves are written by the caller once the lock is let go (`later`:
+    /// title address, destination, bytes; counted in [`direct::writing`] so a
+    /// cut waits for them). With the check they are written here, through the
+    /// model. `Ok(false)`: not taken (always, when no write in place is in
+    /// use); the caller queues the range. `Err`: the older small writes
+    /// buffered need upload memory not yet made (as [`Feed::queue`]); nothing
+    /// was taken.
+    fn put_direct(
+        &mut self,
+        start: usize,
+        from: usize,
+        to: usize,
+        made: &mut Option<Made>,
+        later: &mut Vec<(usize, *mut u8, usize)>,
+    ) -> Result<bool, Want> {
+        if self.direct == 0 {
+            return Ok(false);
+        }
+        // Buffered small writes hold older bytes: queued first (so marked pending, and
+        // `may` below holds the stripe if they overlap it).
+        self.flush_pending(made)?;
+        if !direct::may(from - start, to - start) {
+            return Ok(false);
+        }
+        let dst = (self.direct + (from - start)) as *mut u8;
+        direct::wrote(from - start, to - start);
+        // With the check: taken into the model first, then the card buffer
+        // (write-combined: not read back).
+        #[cfg(feature = "diagnostics")]
+        if let Some(model) = &mut self.model {
+            let beside = &mut model[from - start..to - start];
+            take(from, beside.as_mut_ptr(), to - from);
+            // SAFETY: `dst` maps `to - from` bytes of the card buffer (the heap's
+            // range lies in it), apart from the model; written under the feed's lock,
+            // which the cut takes before it waits.
+            unsafe { std::ptr::copy_nonoverlapping(beside.as_ptr(), dst, to - from) };
+            return Ok(true);
+        }
+        later.push((from, dst, to - from));
+        Ok(true)
+    }
 }
 
 /// No upload memory could be made for a range of the heap: it did not go
@@ -945,6 +1034,14 @@ pub(crate) fn fill(shadow: &Arc<Shadow>) -> bool {
                 "the fed graphics heap's check (LARP_HEAP_CHECK=1): title memory against what went up, at each flip and at \
                  each list's submission over the ranges its binds read"
             );
+        }
+        // `LARP_HEAP_DIRECT`: the card buffer is in memory the CPU maps. Its first fill went
+        // up queued, so every stripe waits for that copy's cut ([`direct::start`]); from here
+        // announcements are written in place where [`direct::may`] allows it. Under the
+        // feed's lock, before any announcement can take it.
+        if let Some(mapped) = shadow.fed_mapping() {
+            feed.direct = mapped as usize;
+            direct::start(end - start);
         }
         feed.heap = Some(Heap { start, end, shadow: shadow.clone() });
         // (Before the range: a caller that finds the range finds the copy.)
@@ -1132,6 +1229,9 @@ pub fn written(address: usize, len: usize, event: Event) {
     let mut made: Option<Made> = None;
     // Whether this announcement is counted among those refused in part.
     let mut refused = false;
+    // `LARP_HEAP_DIRECT`: ranges taken for writing in place (title address, destination,
+    // bytes), written once the lock is let go.
+    let mut in_place: Vec<(usize, *mut u8, usize)> = Vec::new();
     loop {
         let mut feed = feed();
         let held = std::time::Instant::now();
@@ -1149,7 +1249,12 @@ pub fn written(address: usize, len: usize, event: Event) {
             let pieces = outside(from, to, &feed.cards_own);
             let mut kept = 0;
             for (a, b) in pieces {
-                match feed.queue(start, a, b, &mut made) {
+                let placed = match feed.put_direct(start, a, b, &mut made, &mut in_place) {
+                    Ok(true) => Ok(()),
+                    Ok(false) => feed.queue(start, a, b, &mut made),
+                    Err(want) => Err(want),
+                };
+                match placed {
                     Ok(()) => {
                         kept += b - a;
                         count(2 * event as usize, 1);
@@ -1176,8 +1281,26 @@ pub fn written(address: usize, len: usize, event: Event) {
                 count(REFUSED + 1, (passed - kept) as u64);
             }
         }
+        // `LARP_HEAP_DIRECT`: the order of the bytes' landing is taken while the feed's lock
+        // is still held (concurrent announcements' bytes land in the order they were
+        // decided, never interleaved), and the epoch is entered under it too, so the next
+        // cut waits for these bytes.
+        let direct = if in_place.is_empty() {
+            None
+        } else {
+            Some((direct::write_order(), direct::writing(in_place.len())))
+        };
         drop(feed);
         count(HELD_US, held.elapsed().as_micros() as u64);
+        // The bytes taken in place, with no feed lock held but in announcement order.
+        if let Some((order, epoch)) = direct {
+            for &(from, dst, len) in &in_place {
+                take(from, dst, len);
+            }
+            direct::written(epoch, in_place.len());
+            drop(order);
+            in_place.clear();
+        }
         // Made for a range that came out otherwise: dropped unlocked.
         drop(made.take());
         let Some((want, a)) = wanted else {
@@ -2165,6 +2288,7 @@ pub(crate) fn line(frames: f64) {
         n(c[FAULTED]),
     );
     lie_line(frames);
+    direct::line(frames);
 }
 
 /// How the copies of the sends since the last line lie in the card buffer
@@ -2292,6 +2416,9 @@ fn drain_for_send(number: u64) -> Option<(Vec<Queued>, ID3D12Resource)> {
         None
     } else {
         let queued = std::mem::take(&mut guard.queued);
+        // `LARP_HEAP_DIRECT`: these copies go with submission `number`'s cut, each stripe's
+        // newest among them (a take empties the list, all under the feed's lock).
+        direct::sent(queued.iter().map(|q| (q.at, q.len)), number);
         take_queued_pieces(&queued, |q| (q.arena, q.pieces), |arena| guard.staging.taken(arena, number));
         guard.heap.as_ref().map(|h| (queued, h.shadow.buffer.clone()))
     };
