@@ -20,49 +20,192 @@
 // hundreds of megabytes free (a drive as a Series S: 12 heaps made so with 600 to 870 MB free).
 //
 // The piece is the texture's private data, so it goes back to the allocator when the host destroys
-// the texture, whoever held it last.
+// the texture, whoever held it last. It is held through a `Piece` of this file's, which counts what
+// each heap of the pools holds: a heap goes back to the system only once it is empty, so the layer
+// moves the textures out of the heaps that hold little (`larp_d3d12ma_sparse`,
+// `larp_d3d12ma_relocate`, `crate::mips` `maintenance`), and those heaps empty. (LarpCity PR #5691.)
+//
+// No exception leaves this file: its functions are called from Rust, and an exception unwound
+// across that boundary ends the process. The counts of the heaps grow a map and a vector, which may
+// throw `std::bad_alloc` when the process is short of memory, as it is when the card is past its
+// budget; each exported function catches what is thrown, gives back what it took (the allocator's
+// allocation of a piece not yet held), and answers `E_OUTOFMEMORY` (`E_FAIL` for anything else),
+// or for those that answer nothing, the empty answer. (LarpCity PR #5691.)
 #include "D3D12MemAlloc.h"
+
+#include <algorithm>
+#include <atomic>
+#include <mutex>
+#include <new>
+#include <unordered_map>
+#include <vector>
+
+// For the tests (`texheap`): the next this many growths of the heaps' counts throw as an
+// allocation that fails would. Zero otherwise. (LarpCity PR #5691.)
+static std::atomic<int> fail_growths{0};
+
+extern "C" void larp_d3d12ma_fail_growths(int count) { fail_growths = count; }
+
+// Before each growth of the heaps' counts: throws where the tests asked it to.
+static void growth() {
+    int left = fail_growths.load();
+    while (left > 0) {
+        if (fail_growths.compare_exchange_weak(left, left - 1)) throw std::bad_alloc();
+    }
+}
+
+// What `body` answers, or what it threw, as an HRESULT.
+template <class Body>
+static HRESULT guarded(Body&& body) noexcept {
+    try {
+        return body();
+    } catch (const std::bad_alloc&) {
+        return E_OUTOFMEMORY;
+    } catch (...) {
+        return E_FAIL;
+    }
+}
 
 // {5C2E8E1B-93F4-4B0C-A6D1-3E7F0B2A9C44}
 static const GUID PIECE = { 0x5c2e8e1b, 0x93f4, 0x4b0c, { 0xa6, 0xd1, 0x3e, 0x7f, 0x0b, 0x2a, 0x9c, 0x44 } };
+
+namespace D3D12MA {
+// D3D12MemAlloc.cpp: the TLSF worst-case search narrowed to the lists that can hold the allocation.
+extern std::atomic<bool> g_LarpTlsfNarrowSearch;
+}
+
+// `larp_d3d12ma_create`'s flags.
+static const UINT32 LARP_D3D12MA_NARROW_SEARCH = 2;
 
 struct Heaps {
     D3D12MA::Allocator* allocator;
     // [0] textures that are no targets, [1] targets, [2] textures placed on 4 KiB (no targets).
     D3D12MA::Pool* pools[3];
+    // The size of every pool's heaps.
     UINT64 block;
+    // The bytes of pieces taken in each heap of the pools, by heap. (LarpCity PR #5691.)
+    std::mutex lock;
+    struct Held {
+        UINT64 taken;
+        int pool;
+    };
+    std::unordered_map<ID3D12Heap*, Held> taken;
+    // Under lock, including equal-size replacements and actual destruction after GPU retirement.
+    // Rejected trial placements never become pieces.
+    UINT64 revision[3] = {};
+    std::atomic<UINT64> sparse_scan{0};
 };
 
 static D3D12_HEAP_FLAGS holds(int target) {
     return target ? D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES : D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES;
 }
 
+// A texture's piece, as its private data: the allocator's allocation, and for a piece of a pool's
+// heap its count in `Heaps::taken`, given back with the piece. (LarpCity PR #5691.)
+struct Piece final : IUnknown {
+    std::atomic<ULONG> refs{1};
+    Heaps* heaps;
+    D3D12MA::Allocation* allocation;
+    ID3D12Heap* heap;
+    UINT64 size;
+    // The pool it is of; -1: a heap of its own.
+    int pool;
+
+    Piece(Heaps* h, D3D12MA::Allocation* a, int p) : heaps(h), allocation(a), heap(a->GetHeap()), size(a->GetSize()), pool(p) {
+        if (pool >= 0) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            growth();
+            Heaps::Held& held = heaps->taken[heap];
+            held.taken += size;
+            held.pool = pool;
+            ++heaps->revision[pool];
+        }
+    }
+    HRESULT STDMETHODCALLTYPE QueryInterface(REFIID riid, void** out) override {
+        if (IsEqualIID(riid, IID_IUnknown)) {
+            *out = static_cast<IUnknown*>(this);
+            AddRef();
+            return S_OK;
+        }
+        *out = nullptr;
+        return E_NOINTERFACE;
+    }
+    ULONG STDMETHODCALLTYPE AddRef() override { return ++refs; }
+    ULONG STDMETHODCALLTYPE Release() override {
+        const ULONG left = --refs;
+        if (left == 0) {
+            if (pool >= 0) {
+                std::lock_guard<std::mutex> g(heaps->lock);
+                auto it = heaps->taken.find(heap);
+                if (it != heaps->taken.end()) {
+                    it->second.taken -= (std::min)(it->second.taken, size);
+                    if (it->second.taken == 0) heaps->taken.erase(it);
+                    ++heaps->revision[pool];
+                }
+            }
+            allocation->Release();
+            delete this;
+        }
+        return left;
+    }
+};
+
+// The piece holding `allocation`, of `pool`; none where it could not be made (its count in
+// `Heaps::taken`, or the piece itself, wanted memory there was not), and the allocation is then
+// given back, as nothing holds it. Throws nothing.
+static Piece* piece_for(Heaps* heaps, D3D12MA::Allocation* allocation, int pool) noexcept {
+    try {
+        return new Piece(heaps, allocation, pool);
+    } catch (...) {
+        // A constructor that throws leaves no count behind: the map's growth is the last step.
+        allocation->Release();
+        return nullptr;
+    }
+}
+
+// The piece `texture` holds, with a reference; none for a texture not placed here.
+static Piece* piece_of(ID3D12Resource* texture) {
+    IUnknown* held = nullptr;
+    UINT size = sizeof(held);
+    if (FAILED(texture->GetPrivateData(PIECE, &size, &held)) || size != sizeof(held) || !held) return nullptr;
+    return static_cast<Piece*>(held);
+}
+
 // The allocator and its pools of heaps of `block` bytes.
-extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, Heaps** heaps) {
-    *heaps = nullptr;
+static HRESULT create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
     D3D12MA::ALLOCATOR_DESC desc = {};
     desc.pDevice = device;
     desc.pAdapter = adapter;
     // A heap is not zeroed at its making: a piece holds what the texture before it held anyway.
     desc.Flags = D3D12MA::ALLOCATOR_FLAG_DEFAULT_POOLS_NOT_ZEROED;
-    Heaps made = {};
-    made.block = block;
-    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made.allocator);
+    Heaps* made = new Heaps();
+    made->allocator = nullptr;
+    for (D3D12MA::Pool*& pool : made->pools) pool = nullptr;
+    made->block = block;
+    D3D12MA::g_LarpTlsfNarrowSearch.store((flags & LARP_D3D12MA_NARROW_SEARCH) != 0, std::memory_order_relaxed);
+    HRESULT hr = D3D12MA::CreateAllocator(&desc, &made->allocator);
     for (int i = 0; SUCCEEDED(hr) && i < 3; ++i) {
         D3D12MA::POOL_DESC pool = {};
         pool.HeapProperties.Type = D3D12_HEAP_TYPE_DEFAULT;
         pool.HeapFlags = holds(i == 1) | D3D12MA_RECOMMENDED_HEAP_FLAGS;
         pool.BlockSize = block;
-        hr = made.allocator->CreatePool(&pool, &made.pools[i]);
+        hr = made->allocator->CreatePool(&pool, &made->pools[i]);
     }
     if (FAILED(hr)) {
-        for (D3D12MA::Pool* pool : made.pools)
+        for (D3D12MA::Pool* pool : made->pools)
             if (pool) pool->Release();
-        if (made.allocator) made.allocator->Release();
+        if (made->allocator) made->allocator->Release();
+        delete made;
         return hr;
     }
-    *heaps = new Heaps(made);
+    *heaps = made;
     return S_OK;
+}
+
+// `flags`: `LARP_D3D12MA_NARROW_SEARCH`.
+extern "C" HRESULT larp_d3d12ma_create(ID3D12Device* device, IDXGIAdapter* adapter, UINT64 block, UINT32 flags, Heaps** heaps) {
+    *heaps = nullptr;
+    return guarded([&] { return create(device, adapter, block, flags, heaps); });
 }
 
 // The most a texture takes at the default alignment for the small alignment to be asked for it.
@@ -104,10 +247,12 @@ static bool on_4k(ID3D12Device* device, D3D12_RESOURCE_DESC* desc, D3D12_RESOURC
 
 // A piece of `info`'s size and alignment of a heap of the pool of targets (`target`), of the textures
 // on 4 KiB (`on_small`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4.
+// `pool` is the pool it is of, -1 for a heap of its own. The caller makes it a `Piece`.
 static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, int target, BOOL grow,
-                        D3D12MA::Allocation** out, UINT32* how) {
+                        D3D12MA::Allocation** out, UINT32* how, int* pool) {
     *out = nullptr;
     *how = 0;
+    *pool = -1;
     D3D12MA::Allocation* piece = nullptr;
     HRESULT hr;
     if (info->SizeInBytes > heaps->block) {
@@ -118,8 +263,9 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
         hr = heaps->allocator->AllocateMemory(&own, info, &piece);
         *how = 2;
     } else {
+        *pool = on_small ? 2 : target;
         D3D12MA::ALLOCATION_DESC in = {};
-        in.CustomPool = heaps->pools[on_small ? 2 : target];
+        in.CustomPool = heaps->pools[*pool];
         in.Flags = grow ? D3D12MA::ALLOCATION_FLAG_NONE : D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
         hr = heaps->allocator->AllocateMemory(&in, info, &piece);
         if (FAILED(hr) && !grow) {
@@ -132,18 +278,13 @@ static HRESULT allocate(Heaps* heaps, const D3D12_RESOURCE_ALLOCATION_INFO* info
     return hr;
 }
 
-// A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
-// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
-// `larp_d3d12ma_texture`'s, without the 4.
-static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
-                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
-                     ID3D12Resource** texture, UINT32* how) {
+// A texture of `desc` in `state` placed at `piece`, which it holds from then on; the piece is given
+// back where it cannot be made. (LarpCity PR #5691.)
+static HRESULT made_at(ID3D12Device* device, Piece* piece, const D3D12_RESOURCE_DESC* desc, D3D12_RESOURCE_STATES state,
+                       ID3D12Resource** texture) {
     *texture = nullptr;
-    const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
-    D3D12MA::Allocation* piece = nullptr;
-    HRESULT hr = allocate(heaps, info, on_small, target, grow, &piece, how);
-    if (FAILED(hr)) return hr;
-    hr = device->CreatePlacedResource(piece->GetHeap(), piece->GetOffset(), desc, state, nullptr, IID_PPV_ARGS(texture));
+    HRESULT hr = device->CreatePlacedResource(piece->heap, piece->allocation->GetOffset(), desc, state, nullptr,
+                                              IID_PPV_ARGS(texture));
     if (SUCCEEDED(hr)) hr = (*texture)->SetPrivateDataInterface(PIECE, piece);
     // The texture holds the piece now; where it does not, this gives the piece back.
     piece->Release();
@@ -154,18 +295,32 @@ static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DE
     return hr;
 }
 
+// A texture of `desc` in `state`, placed in a piece of `info`'s size and alignment (what the device
+// answered for `desc`) of a heap, of the pool of the textures on 4 KiB with `on_small`; `how` as
+// `larp_d3d12ma_texture`'s, without the 4.
+static HRESULT place(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* desc,
+                     const D3D12_RESOURCE_ALLOCATION_INFO* info, bool on_small, D3D12_RESOURCE_STATES state, BOOL grow,
+                     ID3D12Resource** texture, UINT32* how) {
+    *texture = nullptr;
+    const int target = (desc->Flags & (D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET | D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL)) != 0;
+    D3D12MA::Allocation* allocation = nullptr;
+    int pool = -1;
+    HRESULT hr = allocate(heaps, info, on_small, target, grow, &allocation, how, &pool);
+    if (FAILED(hr)) return hr;
+    Piece* piece = piece_for(heaps, allocation, pool);
+    if (!piece) return E_OUTOFMEMORY;
+    return made_at(device, piece, desc, state, texture);
+}
+
 // A texture of `asked` in `state`, placed in a piece of a heap; `bytes` is the piece's size. With
 // `grow` its pool may make a heap for it; without, it is placed in the heaps there are, and only
 // where none has room is a heap made all the same (`how` 1: the texture is needed). A texture
 // larger than a heap gets a heap of its own (`how` 2). `how` has 4 added for a texture placed on
 // 4 KiB, and `saved` is what that took less than the default alignment would have. A texture the
 // device said it places on 4 KiB and then does not is placed at the default alignment.
-extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
-                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
-                                           UINT64* bytes, UINT32* how, UINT64* saved) {
-    *texture = nullptr;
-    *how = 0;
-    *saved = 0;
+static HRESULT texture_placed(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                              D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture, UINT64* bytes,
+                              UINT32* how, UINT64* saved) {
     D3D12_RESOURCE_DESC desc = *asked;
     const D3D12_RESOURCE_ALLOCATION_INFO whole = allocation_info(device, &desc);
     if (whole.SizeInBytes == UINT64_MAX) return E_INVALIDARG;
@@ -181,6 +336,16 @@ extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, cons
     }
     *bytes = whole.SizeInBytes;
     return place(heaps, device, &desc, &whole, false, state, grow, texture, how);
+}
+
+extern "C" HRESULT larp_d3d12ma_texture(Heaps* heaps, ID3D12Device* device, const D3D12_RESOURCE_DESC* asked,
+                                           D3D12_RESOURCE_STATES state, BOOL grow, ID3D12Resource** texture,
+                                           UINT64* bytes, UINT32* how, UINT64* saved) {
+    *texture = nullptr;
+    *how = 0;
+    *saved = 0;
+    *bytes = 0;
+    return guarded([&] { return texture_placed(heaps, device, asked, state, grow, texture, bytes, how, saved); });
 }
 
 // The bytes of the allocator's heaps of the card's own memory, and those of them in pieces taken (the
@@ -209,32 +374,238 @@ extern "C" void larp_d3d12ma_blocks(Heaps* heaps, UINT64* count, UINT64* bytes) 
 // objects, `larp_gpu::texheap::title_piece`): of the pool of targets (`target`), of the textures on
 // 4 KiB (`on_4k_pool`) or of the other textures; `how` as `larp_d3d12ma_texture`'s, without the 4. The
 // heap is the piece's (no reference of the caller's). The caller gives the piece to the texture
-// (`larp_d3d12ma_attach`) or lets it go (`larp_d3d12ma_let_go`).
+// (`larp_d3d12ma_attach`) or lets it go (`larp_d3d12ma_let_go`). It is a `Piece`, counted in its
+// heap with the others'.
 extern "C" HRESULT larp_d3d12ma_piece(Heaps* heaps, UINT64 size, UINT64 alignment, int target, int on_4k_pool,
-                                         BOOL grow, D3D12MA::Allocation** piece, ID3D12Heap** heap, UINT64* offset,
-                                         UINT32* how) {
+                                         BOOL grow, Piece** piece, ID3D12Heap** heap, UINT64* offset, UINT32* how) {
+    *piece = nullptr;
     *heap = nullptr;
     *offset = 0;
-    D3D12_RESOURCE_ALLOCATION_INFO info = {};
-    info.SizeInBytes = size;
-    info.Alignment = alignment;
-    HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, piece, how);
-    if (SUCCEEDED(hr)) {
-        *heap = (*piece)->GetHeap();
-        *offset = (*piece)->GetOffset();
-    }
-    return hr;
+    *how = 0;
+    return guarded([&]() -> HRESULT {
+        D3D12_RESOURCE_ALLOCATION_INFO info = {};
+        info.SizeInBytes = size;
+        info.Alignment = alignment;
+        D3D12MA::Allocation* allocation = nullptr;
+        int pool = -1;
+        HRESULT hr = allocate(heaps, &info, on_4k_pool != 0, target, grow, &allocation, how, &pool);
+        if (FAILED(hr)) return hr;
+        Piece* made = piece_for(heaps, allocation, pool);
+        if (!made) return E_OUTOFMEMORY;
+        *piece = made;
+        *heap = made->heap;
+        *offset = allocation->GetOffset();
+        return S_OK;
+    });
 }
 
 // `piece` becomes `texture`'s private data, given back when the host destroys the texture; the
 // caller's reference on the piece goes either way.
-extern "C" HRESULT larp_d3d12ma_attach(D3D12MA::Allocation* piece, ID3D12Resource* texture) {
-    const HRESULT hr = texture->SetPrivateDataInterface(PIECE, piece);
+extern "C" HRESULT larp_d3d12ma_attach(Piece* piece, ID3D12Resource* texture) {
+    const HRESULT hr = guarded([&] { return texture->SetPrivateDataInterface(PIECE, piece); });
     piece->Release();
     return hr;
 }
 
 // A piece no texture took.
-extern "C" void larp_d3d12ma_let_go(D3D12MA::Allocation* piece) {
+extern "C" void larp_d3d12ma_let_go(Piece* piece) {
     piece->Release();
+}
+
+// Where `texture`'s piece lies: its heap (as a number; 0 for a texture with a heap of its own or not
+// placed here), the bytes taken in that heap, and the heap's size. (LarpCity PR #5691.)
+extern "C" void larp_d3d12ma_where(Heaps* heaps, ID3D12Resource* texture, UINT64* heap, UINT64* taken, UINT64* size) {
+    *heap = 0;
+    *taken = 0;
+    *size = 0;
+    Piece* piece = piece_of(texture);
+    if (!piece) return;
+    // A lock that cannot be taken answers as for a texture not placed here.
+    guarded([&]() -> HRESULT {
+        if (piece->pool >= 0) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            auto it = heaps->taken.find(piece->heap);
+            *heap = reinterpret_cast<UINT64>(piece->heap);
+            *taken = it == heaps->taken.end() ? 0 : it->second.taken;
+            *size = heaps->block;
+        }
+        return S_OK;
+    });
+    piece->Release();
+}
+
+// Supplemental results for the synchronous texheap calls. Keep their ABI
+// intact. Each caller (submission or worker) copies its own snapshot before
+// another scan. No resource or allocator pointers escape in the snapshot.
+struct SparseStats {
+    UINT64 pooled, taken, page;
+    UINT64 revisions[64]; // one per returned heap, up to mips::COMPACT_HEAPS
+};
+static thread_local SparseStats last_sparse;
+extern "C" BOOL larp_d3d12ma_sparse_stats(UINT64* pooled, UINT64* taken, UINT64* page, UINT64* revisions, UINT64 count) noexcept {
+    if (count > 64) return FALSE;
+    *pooled = last_sparse.pooled;
+    *taken = last_sparse.taken;
+    *page = last_sparse.page;
+    std::copy_n(last_sparse.revisions, count, revisions);
+    return TRUE;
+}
+
+struct PoolSpace {
+    UINT64 pooled, taken, elsewhere, revision;
+    bool sparse;
+    constexpr bool movable() const { return sparse && elsewhere != 0; }
+};
+static_assert(!PoolSpace{100, 20, 0, 0, true}.movable());
+static_assert(!PoolSpace{100, 80, 20, 0, false}.movable());
+static_assert(PoolSpace{200, 100, 20, 0, true}.movable());
+
+// The last page can be short. Keep it separate so a permanently blocked
+// prefix cannot consume the refusal budget again before the tail is tried.
+extern "C" UINT64 larp_d3d12ma_sparse_page(UINT64 scan, UINT64 count, UINT64 cap) noexcept {
+    if (!cap || count <= cap) return 0;
+    return scan % (1 + (count - 1) / cap);
+}
+
+// The heaps of the pools of textures that are no targets that hold at most `most` thousandths of
+// their size, those that hold least first (at most `cap`, a page of them: the scans take turns), and
+// the free bytes of the other heaps of the pools that have both a sparse heap and room. Only a pool
+// with both a sparse source and space in a fuller heap can contribute to the fragmentation gate.
+// Empty retained heaps are absent from `taken` and cannot absorb moves. (LarpCity PR #5691, #1675,
+// #1580.)
+extern "C" void larp_d3d12ma_sparse(Heaps* heaps, UINT64 most, UINT64* sparse, UINT64 cap, UINT64* count, UINT64* free) {
+    *count = 0;
+    *free = 0;
+    last_sparse = {};
+    guarded([&]() -> HRESULT {
+        struct Candidate { UINT64 taken, heap; int pool; };
+        std::vector<Candidate> found;
+        PoolSpace pools[3] = {};
+        {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            for (const auto& entry : heaps->taken) {
+                const Heaps::Held& held = entry.second;
+                if (held.pool == 1) continue; // Targets never move.
+                PoolSpace& pool = pools[held.pool];
+                const UINT64 size = heaps->block;
+                pool.pooled += size;
+                pool.taken += held.taken;
+                pool.revision = heaps->revision[held.pool];
+                if (held.taken * 1000 <= size * most) {
+                    growth();
+                    found.push_back({held.taken, reinterpret_cast<UINT64>(entry.first), held.pool});
+                    pool.sparse = true;
+                } else {
+                    pool.elsewhere += size - (std::min)(held.taken, size);
+                }
+            }
+        }
+        std::sort(found.begin(), found.end(), [](const Candidate& a, const Candidate& b) {
+            return a.taken < b.taken || (a.taken == b.taken && a.heap < b.heap);
+        });
+        for (const auto& pool : pools) {
+            if (!pool.movable()) continue;
+            *free += pool.elsewhere;
+            last_sparse.pooled += pool.pooled;
+            last_sparse.taken += pool.taken;
+        }
+        // Page only eligible sources. Preserve the diagnostic list when
+        // no pool has room (Rust requires nonzero free space to proceed).
+        if (*free) {
+            found.erase(std::remove_if(found.begin(), found.end(), [&](const Candidate& c) {
+                return !pools[c.pool].movable();
+            }), found.end());
+        }
+        if (cap && found.size() > cap) {
+            const auto scan = heaps->sparse_scan.fetch_add(1, std::memory_order_relaxed);
+            last_sparse.page = larp_d3d12ma_sparse_page(scan, found.size(), cap);
+        }
+        for (UINT64 i = last_sparse.page * cap; i < found.size() && *count < cap; ++i) {
+            const auto& c = found[i];
+            if (*count < 64) last_sparse.revisions[*count] = pools[c.pool].revision;
+            sparse[(*count)++] = c.heap;
+        }
+        return S_OK;
+    });
+}
+
+// Only the two expected allocator outcomes are safe to remember.
+// Everything else (including driver OOM during resource creation) retries.
+enum class Refusal : UINT32 { Other = 0, NoFit = 1, Rejected = 2 };
+static thread_local Refusal last_refusal;
+extern "C" UINT32 larp_d3d12ma_last_refusal() noexcept {
+    return static_cast<UINT32>(last_refusal);
+}
+
+static constexpr bool fuller(UINT64 there, UINT64 here) { return here != 0 && there > here; }
+static_assert(!fuller(10, 10) && !fuller(0, 10) && fuller(11, 10));
+
+// A texture like `old` (its description and pool) in `state`, placed in the free space of a heap
+// there is that holds more than `old`'s heap holds: no heap is made for it. `old` is left as it is;
+// the caller copies it into the new texture and lets it go. Fails (E_FAIL) where there is no such
+// place, or `old` was not placed in a pool's heap. (LarpCity PR #5691.)
+static HRESULT relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old, D3D12_RESOURCE_STATES state,
+                       ID3D12Resource** texture, UINT64* bytes, Refusal& refusal) {
+    Piece* from = piece_of(old);
+    if (!from) return E_FAIL;
+    const int pool = from->pool;
+    ID3D12Heap* const old_heap = from->heap;
+    from->Release();
+    if (pool < 0 || pool == 1) return E_FAIL;
+#if defined(_MSC_VER) || !defined(_WIN32)
+    const D3D12_RESOURCE_DESC desc = old->GetDesc();
+#else
+    D3D12_RESOURCE_DESC desc;
+    old->GetDesc(&desc);
+#endif
+    const D3D12_RESOURCE_ALLOCATION_INFO info = allocation_info(device, &desc);
+    if (info.SizeInBytes == UINT64_MAX || info.SizeInBytes == 0) return E_FAIL;
+    D3D12MA::ALLOCATION_DESC in = {};
+    in.CustomPool = heaps->pools[pool];
+    in.Flags = D3D12MA::ALLOCATION_FLAG_STRATEGY_MIN_MEMORY | D3D12MA::ALLOCATION_FLAG_NEVER_ALLOCATE;
+    D3D12MA::Allocation* allocation = nullptr;
+    HRESULT hr = heaps->allocator->AllocateMemory(&in, &info, &allocation);
+    if (FAILED(hr)) {
+        if (hr == E_OUTOFMEMORY) refusal = Refusal::NoFit; // NEVER_ALLOCATE
+        return hr;
+    }
+    // Only into a heap that holds more than the one it leaves, or the move frees nothing.
+    bool denser = false;
+    try {
+        if (allocation->GetHeap() != old_heap) {
+            std::lock_guard<std::mutex> g(heaps->lock);
+            auto at = heaps->taken.find(allocation->GetHeap());
+            auto was = heaps->taken.find(old_heap);
+            const UINT64 there = at == heaps->taken.end() ? 0 : at->second.taken;
+            const UINT64 here = was == heaps->taken.end() ? 0 : was->second.taken;
+            denser = fuller(there, here);
+        }
+    } catch (...) {
+        // Nothing holds the allocation yet.
+        allocation->Release();
+        throw;
+    }
+    if (!denser) {
+        refusal = Refusal::Rejected;
+        allocation->Release();
+        return E_FAIL;
+    }
+    *bytes = allocation->GetSize();
+    Piece* piece = piece_for(heaps, allocation, pool);
+    if (!piece) {
+        *bytes = 0;
+        return E_OUTOFMEMORY;
+    }
+    return made_at(device, piece, &desc, state, texture);
+}
+
+extern "C" HRESULT larp_d3d12ma_relocate(Heaps* heaps, ID3D12Device* device, ID3D12Resource* old,
+                                         D3D12_RESOURCE_STATES state, ID3D12Resource** texture, UINT64* bytes) {
+    *texture = nullptr;
+    *bytes = 0;
+    Refusal refusal = Refusal::Other;
+    HRESULT hr = guarded([&] { return relocate(heaps, device, old, state, texture, bytes, refusal); });
+    last_refusal = refusal;
+    if (FAILED(hr)) *bytes = 0;
+    return hr;
 }

@@ -462,6 +462,9 @@ pub(crate) struct Hosted {
     /// The view words of the event that described it ([`placed`]): the
     /// view made ahead when the texture is made.
     first_view: OnceLock<[u32; 10]>,
+    /// The heap of the layer's pools its texture lies in ([`Hosted::heap`]);
+    /// 0: none, or not made yet.
+    heap: AtomicU64,
     /// Diagnostics: the first title level from which every level's bytes
     /// were there at its last read that went into a copy
     /// (`crate::texlevels::NEVER_READ`, `NONE_THERE`), for `crate::texlevels`.
@@ -515,9 +518,14 @@ impl Hosted {
     fn make(shape: &Shape, kind: usize) -> Option<Hosted> {
         crate::host::host()?;
         let desc = crate::resource::placed_host_desc(&shape.desc)?;
-        Some(Hosted {
+        Some(Self::described(desc, shape.desc, kind))
+    }
+
+    /// A description of a texture, not made.
+    fn described(desc: D3D12_RESOURCE_DESC, title: [u32; 14], kind: usize) -> Hosted {
+        Hosted {
             desc,
-            title: shape.desc,
+            title,
             made: OnceLock::new(),
             kind,
             ready: AtomicBool::new(false),
@@ -528,9 +536,19 @@ impl Hosted {
             rest: SHADER_READ,
             viewed: Mutex::new(Vec::new()),
             first_view: OnceLock::new(),
+            heap: AtomicU64::new(0),
             #[cfg(feature = "diagnostics")]
             present: std::sync::atomic::AtomicU32::new(crate::texlevels::NEVER_READ),
-        })
+        }
+    }
+
+    /// A description of a mip handle's texture for the compaction's tests,
+    /// in `heap`: no host, no texture.
+    #[cfg(test)]
+    pub(crate) fn for_compaction_test(heap: u64) -> Arc<Self> {
+        let hosted = Self::described(Default::default(), [0; 14], MIP_HANDLE);
+        hosted.heap.store(heap, Relaxed);
+        Arc::new(hosted)
     }
 
     /// For the levels of a mip handle's `shape` (`crate::mips`): described,
@@ -547,6 +565,52 @@ impl Hosted {
         let mut hosted = Hosted::make(shape, MIP_HANDLE)?;
         hosted.rest = D3D12_RESOURCE_STATES(SHADER_READ.0 | D3D12_RESOURCE_STATE_COPY_SOURCE.0);
         Some(Arc::new(hosted))
+    }
+
+    /// A copy of this one in `texture` (`bytes` on the card, placed in a
+    /// fuller heap by `crate::texheap::relocate`, in the copy-destination
+    /// state): the same description and resting state, made already, never
+    /// drained. `crate::mips` copies every level into it and shows it in
+    /// this one's place. Counted as a texture made, as [`Hosted::texture`]
+    /// counts one (its drop counts it retired).
+    pub(crate) fn moved(&self, texture: ID3D12Resource, bytes: u64) -> Arc<Hosted> {
+        let heap = crate::texheap::heap_of(&texture).unwrap_or(0);
+        ALIVE[0].fetch_add(1, Relaxed);
+        ALIVE[1].fetch_add(bytes, Relaxed);
+        let sized = &ALIVE_BY[size_class(bytes)];
+        sized[0].fetch_add(1, Relaxed);
+        sized[1].fetch_add(bytes, Relaxed);
+        MADE[self.kind].fetch_add(1, Relaxed);
+        let made = OnceLock::new();
+        let _ = made.set(Some((texture, bytes)));
+        Arc::new(Hosted {
+            desc: self.desc,
+            title: self.title,
+            made,
+            kind: self.kind,
+            ready: AtomicBool::new(false),
+            sent: AtomicU64::new(0),
+            queued: Default::default(),
+            left: AtomicBool::new(false),
+            entries: Default::default(),
+            rest: self.rest,
+            viewed: Mutex::new(Vec::new()),
+            first_view: OnceLock::new(),
+            heap: AtomicU64::new(heap),
+            #[cfg(feature = "diagnostics")]
+            present: std::sync::atomic::AtomicU32::new(self.present.load(Relaxed)),
+        })
+    }
+
+    /// The heap of the layer's pools its texture lies in; 0: none.
+    pub(crate) fn heap(&self) -> u64 {
+        self.heap.load(Relaxed)
+    }
+
+    /// Its first drain's copy is behind every list: what is in it now is
+    /// on the card for any copy out of it.
+    pub(crate) fn settled(&self) -> bool {
+        self.copied_before_any_reader() && self.queued.load(Relaxed) == 0
     }
 
     /// The state each drain leaves it in ([`Hosted::rest`]).
@@ -613,6 +677,7 @@ impl Hosted {
                 sized[1].fetch_add(bytes, Relaxed);
                 MADE[self.kind].fetch_add(1, Relaxed);
                 MADE_BY[by as usize].fetch_add(1, Relaxed);
+                self.heap.store(crate::texheap::heap_of(&texture).unwrap_or(0), Relaxed);
                 Some((texture, bytes))
             })
             .as_ref()

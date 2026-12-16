@@ -226,9 +226,9 @@
 //! store; levels detiled again that differ from what filled the found
 //! texture (`LARP_KEPT_CHECK`); no budget reported for the card.
 
-use std::collections::{BTreeMap, BTreeSet, HashMap, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock, mpsc};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -1737,10 +1737,36 @@ impl Store {
         }
     }
 
+    /// The kept textures `which` picks leave the store (counted, as
+    /// [`Store::drop_oldest`]'s): how many. (`maintenance`: the kept
+    /// textures of sparse heaps.)
+    fn drop_where(&mut self, frame: u64, which: impl Fn(&Stored) -> bool) -> u64 {
+        let picked: Vec<u64> = self
+            .kept
+            .iter()
+            .filter(|(_, name)| self.by_name.get(name).is_some_and(&which))
+            .map(|(&since, _)| since)
+            .collect();
+        let mut dropped = 0;
+        for since in picked {
+            if let Some(name) = self.kept.remove(&since) {
+                self.drop_named(frame, name);
+                dropped += 1;
+            }
+        }
+        dropped
+    }
+
     /// The least recently kept texture leaves the store (counted): its
     /// bytes, none with nothing kept.
     fn drop_oldest(&mut self, frame: u64) -> Option<u64> {
         let (_, name) = self.kept.pop_first()?;
+        self.drop_named(frame, name)
+    }
+
+    /// Kept texture `name`, out of [`Store::kept`] already, leaves the store
+    /// (counted): its bytes.
+    fn drop_named(&mut self, frame: u64, name: Name) -> Option<u64> {
         let s = self.by_name.remove(&name)?;
         self.kept_bytes = self.kept_bytes.saturating_sub(s.bytes);
         self.going.push_back((crate::host::started(), frame, s.bytes));
@@ -1830,7 +1856,217 @@ pub(crate) fn submission() {
     if SUBMISSION_TRIMMED.load(Relaxed) <= crate::frame::current() {
         trim_store_for_submission(&MIPS, &SUBMISSION_TRIMMED, crate::frame::current, Store::trim);
     }
+    // After the trim, with no store lock held: the compaction's placed
+    // destinations are published here, so the copy and the exchange leave in
+    // the send this submission's drain takes (`Host::mips_send`).
+    maintenance::submit(crate::frame::current());
 }
+
+// Background compaction of the texture heaps (VODKA #947, LarpCity #5698):
+// a heap of the placed textures that is mostly empty gives its textures to
+// fuller heaps, so the allocator can give the heap back. It runs only under
+// VRAM pressure (or `LARP_COMPACT_TEXTURES=always`); with room it does
+// nothing. `maintenance` has the placing and the publishing.
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+enum Given {
+    Queued,
+    Full,
+    Stopped,
+}
+
+struct Ahead<T> {
+    to: mpsc::SyncSender<T>,
+    name: &'static str,
+    stop_said: std::sync::atomic::AtomicBool,
+}
+
+impl<T: Send + 'static> Ahead<T> {
+    fn start(name: &'static str, most: usize, work: impl Fn(T) + Send + 'static) -> Option<Ahead<T>> {
+        let (to, from) = mpsc::sync_channel::<T>(most);
+        let run = move || {
+            larp_tracy::thread_name(name);
+            let mut panics = 0u64;
+            while let Ok(thing) = from.recv() {
+                if std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| work(thing))).is_err() {
+                    panics += 1;
+                    if panics == 1 {
+                        tracing::error!("{name}: its work panicked; it goes on with the next (said once; counted)");
+                    }
+                }
+            }
+        };
+        match std::thread::Builder::new().name(name.into()).spawn(run) {
+            Ok(_) => Some(Ahead { to, name, stop_said: Default::default() }),
+            Err(e) => {
+                tracing::warn!(error = %e, "{name}: no thread of its own: its work is left undone");
+                None
+            }
+        }
+    }
+
+    fn give(&self, thing: T) -> Given {
+        match self.to.try_send(thing) {
+            Ok(()) => Given::Queued,
+            Err(mpsc::TrySendError::Full(_)) => Given::Full,
+            Err(mpsc::TrySendError::Disconnected(_)) => {
+                if !self.stop_said.swap(true, Relaxed) {
+                    let name = self.name;
+                    tracing::error!("{name}: its thread stopped: its work is left undone from here on (said once)");
+                }
+                Given::Stopped
+            }
+        }
+    }
+}
+
+/// The most bytes and textures moved at one look under VRAM pressure.
+const COMPACT_MOST_BYTES: u64 = 32 << 20;
+const COMPACT_MOST_TEXTURES: usize = 48;
+/// Smaller preventive work slices when VRAM is healthy (under target, level 0),
+/// keeping per-frame copy & descriptor-remake bursts off the frame-time tail.
+const COMPACT_CALM_BYTES: u64 = 8 << 20;
+const COMPACT_CALM_TEXTURES: usize = 12;
+/// Sparse heaps per allocator page, and what a heap holds at most to be one
+/// (thousandths of its size).
+const COMPACT_HEAPS: usize = 64;
+const SPARSE_MILLI: u64 = 500;
+/// Relocations refused in a look before it ends (no room in fuller heaps).
+const COMPACT_MOST_REFUSED: u32 = 4;
+
+/// Since the start: textures moved and their bytes, kept ones dropped from
+/// sparse heaps, moves refused.
+static COMPACTED: [AtomicU64; 4] = [const { AtomicU64::new(0) }; 4];
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum CompactionMode {
+    Off,
+    UnderPressure,
+    Always,
+    Worker,
+}
+
+fn compaction_mode(value: Option<&str>) -> CompactionMode {
+    match value.map(str::trim) {
+        Some("0") => CompactionMode::Off,
+        Some(v) if v.eq_ignore_ascii_case("off") => CompactionMode::Off,
+        Some("1") => CompactionMode::UnderPressure,
+        Some(v) if v.eq_ignore_ascii_case("sync") => CompactionMode::UnderPressure,
+        Some(v) if v.eq_ignore_ascii_case("always") => CompactionMode::Always,
+        Some(v) if v.eq_ignore_ascii_case("worker") => CompactionMode::Worker,
+        _ => CompactionMode::Worker,
+    }
+}
+
+/// The subresources of a texture of `desc` with one plane; none for a format
+/// of several planes (depth with stencil, video).
+fn single_plane_subresources(desc: &D3D12_RESOURCE_DESC) -> Option<u32> {
+    use windows::Win32::Graphics::Dxgi::Common::*;
+    const PLANES: [DXGI_FORMAT; 13] = [
+        DXGI_FORMAT_R32G8X24_TYPELESS,
+        DXGI_FORMAT_D32_FLOAT_S8X24_UINT,
+        DXGI_FORMAT_R32_FLOAT_X8X24_TYPELESS,
+        DXGI_FORMAT_X32_TYPELESS_G8X24_UINT,
+        DXGI_FORMAT_R24G8_TYPELESS,
+        DXGI_FORMAT_D24_UNORM_S8_UINT,
+        DXGI_FORMAT_R24_UNORM_X8_TYPELESS,
+        DXGI_FORMAT_X24_TYPELESS_G8_UINT,
+        DXGI_FORMAT_NV12,
+        DXGI_FORMAT_P010,
+        DXGI_FORMAT_P016,
+        DXGI_FORMAT_420_OPAQUE,
+        DXGI_FORMAT_NV11,
+    ];
+    if PLANES.contains(&desc.Format) || desc.SampleDesc.Count != 1 {
+        return None;
+    }
+    let slices = if desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE3D { 1 } else { u32::from(desc.DepthOrArraySize) };
+    Some(u32::from(desc.MipLevels) * slices)
+}
+
+fn current_compaction_mode() -> CompactionMode {
+    static MODE: OnceLock<CompactionMode> = OnceLock::new();
+    *MODE.get_or_init(|| compaction_mode(std::env::var("LARP_COMPACT_TEXTURES").ok().as_deref()))
+}
+
+// Same-thread supplements to texheap::sparse and texheap::relocate.
+// Read immediately after the respective synchronous call. The shim
+// returns owned values only, never pointers into its heap table.
+unsafe extern "C" {
+    fn larp_d3d12ma_sparse_stats(pooled: *mut u64, taken: *mut u64, page: *mut u64, revisions: *mut u64, count: u64) -> i32;
+    #[cfg(test)]
+    fn larp_d3d12ma_sparse_page(scan: u64, count: u64, cap: u64) -> u64;
+    fn larp_d3d12ma_last_refusal() -> u32;
+}
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+struct Pressure {
+    level: u32,
+    over_target: bool,
+    at_budget: bool,
+}
+
+struct SparseHeaps {
+    ids: Vec<u64>,
+    page: usize,
+    // Indexed by candidate rank. Changes whenever a piece in that
+    // candidate's pool is allocated, moved or actually returned.
+    revisions: [u64; COMPACT_HEAPS],
+    pressure: Pressure,
+}
+
+fn movable_pools(pooled: u64, taken: u64, block: u64, destination_free: u64, over: bool) -> bool {
+    destination_free != 0 && crate::texheap::compaction_wanted(pooled, taken, block, over)
+}
+
+/// Heap statistics take allocator locks. Check pressure first and sample
+/// fragmentation without holding up streaming workers on the handles lock.
+fn sparse_heaps() -> Option<SparseHeaps> {
+    let always = match current_compaction_mode() {
+        CompactionMode::Off => return None,
+        CompactionMode::UnderPressure | CompactionMode::Worker => false,
+        CompactionMode::Always => true,
+    };
+    let figures = crate::cardmem::figures().map(|f| (f, crate::cardmem::compaction_threshold(f)));
+    let card_over = compaction_pressure(figures, always)?;
+    let (ids, free) = crate::texheap::sparse(SPARSE_MILLI, COMPACT_HEAPS)?;
+    if ids.is_empty() || free == 0 {
+        return None;
+    }
+    let (mut pooled, mut taken, mut page) = (0, 0, 0);
+    let mut revisions = [0; COMPACT_HEAPS];
+    // SAFETY: sparse returns at most COMPACT_HEAPS ids. The shim checks
+    // its own capacity before copying one revision per returned id.
+    let ok = unsafe { larp_d3d12ma_sparse_stats(&mut pooled, &mut taken, &mut page, revisions.as_mut_ptr(), ids.len() as u64) };
+    if ok == 0 || !movable_pools(pooled, taken, crate::texheap::block(), free, card_over) {
+        return None;
+    }
+    let pressure = Pressure {
+        level: crate::cardmem::pressure_level(),
+        over_target: card_over,
+        at_budget: figures.is_some_and(|(f, _)| f.budget != 0 && f.used >= f.budget),
+    };
+    Some(SparseHeaps { ids, page: page as usize, revisions, pressure })
+}
+
+/// Arkenoz's VODKA #1008 moves the scan earlier. Only crossing the actual
+/// target relaxes the allocator's fragmentation requirement.
+fn compaction_pressure(figures: Option<(crate::cardmem::Figures, u64)>, always: bool) -> Option<bool> {
+    match figures {
+        Some((f, threshold)) if f.budget != 0 && (always || f.used > threshold) => Some(f.used > f.target()),
+        _ if always => Some(false),
+        _ => None,
+    }
+}
+
+/// The compaction since the start (the budget's line, `crate::cardmem`):
+/// textures moved, their bytes, kept textures dropped from sparse heaps,
+/// moves refused for room.
+pub(crate) fn compacted() -> [u64; 4] {
+    std::array::from_fn(|i| COMPACTED[i].load(Relaxed))
+}
+
+mod maintenance;
 
 fn trim_store_for_submission(
     mips: &Mutex<Option<Mips>>,
@@ -2916,5 +3152,95 @@ pub(crate) fn line(frames: f64) {
         let all: Vec<String> =
             wrong.iter().zip(PREMISE_NAMES).filter(|(n, _)| **n > 0).map(|(n, name)| format!("{name} {n}")).collect();
         tracing::warn!("mip handles: premises found wrong since the start (each said once): {}", all.join("; "));
+    }
+}
+
+#[cfg(test)]
+mod compaction_tests {
+    use super::{CompactionMode, compaction_mode, compaction_pressure, single_plane_subresources};
+    use crate::cardmem::{Figures, compaction_threshold_for};
+    use windows::Win32::Graphics::Direct3D12::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    #[test]
+    fn heap_scans_require_pressure_or_an_explicit_override() {
+        assert_eq!(compaction_mode(None), CompactionMode::Worker);
+        for value in [" WoRkEr ", "unknown"] {
+            assert_eq!(compaction_mode(Some(value)), CompactionMode::Worker);
+        }
+        for value in ["1", " SyNc "] {
+            assert_eq!(compaction_mode(Some(value)), CompactionMode::UnderPressure);
+        }
+        assert_eq!(compaction_mode(Some("0")), CompactionMode::Off);
+        assert_eq!(compaction_mode(Some(" Off ")), CompactionMode::Off);
+        assert_eq!(compaction_mode(Some(" Always ")), CompactionMode::Always);
+        assert_eq!(compaction_pressure(None, false), None);
+        assert_eq!(compaction_pressure(None, true), Some(false));
+        let invalid = Figures { budget: 0, system: 0, used: 4 << 30 };
+        assert_eq!(compaction_pressure(Some((invalid, 0)), false), None);
+        assert_eq!(compaction_pressure(Some((invalid, 0)), true), Some(false));
+        let f = Figures { budget: 16 << 30, system: 16 << 30, used: 8 << 30 };
+        let threshold = compaction_threshold_for(f, false);
+        // A card with room: dormant (zero overhead), unless forced.
+        assert_eq!(compaction_pressure(Some((f, threshold)), false), None);
+        assert_eq!(compaction_pressure(Some((f, threshold)), true), Some(false));
+        let busy = Figures { used: 13 << 30, ..f };
+        assert_eq!(compaction_pressure(Some((busy, threshold)), false), Some(false));
+    }
+
+    #[test]
+    fn compaction_needs_both_movable_slack_and_compatible_destinations() {
+        use super::movable_pools;
+        const B: u64 = 32 << 20;
+        assert!(!movable_pools(8 * B, 4 * B, B, 0, true));
+        assert!(!movable_pools(8 * B, 6 * B, B, B, true));
+        assert!(!movable_pools(40 * B, 37 * B, B, B, false));
+        assert!(movable_pools(40 * B, 37 * B, B, B, true));
+        assert!(movable_pools(8 * B, 4 * B, B, B, false));
+    }
+
+    #[test]
+    fn compaction_wakes_past_the_placement_cap_but_still_requires_fragmentation() {
+        const B: u64 = 32 << 20;
+        let budget = 71 * (1 << 30) / 10;
+        let f = Figures { budget, system: budget, used: 0 };
+        let scan = |used, upscaler| {
+            compaction_pressure(Some((Figures { used, ..f }, compaction_threshold_for(f, upscaler))), false)
+        };
+        for upscaler in [false, true] {
+            let cap = compaction_threshold_for(f, upscaler);
+            assert_eq!(scan(cap, upscaler), None);
+            let over = scan(cap + 1, upscaler).unwrap();
+            assert!(!over);
+            assert!(!crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+            assert!(crate::texheap::compaction_wanted(40 * B, 30 * B, B, over));
+        }
+        assert_eq!(scan(compaction_threshold_for(f, true) + 1, false), None);
+        assert_eq!(scan(f.target(), false), Some(false));
+        let over = scan(f.target() + 1, false).unwrap();
+        assert!(over);
+        assert!(crate::texheap::compaction_wanted(40 * B, 37 * B, B, over));
+    }
+
+    #[test]
+    fn only_single_plane_single_sample_textures_are_moved() {
+        let desc = |format, samples, dimension, depth, mips| D3D12_RESOURCE_DESC {
+            Dimension: dimension,
+            Format: format,
+            DepthOrArraySize: depth,
+            MipLevels: mips,
+            SampleDesc: DXGI_SAMPLE_DESC { Count: samples, Quality: 0 },
+            ..Default::default()
+        };
+        let flat = D3D12_RESOURCE_DIMENSION_TEXTURE2D;
+        assert_eq!(single_plane_subresources(&desc(DXGI_FORMAT_BC7_UNORM, 1, flat, 6, 5)), Some(30));
+        assert_eq!(
+            single_plane_subresources(&desc(DXGI_FORMAT_BC7_UNORM, 1, D3D12_RESOURCE_DIMENSION_TEXTURE3D, 64, 5)),
+            Some(5)
+        );
+        assert_eq!(single_plane_subresources(&desc(DXGI_FORMAT_BC7_UNORM, 4, flat, 1, 1)), None);
+        for format in [DXGI_FORMAT_D24_UNORM_S8_UINT, DXGI_FORMAT_D32_FLOAT_S8X24_UINT, DXGI_FORMAT_NV12, DXGI_FORMAT_P010] {
+            assert_eq!(single_plane_subresources(&desc(format, 1, flat, 1, 1)), None);
+        }
     }
 }

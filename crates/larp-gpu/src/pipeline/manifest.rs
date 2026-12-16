@@ -80,6 +80,11 @@ const RUNTIME_ONLY: &[&str] = &[
     // Which layout a texture the title's shaders read is kept in on the host: no
     // pipeline's description or translation follows from it.
     "LARP_KEEP_SRV_LAYOUT",
+    // Background compaction of the placed textures' heaps and the allocator's
+    // narrowed heap search: where a texture sits in the card's memory, never
+    // a pipeline's description.
+    "LARP_COMPACT_TEXTURES",
+    "LARP_TEXHEAP_FAST_SEARCH",
     // Intel XeSS frame generation: a swap chain made at the window's creation, no pipeline's description.
     "LARP_XESS_FG",
     // NVIDIA's shader-cache views trimmed from the working set by a background worker: no pipeline follows.
@@ -878,6 +883,9 @@ mod tests {
             ("LARP_OPT_RECORD_PRIORITY", "0"),
             ("LARP_ALIAS_SHARE", "0"),
             ("LARP_ALIAS_SHARE", "1"),
+            ("LARP_COMPACT_TEXTURES", "off"),
+            ("LARP_COMPACT_TEXTURES", "always"),
+            ("LARP_TEXHEAP_FAST_SEARCH", "0"),
         ] {
             let mut recording = base.clone();
             recording.env.extend(blob_env([(OsString::from(key), OsString::from(value))].into_iter()));
@@ -966,6 +974,8 @@ mod tests {
             ("LARP_SWEEP_SETTLE", "1"),
             ("LARP_INLINE_SMALL_COPIES", "1"),
             ("LARP_KEEP_SRV_LAYOUT", "1"),
+            ("LARP_COMPACT_TEXTURES", "sync"),
+            ("LARP_TEXHEAP_FAST_SEARCH", "0"),
             ("LARP_XESS_FG", "2"),
             ("LARP_DRIVER_CACHE_TRIM", "report"),
             ("LARP_UMA_SINGLE_COPY", "1"),

@@ -478,6 +478,38 @@ pub(crate) fn may_place(bytes: u64) -> bool {
     may
 }
 
+/// What the copies leave on a card under [`SHARE_UNDER`] for frame
+/// generation, past the fifth: its own targets and input copies, and what
+/// the runtimes make for themselves, which no pool names. An estimate, not
+/// a measurement.
+const UPSCALER_ROOM: u64 = 512 << 20;
+
+/// The use the copies placed on the card may bring the card's to: four
+/// fifths of the budget, less [`UPSCALER_ROOM`] on a card under
+/// [`SHARE_UNDER`] with frame generation on. [`may_place`] keeps to four
+/// fifths; this is where [`compaction_threshold`] starts looking.
+fn placement_cap(budget: u64, upscaler: bool) -> u64 {
+    let cap = budget / 10 * 8;
+    if upscaler && budget < SHARE_UNDER { cap.saturating_sub(UPSCALER_ROOM) } else { cap }
+}
+
+/// Whether a frame generator (DLSS or XeSS) is on, so takes card memory of
+/// its own ([`placement_cap`]). The layer has no Ray Reconstruction path.
+fn upscaler_on() -> bool {
+    crate::dlssfg::generated_each() > 0 || crate::xefg::on()
+}
+
+/// Start checking for stranded texture memory (`crate::mips`
+/// `maintenance`) once sampled use passes the copy placement cap, or sooner
+/// if the card is within 256 MiB of its target.
+pub(crate) fn compaction_threshold(f: Figures) -> u64 {
+    compaction_threshold_for(f, upscaler_on())
+}
+
+pub(crate) fn compaction_threshold_for(f: Figures, upscaler: bool) -> u64 {
+    f.target().saturating_sub(256 << 20).min(placement_cap(f.budget, upscaler))
+}
+
 /// Whether the host copies of the title's alias pool share memory as the
 /// title's resources share pages (`crate::poolheap`): on a UMA host (its
 /// card memory is the system's) and on a card whose budget is under
@@ -693,10 +725,14 @@ pub(crate) fn line(a: &crate::hostmem::Account, kept: u64) -> String {
     by[Class::Required as usize] += f.used.saturating_sub(named);
     let classes = CLASSES.iter().map(|&(class, name)| format!("{name} {}", mb(by[class as usize]))).collect::<Vec<_>>().join(", ");
     let heaps = crate::texheap::blocks().map_or(String::new(), |[blocks, pooled, all]| {
+        let [moved, moved_bytes, dropped, no_room] = crate::mips::compacted();
         format!(
-            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture",
+            "; the streamed textures' heaps: {blocks} of {} MB, {} MB in heaps of one texture; compacted since the \
+             start: {moved} textures moved ({} MB), {dropped} kept ones dropped from sparse heaps, {no_room} moves \
+             with no room",
             mb(crate::texheap::block()),
-            mb(all.saturating_sub(pooled))
+            mb(all.saturating_sub(pooled)),
+            mb(moved_bytes)
         )
     });
     format!(
@@ -726,6 +762,26 @@ mod tests {
     use std::ffi::OsStr;
 
     use super::*;
+
+    #[test]
+    fn compaction_threshold_aligns_with_placement_cap() {
+        const GIB: u64 = 1 << 30;
+        let card = |budget| Figures { budget, system: budget, used: 0 };
+        let f = card(7 * GIB);
+        let plain = compaction_threshold_for(f, false);
+        assert_eq!(plain, placement_cap(f.budget, false));
+        assert!(plain < f.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(f, true), plain - UPSCALER_ROOM);
+        // A card with room is not asked for the upscaler's share.
+        for budget in [SHARE_UNDER, 16 * GIB] {
+            assert_eq!(placement_cap(budget, true), budget / 10 * 8);
+            assert_eq!(compaction_threshold_for(card(budget), true), placement_cap(budget, false));
+        }
+        // On a small budget the existing target margin can be tighter.
+        let tiny = card(2 * GIB);
+        assert_eq!(compaction_threshold_for(tiny, false), tiny.target() - (256 << 20));
+        assert_eq!(compaction_threshold_for(card(256 << 20), false), 0);
+    }
 
     #[test]
     fn copies_are_packed_only_on_an_amd_card_short_of_memory() {
