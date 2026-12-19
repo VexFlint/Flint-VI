@@ -253,6 +253,9 @@ jobs:
       # lib tests, so larp-gpu's integration tests never ran on Windows).
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
+        # Use Windows PowerShell 5.1 (not pwsh 7) so PSModulePath is not
+        # polluted when v072_cache_compat spawns powershell.exe for Get-FileHash.
+        shell: powershell
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}

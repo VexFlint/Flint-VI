@@ -53,6 +53,9 @@ jobs:
       # dlss::nr::runtime tests refuse as a redirect; runner.temp has none.
       # (The `runner` context is not available in job-level `env:`.)
       - name: Run workspace unit tests
+        # Use Windows PowerShell 5.1 (not pwsh 7) so PSModulePath is not
+        # polluted when v072_cache_compat spawns powershell.exe for Get-FileHash.
+        shell: powershell
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
