@@ -19,24 +19,17 @@ echo ====================================================================
 echo  STEP 2: Set NVIDIA Driver Shader Heap for flint-vi.exe (prevents 0x887A0005)
 echo ====================================================================
 echo.
-echo  Choose your GPU VRAM size:
-echo    [1] 2048 MiB - 12 GB+ VRAM (RTX 3060 12GB, 4070/4080/4090, 5070/5080/5090)
-echo    [2] 1024 MiB -  8-10 GB VRAM (RTX 3070, 3080 10GB, 4060/4060 Ti 8GB)
-echo.
-choice /c 12 /n /m "Press 1 or 2: "
-if errorlevel 2 (
-    set "HEAP_MB=1024"
-) else (
-    set "HEAP_MB=2048"
-)
-
-echo.
-echo Applying NVIDIA profile (%HEAP_MB% MiB) to "%LARP_ROOT%\bin\flint-vi.exe"...
-"%LARP_ROOT%\bin\flint-vi.exe" nv-profile --mb %HEAP_MB%
-echo.
-echo Verifying current status:
+echo Applying NVIDIA driver shader heap profile to "%LARP_ROOT%\bin\flint-vi.exe"...
 "%LARP_ROOT%\bin\flint-vi.exe" nv-profile
+set "NV_EXIT=%errorlevel%"
 echo.
-echo Done! Now launch one of the Play .bat files normally (NOT as administrator).
+if "%NV_EXIT%"=="0" (
+    echo Done! Now launch one of the Play .bat files normally ^(NOT as administrator^).
+) else if "%NV_EXIT%"=="3" (
+    echo No NVIDIA driver settings were found on this machine ^(non-NVIDIA GPU or missing driver^).
+) else (
+    echo ERROR: flint-vi.exe nv-profile exited with code %NV_EXIT%.
+)
 echo.
 pause
+exit /b %NV_EXIT%

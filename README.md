@@ -122,7 +122,7 @@ Everything else comes from upstream `larp`, merged regularly.
 | Low detail and slow streaming right after a crash | Flint-VI starts in **safe mode** after a run that did not exit cleanly (lower memory budgets, no frame generation). Close the game normally once and start it again. |
 | Textures or models arrive late | Keep the game on an internal SSD; USB drives stream too slowly. |
 | Laptop or PC with integrated graphics | In **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe` and set it to **High performance**. |
-| NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile --mb 2048` (`--mb 1024` on 8-10 GB cards). |
+| NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile` (sets the NVIDIA driver shader heap automatically). |
 
 Upstream's guides cover more cases: [troubleshooting and crash offsets](docs/troubleshooting-and-crashes.md), [setup and save migration](docs/setup-and-quickstart.md), [controls and input](docs/controls-and-input.md), [frame generation](docs/frame-generation.md), [FAQ](docs/faq.md) and every [`LARP_*` variable](docs/environment-variables.md). They were written for upstream's package: read `Larp\` as the Flint-VI folder and `larp.exe` as `flint-vi.exe`.
 
