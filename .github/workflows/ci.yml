@@ -139,10 +139,31 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      # Fast path: a PR that touches nothing the Linux scripts or their tests
+      # depend on skips shellcheck and the (slow) script tests. Pushes and the
+      # merge queue always run them.
+      - name: Detect Linux-script changes (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "linux_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          if git diff --name-only "$BASE" "$HEAD" | grep -qE '^(linux/|\.github/workflows/ci\.yml$|apps/larp/src/main\.rs$|crates/larp-hle/src/settings\.rs$)'; then
+            echo "linux_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Linux-script changes in this PR - skipping shellcheck and linux/tests."
+            echo "linux_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install shellcheck
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           curl -fsSL -o shellcheck.tar.xz \
             "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
@@ -152,13 +173,13 @@ jobs:
           echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
 
       - name: Shellcheck the Linux scripts
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           shellcheck --version
           shellcheck -s bash linux/*.sh linux/tests/*.sh
 
       - name: Run linux/tests
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           status=0
           for t in linux/tests/*.sh; do
@@ -181,6 +202,13 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The workspace release profile is fat LTO + 1 codegen unit (release.yml
+      # keeps it). CI only needs a binary that builds and starts, so it is
+      # linked with thin LTO and 16 codegen units here.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -252,6 +280,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # cargo-xwin downloads Microsoft's CRT and Windows SDK, and using it
       # accepts Microsoft's license: https://go.microsoft.com/fwlink/?LinkId=2086102
       # The project accepts it here, on purpose; the build refuses to start
@@ -294,6 +324,29 @@ jobs:
           else
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # The prefix lives at a stable path so a cached copy can be restored. The
+      # Wine variables are exported here, before the restore/create steps, so a
+      # cache hit still sees them in every later step.
+      - name: Export the Wine environment
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          {
+            echo "WINEPREFIX=$HOME/.wine-flint-ci"
+            echo "WINEDEBUG=-all"
+            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
+          } >> "$GITHUB_ENV"
+
+      # The initialized prefix with vkd3d-proton already installed. The key
+      # names the Wine package and the vkd3d-proton release and checksum, so a
+      # new version of either builds a fresh prefix.
+      - name: Restore the initialized Wine prefix
+        id: wineprefix-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.wine-flint-ci
+          key: wineprefix-${{ env.WINE_DEB }}-${{ env.VKD3D_PROTON_VERSION }}-${{ env.VKD3D_PROTON_SHA256 }}
 
       - name: Restore the Wine package
         id: wine-cache
@@ -401,21 +454,17 @@ jobs:
             exit 1
           fi
 
-      - name: Create a Wine prefix for this job
-        if: steps.filter.outputs.code_changed == 'true'
+      - name: Create a Wine prefix
+        if: steps.filter.outputs.code_changed == 'true' && steps.wineprefix-cache.outputs.cache-hit != 'true'
         run: |
-          {
-            echo "WINEPREFIX=$RUNNER_TEMP/wineprefix"
-            echo "WINEDEBUG=-all"
-            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
-          } >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+          wineboot --init
+          wineserver -w
 
       # D3D12 for the tests that need a device: vkd3d-proton's d3d12 and
       # d3d12core in the prefix (chosen over Wine's own in the test step), on
       # Mesa's software Vulkan driver, lavapipe: no GPU needed.
       - name: Install vkd3d-proton into the Wine prefix
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.wineprefix-cache.outputs.cache-hit != 'true'
         run: |
           v="$VKD3D_PROTON_VERSION"
           curl -fsSL -o vkd3d-proton.tar.zst \

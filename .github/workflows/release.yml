@@ -16,18 +16,55 @@ on:
         default: true
         type: boolean
 
+# One release run per ref at a time; a running release is never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Read-only by default. Only the final publish job may write (create the release).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Build & Publish Release
+  # Runs beside `build` (no `needs:`): the tests use the dev profile, the build
+  # uses the release profile, so the two compile different artifacts anyway.
+  # `publish` waits for both.
+  test:
+    name: Workspace unit tests
     runs-on: windows-latest
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      - name: Run workspace unit tests
+        run: cargo test --workspace --locked
+
+  build:
+    name: Build & stage release packages
+    runs-on: windows-latest
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ steps.tag.outputs.name }}
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
       - name: Determine release tag
         id: tag
@@ -39,17 +76,13 @@ jobs:
             echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
           fi
 
-      - name: Install Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # 1.98.1
-        with:
-          toolchain: 1.98.1
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace --locked
-
+      # The workspace release profile (lto = "fat", codegen-units = 1) applies here.
       - name: Build release binary and replacement shaders
         run: cargo build --release --locked -p larp
 
@@ -195,6 +228,8 @@ jobs:
             sha256sum "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-windows.zip" > SHA256SUMS.txt
           )
 
+      # Zips are already compressed: store them as they are. The staged copy
+      # lives one day (publish consumes it); a test build keeps it a week.
       - name: Upload test packages (no release)
         if: github.event_name == 'workflow_dispatch' && !inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
@@ -203,16 +238,51 @@ jobs:
           path: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload staged packages for the publish job
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Flint-VI-${{ steps.tag.outputs.name }}-staged
+          path: |
+            dist/Flint-VI-*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [test, build]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the staged packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Flint-VI-${{ needs.build.outputs.tag }}-staged
+          path: dist
+
+      - name: Verify the packages against SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: github.event_name != 'workflow_dispatch' || inputs.publish
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: Flint-VI ${{ steps.tag.outputs.name }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Flint-VI ${{ needs.build.outputs.tag }}
           generate_release_notes: true
           # A tag with -rc is a test build: published as a pre-release, not as Latest.
-          prerelease: ${{ contains(steps.tag.outputs.name, '-rc') }}
+          prerelease: ${{ contains(needs.build.outputs.tag, '-rc') }}
           files: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
