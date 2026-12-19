@@ -13,11 +13,11 @@ DRY_RUN=0
 RUN_SETUP=0
 NO_TAIL=0
 PRINT_ENV=0
-ZIP_LOGS=0
 PROFILE="release"
 GAME_ARG=""
 PASS_ARGS=()
 LIGHT=0
+FOURGB=0
 
 usage() {
   cat <<'EOF'
@@ -27,7 +27,6 @@ Launch an Xbox Series title via larp.exe inside Proton (umu-run).
 
 Options:
   --dry-run                Prepare without passing --execute to larp.exe
-  --zip-logs               Collect logs from the configured Linux run without starting a game
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
@@ -38,6 +37,9 @@ Options:
                            Series S (native low profile) + 1080p, plus editable
                            F10 defaults (textures 1 level down, 30 fps).
                            Upscaler mode stays free in F10.
+  --4gb, --4GB             4 GB laptop GPUs (RTX 3050 4 GB): light mode at 720p with
+                           the smallest card heap (LARP_CARD_HEAP_MB=32).
+                           Upscaler and frame generation stay free in F10.
   --no-tail                Do not stream play.log to stdout while running
   --print-env              Print resolved environment and command, then exit
   -h, --help               Show this help message
@@ -72,10 +74,6 @@ larp_detect_display_res() {
 ORIG_ARGS=("$@")
 while [[ $# -gt 0 ]]; do
   case "$1" in
-    --zip-logs)
-      ZIP_LOGS=1
-      shift
-      ;;
     --dry-run)
       DRY_RUN=1
       shift
@@ -116,6 +114,11 @@ while [[ $# -gt 0 ]]; do
       LIGHT=1
       shift
       ;;
+    --4gb|--4GB)
+      LIGHT=1
+      FOURGB=1
+      shift
+      ;;
     --no-tail)
       NO_TAIL=1
       shift
@@ -153,8 +156,14 @@ done
 # LARP_LIGHT_MODE=1 soft defaults inside larp so textures, 30 fps cap, and
 # lighter RT/shadow/volumetric/LOD knobs stay editable in F10 (upscaler mode
 # stays completely free in F10).
+# --4gb is light mode for 4 GB laptop GPUs: 720p and the smallest card heap
+# (LARP_CARD_HEAP_MB=32), each only where nothing else set it.
 if [[ "$LIGHT" -eq 1 ]]; then
   export LARP_LIGHT_MODE="${LARP_LIGHT_MODE:-1}"
+  if [[ "$FOURGB" -eq 1 ]]; then
+    export LARP_RESOLUTION="${LARP_RESOLUTION:-1280x720}"
+    export LARP_CARD_HEAP_MB="${LARP_CARD_HEAP_MB:-32}"
+  fi
   export LARP_RESOLUTION="${LARP_RESOLUTION:-1920x1080}"
   if [[ " ${PASS_ARGS[*]} " != *" --console "* ]]; then
     PASS_ARGS+=("--console" "series-s")
@@ -169,12 +178,7 @@ case "$PROFILE" in
     ;;
 esac
 
-if [[ "$ZIP_LOGS" -eq 1 && ( "$RUN_SETUP" -ne 0 || "$DRY_RUN" -ne 0 || "$PRINT_ENV" -ne 0 ) ]]; then
-  printf 'error: use --zip-logs separately from --setup, --dry-run or --print-env.\n' >&2
-  exit 1
-fi
-
-if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "$ZIP_LOGS" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
+if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
   && [[ "${LARP_RESOLUTION:-}" =~ ^([0-9]+)x([0-9]+)$ ]] \
   && command -v gamescope >/dev/null 2>&1; then
   TARGET_W="${BASH_REMATCH[1]}"
@@ -234,27 +238,6 @@ export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
-
-if [[ "$ZIP_LOGS" -eq 1 ]]; then
-  log_args=()
-  log_mount=()
-  if [[ -f "$LARP_LINUX_LOG" ]]; then
-    log_args=(--play-log "$(larp_to_wine_path "$LARP_LINUX_LOG")")
-    log_mount=("$LARP_LINUX_LOG")
-  else
-    printf 'warning: play log missing at %s; collecting remaining diagnostics.\n' "$LARP_LINUX_LOG" >&2
-  fi
-  data_mount="$(larp_wine_dir_on_host "$LARP_DATA_DIR" "$WINEPREFIX")"
-  # As in a normal launch, expose the cache so a pipeline directory named
-  # in settings.ini can be reached. The CLI selects its diagnostic text files.
-  cache_mount="$(larp_wine_dir_on_host "$LARP_CACHE_DIR" "$WINEPREFIX")"
-  pipeline_mount="$(larp_wine_dir_on_host "${LARP_PIPELINE_CACHE_DIR:-}" "$WINEPREFIX")"
-  PV_RW="$(larp_collect_pv_paths "$REPO_ROOT" "$LARP_LINUX_DATA" "$LARP_LINUX_CACHE" "$WINEPREFIX" "$data_mount" "$cache_mount" "$pipeline_mount" "${log_mount[@]}")"
-  if [[ -n "$PV_RW" ]]; then
-    export PRESSURE_VESSEL_FILESYSTEMS_RW="$PV_RW"
-  fi
-  exec umu-run "$LARP_EXE" zip-logs "${log_args[@]}"
-fi
 
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
 if [[ -z "$GAME_INPUT" ]]; then
@@ -353,7 +336,6 @@ fi
 # title's async compute off. Measured on Linux (RX 9070 XT, house deck, 3x60 s
 # each, 2026-12-11): 8 threads 28.7 FPS vs 5 threads (async on) 26.8 FPS.
 export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
-export LARP_DSTORAGE_STAGING_MB="${LARP_DSTORAGE_STAGING_MB:-512}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 export LARP_PIPELINE_WAIT_MS="${LARP_PIPELINE_WAIT_MS:-8}"
 
@@ -458,7 +440,9 @@ LARP_RESOLUTION:              ${LARP_RESOLUTION:-}
 LARP_TEXTURE_DETAIL:          ${LARP_TEXTURE_DETAIL:-}
 LARP_FRAME_RATE:              ${LARP_FRAME_RATE:-}
 LARP_LIGHT_MODE:              ${LARP_LIGHT_MODE:-}
+LARP_CARD_HEAP_MB:            ${LARP_CARD_HEAP_MB:-}
 Light mode:                   $LIGHT
+4 GB mode:                    $FOURGB
 larp args:                    ${PASS_ARGS[*]}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}

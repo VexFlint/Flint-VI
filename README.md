@@ -16,14 +16,15 @@ Get the latest build from the **[Releases page](https://github.com/VexFlint/Flin
 - **`Flint-VI-<version>-linux-proton.zip`**: the Linux / Proton package.
 - **`SHA256SUMS.txt`**: check the zip against it before extracting.
 
-## Two launch modes: Normal and Light
+## Launch modes: Normal, Light, and 4 GB
 
-Both Windows and Linux ship with the same two launch modes (installers offer desktop shortcuts for both):
+Both Windows and Linux ship with the same launch modes (installers offer desktop shortcuts for Normal and Light):
 
 | Mode | Who it's for | Windows | Linux | What it does |
 |---|---|---|---|---|
 | **Normal** | 12+ GB GPUs (default) | **Flint-VI** shortcut / `Play-Flint-VI.bat` | **Flint-VI** shortcut / `./linux/run.sh` | Uses your F10 console choice (Xbox Series X by default) and your own F10 settings. On Linux, pass `--hd`, `--2k`, or `--4k` for display-aware resolution/supersampling. |
 | **Light** | 6–8 GB GPUs, 6-core CPUs | **Flint-VI (Light)** shortcut / `Play-Flint-VI-Light.bat` | **Flint-VI (Light)** shortcut / `./linux/run.sh --light` (or `--leve`) | Pins **Xbox Series S** mode (the game's own native Lockhart low profile for shadows, RT, water, volumetrics, trees, and 0 HD vehicles) and **1080p** (unless overridden), plus **editable** F10 defaults: textures 1 level down and 30 fps cap. |
+| **4 GB** | 4 GB laptop GPUs (e.g. RTX 3050 4 GB) | `Play-Flint-VI-4GB.bat` | `./linux/run.sh --4gb` | Same as Light mode, at **720p** (`1280x720`) with the smallest card heap (`LARP_CARD_HEAP_MB=32`). Upscaler and frame generation stay free in F10. |
 
 - **Upscaler mode stays free in F10** in Light mode — pick Quality, Balanced, or Performance yourself.
 - Light defaults live in memory unless you edit a row in F10, so switching back to **Normal** keeps your normal `settings.ini` intact.
@@ -49,6 +50,7 @@ What the Windows package holds:
 | `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
 | `Play-Flint-VI.bat` | Starts the game in **Normal** mode; writes a log to `logs\` |
 | `Play-Flint-VI-Light.bat` | Starts the game in **Light** mode (Series S + 1080p + editable F10 light defaults) |
+| `Play-Flint-VI-4GB.bat` | Starts the game in **4 GB** mode (Series S + 720p + `LARP_CARD_HEAP_MB=32`) |
 | `Update-Flint-VI.bat` | Downloads and verifies the latest release in place while preserving saves, cache, and `game-dir.txt` |
 | `bin\flint-vi.exe` | Flint-VI itself |
 | `bin\shader-replace\` | Compiled replacement shaders |
@@ -84,6 +86,7 @@ From the extracted Linux package, or from a source checkout:
 ./linux/build.sh                                  # source checkout only
 ./linux/run.sh                                    # Normal mode (or --hd / --2k / --4k)
 ./linux/run.sh --light                            # Light mode (alias: --leve)
+./linux/run.sh --4gb                              # 4 GB GPU mode (720p + LARP_CARD_HEAP_MB=32)
 ./linux/update.sh                                 # update to the latest release in place (--check to check only)
 ```
 
@@ -125,13 +128,7 @@ Upstream's guides cover more cases: [troubleshooting and crash offsets](docs/tro
 
 ## Reporting bugs
 
-When the game closes with an error, `Play-Flint-VI.bat` zips the logs itself and names the zip. To make one by hand, from the Flint-VI folder:
-
-```powershell
-.\bin\flint-vi.exe zip-logs
-```
-
-On Linux, run `./linux/run.sh --zip-logs` from the package root. Check the zip for personal data before sharing it, then open an issue on **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)** with your GPU, driver version, CPU and RAM. For security issues, see **[SECURITY.md](SECURITY.md)**.
+When the game closes with an error, `Play-Flint-VI.bat` prints the path to the timestamped log file in `logs\`. On Linux, logs are written to `~/.local/share/larp/play.log` (and you can also run with `PROTON_LOG=1`). Check the log for personal data before sharing it, then open an issue on **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)** with your GPU, driver version, CPU and RAM. For security issues, see **[SECURITY.md](SECURITY.md)**.
 
 ## Building from source
 

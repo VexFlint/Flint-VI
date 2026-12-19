@@ -553,7 +553,7 @@ larp_no_first_frame_hint() {
     printf 'note: larp ended before its first frame under %s%s\n' "$name" "${ver:+ ($ver)}"
     printf '      (play.log: "stall: no frame begun ... (frame 1)", and no swap chain was made).\n'
     if larp_ge_proton_fixed "$name"; then
-      printf '      Please report it with the logs (larp.exe zip-logs) and a PROTON_LOG=1 run.\n'
+      printf '      Please report it with the logs (logs/ or play.log) and a PROTON_LOG=1 run.\n'
     else
       printf '      Seen with Proton Experimental experimental-11.0-20261123b, where GE-Proton 11-17\n'
       printf '      presents on the same machine (#4000). The cause is not known yet.\n'

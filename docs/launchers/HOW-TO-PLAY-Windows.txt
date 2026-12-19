@@ -25,6 +25,9 @@ Flint-VI ships none of the game's files.
      The upscaler mode stays free in F10 so you can pick Quality/Balanced/Performance.
      The game runs at about 20-30 fps on every card (the processor is the limit),
      so Light mostly saves video memory and keeps the frame rate steady.
+   - 4 GB laptop graphics card (such as RTX 3050 4 GB)? Run Play-Flint-VI-4GB.bat
+     from the extracted folder: same Light mode at 720p with the smallest
+     card heap (upscaler and frame generation stay free in F10).
 4. To update to a newer release later:
    - Double-click Update-Flint-VI.bat (while the game is closed).
    - It downloads and verifies the latest release while keeping your saves
@@ -34,8 +37,8 @@ Flint-VI ships none of the game's files.
      Install-Flint-VI.bat again and answer Y to "Create the Light shortcut too".
      Your saves and cache are not touched.
 
-On an error the console window shows the exit code and zips the logs.
-Send that zip (check it for personal data first) and your GPU model.
+On an error the console window shows the exit code and points to logs\.
+Attach the latest log file from logs\ (check it for personal data first) and your GPU model.
 
 Included in the package (official, signed files, unchanged):
 - bin\D3D12: Microsoft DirectX 12 Agility SDK 1.620.2 (license in bin\D3D12\LICENSE.txt)

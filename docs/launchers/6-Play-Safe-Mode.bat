@@ -75,7 +75,7 @@ if not "%RC%"=="0" (
     echo Logs are in: %LARP_ROOT%\logs
     echo Report the first SAFE MODE lines and the crash address from:
     echo   %LARP_DATA_DIR%\7952987A\crashes.log
-    echo or run: bin\flint-vi.exe zip-logs
+    echo Attach the latest log file from %LARP_ROOT%\logs to your report.
 )
 
 :done

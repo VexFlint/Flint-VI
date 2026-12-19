@@ -86,6 +86,8 @@ if errorlevel 2 goto :larp_no_light
 powershell.exe -NoProfile -ExecutionPolicy Bypass -Command "$desk = [Environment]::GetFolderPath('Desktop'); $lnk = Join-Path $desk 'Flint-VI (Light).lnk'; $s = (New-Object -ComObject WScript.Shell).CreateShortcut($lnk); $s.TargetPath = Join-Path $env:LARP_ROOT 'Play-Flint-VI-Light.bat'; $s.WorkingDirectory = $env:LARP_ROOT; $s.IconLocation = (Join-Path $env:LARP_ROOT 'bin\flint-vi.exe') + ',0'; $s.Description = 'Flint-VI (Light)'; $s.Save(); if (Test-Path -LiteralPath $lnk) { Write-Host ('OK: shortcut created at ' + $lnk) -ForegroundColor Green } else { exit 1 }"
 if errorlevel 1 echo ERROR: could not create the shortcut. You can still open Play-Flint-VI-Light.bat directly.
 :larp_no_light
+echo For 4 GB laptop GPUs ^(RTX 3050 4 GB^), you can also run Play-Flint-VI-4GB.bat
+echo directly from this folder ^(Series S, 720p, smallest card heap^).
 echo.
 
 choice /c YN /m "Open Flint-VI now"
