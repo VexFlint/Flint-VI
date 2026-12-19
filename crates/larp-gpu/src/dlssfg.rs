@@ -1241,9 +1241,25 @@ struct Pictures {
 struct Made {
     /// The pictures' width, height and format.
     picture: (u32, u32, i32),
-    render: [u32; 2],
+    /// The largest inputs it takes ([`made_for_inputs`]): the pictures'
+    /// size, not the size of the frame it is first asked for, so that a
+    /// change of the upscaler's profile (a smaller or larger render size
+    /// under the pictures) does not make the context again.
+    max_render: [u32; 2],
     /// FSR's creation flags ([`crate::fsrfg::flags`]).
     flags: u32,
+}
+
+/// What FSR's context is made for, for pictures of `picture` and inputs of
+/// `render` (the frame's, in render pixels) with creation `flags`. The
+/// context takes inputs of any size up to its `max_render`, so that is the
+/// pictures' size and the key does not hold `render`: a change of the
+/// upscaler's profile at an unchanged output costs no new context (a new
+/// one is about half a second inside the present). Inputs larger than the
+/// pictures are the ones that raise it, and the runtime refuses them as it
+/// did before ([`crate::fsrfg::Context::make`]).
+fn made_for_inputs(picture: (u32, u32, i32), render: [u32; 2], flags: u32) -> Made {
+    Made { picture, max_render: [picture.0.max(render[0]), picture.1.max(render[1])], flags }
 }
 
 /// FSR's context, AMD's runtime's, and what it was made for.
@@ -1747,7 +1763,7 @@ impl Presenting {
 /// Makes FSR's context for `made`.
 fn make_feature(made: Made) -> Option<Feature> {
     let _zone = larp_tracy::zone!("frame generation: make the feature");
-    let (picture, render) = (made.picture, made.render);
+    let (picture, render) = (made.picture, made.max_render);
     // (What the context takes of the card is in no pool of the account:
     // the system's figures around its making say it.)
     let memory = |when| {
@@ -1763,7 +1779,7 @@ fn make_feature(made: Made) -> Option<Feature> {
         Err(why) => {
             tracing::error!(
                 picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-                render = format_args!("{}x{}", render[0], render[1]),
+                max_render = format_args!("{}x{}", render[0], render[1]),
                 flags = format_args!("{:#x}", made.flags),
                 "FSR frame generation: {why}; the title's frames are presented as they are"
             );
@@ -1774,7 +1790,7 @@ fn make_feature(made: Made) -> Option<Feature> {
     *held(&FSR_RUNS) = Some(context.provider.clone());
     tracing::info!(
         picture = format_args!("{}x{} format {}", picture.0, picture.1, picture.2),
-        render = format_args!("{}x{}", render[0], render[1]),
+        max_render = format_args!("{}x{}", render[0], render[1]),
         flags = format_args!("{:#x}", made.flags),
         version = %context.provider,
         card_memory_mb = context.memory / (1 << 20),
@@ -2074,11 +2090,13 @@ pub(crate) fn present(
     }
     let failed = &FAILED[generator.index()];
     let picture = (size[0], size[1], format.0);
-    let wanted = Made {
-        picture,
-        render: inputs.render,
-        flags: crate::fsrfg::flags(inputs.depth_inverted, inputs.vectors_jittered, inputs.vectors_at_output, format),
-    };
+    let flags = crate::fsrfg::flags(
+        inputs.depth_inverted,
+        inputs.vectors_jittered,
+        inputs.vectors_at_output,
+        format,
+    );
+    let wanted = made_for_inputs(picture, inputs.render, flags);
     if p.refused == Some(wanted) {
         return aside(p, failed);
     }
@@ -2908,6 +2926,28 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn a_profile_change_under_the_same_pictures_keeps_the_context() {
+        use super::made_for_inputs;
+        let picture = (3840, 2160, 24);
+        let flags = 0x1c;
+        let quality = made_for_inputs(picture, [2560, 1440], flags);
+        // Quality to Balanced to Ultra Performance: the same context.
+        for render in [[2227, 1253], [1920, 1080], [1280, 720], [3840, 2160]] {
+            assert_eq!(made_for_inputs(picture, render, flags), quality, "{render:?}");
+        }
+        assert_eq!(quality.max_render, [3840, 2160]);
+        // Anything else of what it is made for still makes a new one.
+        assert_ne!(made_for_inputs((2560, 1440, 24), [1280, 720], flags), quality);
+        assert_ne!(made_for_inputs((3840, 2160, 10), [2560, 1440], flags), quality);
+        assert_ne!(made_for_inputs(picture, [2560, 1440], flags | 1), quality);
+        // Inputs larger than the pictures raise the key (and the runtime
+        // refuses them, as it did when the render size was in the key).
+        let over = made_for_inputs(picture, [4000, 2160], flags);
+        assert_eq!(over.max_render, [4000, 2160]);
+        assert_ne!(over, quality);
+    }
 
     #[test]
     fn resize_requires_both_owners_before_any_commit() {
