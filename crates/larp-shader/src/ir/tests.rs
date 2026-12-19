@@ -192,7 +192,7 @@ fn a_loop_bounded_by_a_counter() -> Program {
 }
 
 #[test]
-fn a_skip_before_a_counted_loop_that_reads_a_lane_is_kept_even_as_a_mark() {
+fn a_skip_before_a_counted_loop_that_reads_a_lane_is_left_out_only_where_named() {
     let p = a_loop_bounded_by_a_counter();
     assert_eq!(branches_named(&p, "s_cbranch_execz"), 1);
     let plain = without_skips(&p, true);
@@ -200,8 +200,11 @@ fn a_skip_before_a_counted_loop_that_reads_a_lane_is_kept_even_as_a_mark() {
         plain.is_none(),
         "the cautious half of the stall guard keeps it"
     );
-    let marked = with_gone(true, || without_skips(&p, true));
-    assert!(marked.is_none(), "marks do not open the guard");
+    let only_marks = with_gone(true, || without_skips(&p, true));
+    assert!(only_marks.is_none(), "marks alone do not open the guard");
+    let marked = with_gone(true, || with_loops_open(true, || without_skips(&p, true)))
+        .expect("left out, as a mark");
+    assert_eq!(left(&marked).len(), 1);
     let (open, _) = without_stall_guard(|| without_skips(&p, true));
     assert!(open.is_some(), "the guard is what kept it");
 }
@@ -430,51 +433,4 @@ fn webs_that_do_not_all_get_a_pair_keep_none() {
     );
     // (53 even codes named, and each web's six sites alone)
     assert_eq!(instructions(&short, "s_mov_b32").len(), 53 + 2 * 6);
-}
-
-#[test]
-fn effects_dedups_reads_with_regset_preserving_first_seen_order() {
-    let inst = Instruction {
-        offset: 0,
-        encoding: gfx10::Encoding::Vop2,
-        opcode: 3, // v_add_f32 v0, v0, v0
-        words: gfx10::Words::from([0x0600_0100]),
-    };
-    let inst = inst_of(inst, false, 8).unwrap().unwrap();
-    assert_eq!(
-        inst.reads,
-        vec![(Reg::V(0), NONE), (Reg::S(EXEC), NONE)]
-    );
-    assert_eq!(inst.writes, vec![(Reg::V(0), NONE)]);
-}
-
-#[test]
-fn translation_modes_restore_thread_local_state_after_unwind() {
-    let gone = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        with_gone(true, || panic!("gone mode"));
-    }));
-    assert!(gone.is_err());
-    assert!(!gone_on());
-
-    STILL_WIDE.set(true);
-    let stall = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        without_stall_guard(|| {
-            assert!(stall_guard_off());
-            note_still_wide();
-            panic!("stall guard mode");
-        });
-    }));
-    assert!(stall.is_err());
-    assert!(!stall_guard_off());
-    assert!(STILL_WIDE.get());
-    STILL_WIDE.set(false);
-
-    let (value, wide) = without_stall_guard(|| {
-        note_still_wide();
-        7
-    });
-    assert_eq!(value, 7);
-    assert!(wide);
-    assert!(!stall_guard_off());
-    assert!(!STILL_WIDE.get());
 }

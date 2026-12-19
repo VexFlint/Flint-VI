@@ -21,42 +21,16 @@
 //!    point on a thread with the stack size the image asks for; from then
 //!    on, pass every thread start and end on to the attached images.
 
-/// `println!`, `eprintln!` and `eprint!` for this crate, over
-/// `larp_core::out`: the standard ones panic when the write fails (a
-/// closed pipe, a full disk). The crash report and the threads' stacks
-/// are said from here, in a process that is already going down, where a
-/// second panic would lose the report. Defined before the modules, so
-/// every one of them says its lines through these. (Tests keep the
-/// standard ones, whose lines the test harness captures.)
-#[cfg(not(test))]
-#[allow(unused_macros)]
-macro_rules! println {
-    ($($line:tt)*) => {
-        ::larp_core::out::stdout(format_args!($($line)*))
-    };
-}
-#[cfg(not(test))]
-macro_rules! eprintln {
-    ($($line:tt)*) => {
-        ::larp_core::out::stderr(format_args!($($line)*))
-    };
-}
-#[cfg(not(test))]
-macro_rules! eprint {
-    ($($text:tt)*) => {
-        ::larp_core::out::stderr_text(format_args!($($text)*))
-    };
-}
-
+pub mod callhook;
 mod console_insn;
 mod crash;
-mod crash_dump;
+mod parachute_guard;
 mod detour;
+pub mod ps5_rumble;
+pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
-pub mod ps5_rumble;
 mod after;
-pub mod callhook;
 mod relocate;
 mod replay;
 pub mod resolve;
@@ -66,18 +40,19 @@ mod thunks;
 mod tls;
 #[cfg(feature = "diagnostics")]
 mod tls_watch;
-pub mod vehicle_notch;
 mod windows;
 
 pub use crash::{
     locate, log_crash, log_crashes_to, note_title_output, report_crashes, report_unhandled,
+    report_unhandled_crashes, PsoContext, PsoPhase, PsoKind, PsoStage, with_pso_context,
 };
+pub use parachute_guard::enable_parachute_guard;
 pub use after::call_after;
 pub use detour::{DetourError, call_site, call_stub, detour, near_data, patch, replace};
 pub use prepare::{PrepareError, PreparedImage, prepare};
 pub use relocate::{MoveError, Moved, function_ends, move_data};
 pub use replay::{MAX_ADDED, detour_found, replay_bytes, replay_dirty, replay_for, replay_install, replayed};
-pub use hooks::{watchdog_heartbeat, watchdog_quit_flag};
+pub use hooks::watchdog_heartbeat;
 pub use resolve::{ImportResolver, Provenance, Resolution};
 pub use stacks::{dump_stacks, dump_stacks_on_schedule};
 pub use threads::disable_thread_calls;

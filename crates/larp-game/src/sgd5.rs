@@ -29,7 +29,10 @@ pub struct Record<'a> {
 impl Record<'_> {
     /// The container, or `None` if the stream is corrupt.
     pub fn unpack(&self) -> Option<Vec<u8>> {
-        let mut state = zlib_rs::Inflate::new(false, 15);
+        self.unpack_with(&mut zlib_rs::Inflate::new(false, 15))
+    }
+
+    fn unpack_with(&self, state: &mut zlib_rs::Inflate) -> Option<Vec<u8>> {
         let mut out = Vec::new();
         let (mut in_pos, mut out_pos) = (0usize, 0usize);
         loop {
@@ -53,6 +56,9 @@ impl Record<'_> {
                 } else {
                     out.len().saturating_mul(2).min(self.unpacked_size)
                 };
+                // The preparation queue charges capacity, not length. Avoid
+                // doubling past the declared size on the last growth step.
+                out.reserve_exact(next_len - out_pos);
                 out.resize(next_len, 0);
             }
             let status = state
@@ -87,32 +93,49 @@ pub fn is_sgd5(file: &[u8]) -> bool {
 
 /// Every record in an SGD5 file, in file order.
 pub fn records(file: &[u8]) -> impl Iterator<Item = Record<'_>> {
-    // Where the previous record ends: the next one's length byte cannot sit
-    // before it.
-    let mut floor = None;
-    memchr::memmem::find_iter(file, &MARKER).filter_map(move |at| {
-        let r = record(file, at, floor)?;
-        floor = Some(at + 12 + r.packed.len());
-        Some(r)
+    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| record(file, at))
+}
+
+/// Decode the complete records in a scan window in order, skipping corrupt
+/// streams. Reuse the decoder allocation, never the previous dictionary.
+pub fn unpacked(file: &[u8]) -> impl Iterator<Item = Vec<u8>> {
+    let mut decoder = None;
+    records(file).filter_map(move |record| {
+        let state = decoder.get_or_insert_with(|| zlib_rs::Inflate::new(false, 15));
+        let bytes = record.unpack_with(state);
+        state.reset(false);
+        bytes
     })
 }
 
-fn record(file: &[u8], at: usize, floor: Option<usize>) -> Option<Record<'_>> {
+/// Offsets of the record markers and their declared lengths, measured from
+/// each marker. The body may continue past the end of this input window.
+pub fn record_headers(file: &[u8]) -> impl Iterator<Item = (usize, usize)> {
+    memchr::memmem::find_iter(file, &MARKER).filter_map(|at| {
+        let (size, _) = header(file, at)?;
+        Some((at, size))
+    })
+}
+
+fn header(file: &[u8], at: usize) -> Option<(usize, usize)> {
     let u32_at = |o: usize| {
         file.get(o..o + 4)
             .map(|b| u32::from_le_bytes(b.try_into().expect("4 bytes")) as usize)
     };
     let n = u32_at(at.checked_sub(4)?)?;
     let unpacked_size = u32_at(at + 8)?;
-    if u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
+    if at < 6 || u32_at(at + 4)? != n || n < 12 || unpacked_size > MAX_UNPACKED {
         return None;
     }
-    let nul = at.checked_sub(6)?;
+    Some((n, unpacked_size))
+}
+
+fn record(file: &[u8], at: usize) -> Option<Record<'_>> {
+    let (n, unpacked_size) = header(file, at)?;
+    let nul = at - 6;
     Some(Record {
         offset: at,
-        name: (file[nul] == 0)
-            .then(|| name_before(file, nul, floor))
-            .flatten(),
+        name: (file[nul] == 0).then(|| name_before(file, nul)).flatten(),
         kind: file[at - 5],
         packed: file.get(at + 12..at + n)?,
         unpacked_size,
@@ -120,17 +143,7 @@ fn record(file: &[u8], at: usize, floor: Option<usize>) -> Option<Record<'_>> {
 }
 
 /// The printable name that ends at `nul` and follows its length byte.
-/// `floor` is where the previous record ends, if there is one.
-fn name_before(file: &[u8], nul: usize, floor: Option<usize>) -> Option<&str> {
-    // First the strict walk: only printable ASCII is name content, so the run
-    // stops at the first other byte. That is right for every ASCII name and
-    // never reaches back into the previous record's data.
-    // Only when it finds no length byte, try a name holding a multi-byte UTF-8
-    // character.
-    ascii_name(file, nul).or_else(|| utf8_name(file, nul, floor))
-}
-
-fn ascii_name(file: &[u8], nul: usize) -> Option<&str> {
+fn name_before(file: &[u8], nul: usize) -> Option<&str> {
     let run = file[..nul]
         .iter()
         .rposition(|b| !b.is_ascii_graphic())
@@ -141,134 +154,42 @@ fn ascii_name(file: &[u8], nul: usize) -> Option<&str> {
         .and_then(|l| std::str::from_utf8(&file[l + 1..nul]).ok())
 }
 
-/// A name holding a byte >= 0x80. Such bytes are name content here, so the
-/// walk back also crosses them and can reach into whatever precedes the
-/// record, where any byte may equal its distance to `nul`. A length byte
-/// therefore counts only at or after `floor` and only if the name after it is
-/// UTF-8. If two bytes still qualify, which one is the length byte is unknown,
-/// so there is no name rather than a wrong one.
-fn utf8_name(file: &[u8], nul: usize, floor: Option<usize>) -> Option<&str> {
-    let run = file[..nul]
-        .iter()
-        .rposition(|&b| !b.is_ascii_graphic() && b < 0x80)
-        .map_or(0, |p| p + 1);
-    let from = run
-        .saturating_sub(1)
-        .max(floor.filter(|&f| f < nul).unwrap_or(0));
-    let mut names = (from..nul)
-        .filter(|&l| usize::from(file[l]) == nul - l)
-        .filter_map(|l| std::str::from_utf8(&file[l + 1..nul]).ok());
-    let name = names.next()?;
-    names.next().is_none().then_some(name)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::{MARKER, records};
+    use super::*;
 
-    /// A record whose name is `name`, laid out as the header documents:
-    /// `u8 name length (with NUL), name, NUL, u8 kind, u32 n, marker, u32 n,
-    /// u32 unpacked size`.
-    fn file_with(name: &[u8]) -> Vec<u8> {
-        file_with_data(name, &[])
-    }
-
-    /// The same record with `data` as its packed bytes.
-    fn file_with_data(name: &[u8], data: &[u8]) -> Vec<u8> {
-        let n = 12 + data.len() as u32;
-        let mut file = Vec::new();
-        file.push((name.len() + 1) as u8);
-        file.extend_from_slice(name);
-        file.push(0); // the NUL the length byte counts
-        file.push(0x32); // kind
-        file.extend_from_slice(&n.to_le_bytes());
+    fn append(file: &mut Vec<u8>, size: u32, packed: &[u8]) {
+        let n = (12 + packed.len() as u32).to_le_bytes();
+        file.extend_from_slice(&[0, 0x32]);
+        file.extend_from_slice(&n);
         file.extend_from_slice(&MARKER);
-        file.extend_from_slice(&n.to_le_bytes());
-        file.extend_from_slice(&n.to_le_bytes()); // unpacked size
-        file.extend_from_slice(data);
-        file
+        file.extend_from_slice(&n);
+        file.extend_from_slice(&size.to_le_bytes());
+        file.extend_from_slice(packed);
     }
 
     #[test]
-    fn a_plain_name_is_read() {
-        let file = file_with(b"PS_A_1");
-        assert_eq!(records(&file).next().unwrap().name, Some("PS_A_1"));
-    }
+    fn unpacked_starts_each_stream_with_an_empty_window_even_after_errors() {
+        // Raw DEFLATE of 8193 'A's. Forces growth past both 4 and 8 KiB.
+        let run = [
+            0xed, 0xc1, 0x01, 0x0d, 0, 0, 0, 0xc2, 0xa0, 0x6c, 0xef, 0x5f, 0xca, 0x1c, 0x6e, 0x40,
+            1, 0, 0, 0, 0, 0, 0, 0, 0xf7, 6,
+        ];
+        let mut file = MAGIC.to_vec();
+        append(&mut file, 8193, &run);
+        // A back-reference requiring a preset dictionary must fail here.
+        append(&mut file, 15, &[0x43, 3, 0]);
+        append(&mut file, 8192, &run);
+        append(&mut file, 8194, &run);
+        append(&mut file, 8193, &run[..20]);
+        append(&mut file, 0, &[3, 0]);
+        append(&mut file, 8193, &run);
 
-    #[test]
-    fn a_name_holding_a_non_ascii_byte_is_read() {
-        // The name holds a multi-byte UTF-8 character, so a byte >= 0x80 sits
-        // inside the name region, ahead of the length byte's own run.
-        let name = "PS_Ünïcode_1".as_bytes();
-        let file = file_with(name);
-        assert_eq!(records(&file).next().unwrap().name, Some("PS_Ünïcode_1"));
-    }
-
-    #[test]
-    fn a_long_ascii_name_is_not_misread_after_high_bytes() {
-        // From 32 characters on the length byte is printable, so the backward
-        // walk continues past it into the previous record's data. Bytes >= 0x80
-        // there must not make a later byte (0x2C = 44 here, 44 bytes before the
-        // NUL) pass for the length byte.
-        let name = b"PS_0123456789012345678901234567890123456"; // 40 chars, length byte 41
-        let mut file = vec![0x00, 0xF0, 44, 0x90, 0x91];
-        file.extend_from_slice(&file_with(name));
-        assert_eq!(
-            records(&file).next().unwrap().name,
-            Some("PS_0123456789012345678901234567890123456")
-        );
-    }
-
-    #[test]
-    fn names_with_a_length_byte_of_0x80_or_more_are_read() {
-        // 127..=254 characters make the length byte itself >= 0x80.
-        for len in [127usize, 128, 129, 200, 254] {
-            let name = "A".repeat(len);
-            let file = file_with(name.as_bytes());
-            assert_eq!(
-                records(&file).next().unwrap().name,
-                Some(name.as_str()),
-                "{len}"
-            );
-        }
-    }
-
-    #[test]
-    fn a_long_non_ascii_name_is_read() {
-        let name = "Ü".repeat(32); // 64 bytes, every other byte >= 0x80
-        let file = file_with(name.as_bytes());
-        assert_eq!(records(&file).next().unwrap().name, Some(name.as_str()));
-    }
-
-    #[test]
-    fn a_byte_before_the_length_byte_does_not_hide_it() {
-        // 0x82 is 130 bytes before the NUL, so it looks like a length byte, but
-        // the name after it starts with the real length byte 0x81 and is not
-        // UTF-8. The real length byte must still be found.
-        let name = "Ü".repeat(64);
-        let mut file = vec![0x82];
-        file.extend_from_slice(&file_with(name.as_bytes()));
-        assert_eq!(records(&file).next().unwrap().name, Some(name.as_str()));
-    }
-
-    #[test]
-    fn two_possible_length_bytes_give_no_name() {
-        // 0x22 is 34 bytes before the NUL and the real length byte 0x21 is 33,
-        // and both names after them are UTF-8 ("!ÜÜ…" and "ÜÜ…"). With no
-        // record before this one nothing says which is right.
-        let mut file = vec![0x22];
-        file.extend_from_slice(&file_with("Ü".repeat(16).as_bytes()));
-        assert_eq!(records(&file).next().unwrap().name, None);
-    }
-
-    #[test]
-    fn the_previous_record_bounds_the_length_byte() {
-        // The same 0x22, now the last data byte of a record right before. The
-        // length byte cannot sit inside that record, so the name is known.
-        let name = "Ü".repeat(16);
-        let mut file = file_with_data(b"PS_A_1", &[0x22]);
-        file.extend_from_slice(&file_with(name.as_bytes()));
-        let names: Vec<_> = records(&file).map(|r| r.name).collect();
-        assert_eq!(names, [Some("PS_A_1"), Some(name.as_str())]);
+        let expected = [vec![b'A'; 8193], Vec::new(), vec![b'A'; 8193]];
+        let decoded: Vec<_> = unpacked(&file).collect();
+        assert_eq!(decoded, expected);
+        // Growing by one byte beyond 8 KiB used to charge the queue 16 KiB.
+        assert!(decoded[0].capacity() < 16 * 1024);
+        assert!(records(&file).filter_map(|r| r.unpack()).eq(expected));
     }
 }

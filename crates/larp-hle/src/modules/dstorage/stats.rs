@@ -6,8 +6,8 @@
 //! the phase a stretch is in when it ends is charged it alone), the waits
 //! (in the queue before a worker takes the request; from the title's
 //! Submit to the status entry it polls), the queue's depth, the staging
-//! refusals and the decoded-result store's counts. A release build keeps
-//! the same calls, which do nothing.
+//! refusals, bypasses of waiting requests and the decoded-result store's
+//! counts. A release build keeps the same calls, which do nothing.
 
 /// Where a worker's time goes while it runs a request.
 #[derive(Clone, Copy)]
@@ -37,110 +37,6 @@ pub(super) enum Served {
     Failed,
 }
 
-#[cfg(any(feature = "diagnostics", test))]
-mod samples {
-    /// Maximum retained queue/status observations per report interval.
-    pub(super) const MAX_WAIT_SAMPLES: usize = 32 * 1024;
-
-    pub(super) struct Samples {
-        values: Vec<u32>,
-        spare: Vec<u32>,
-        seen: u64,
-        worst: u32,
-        random: u64,
-    }
-
-    impl Samples {
-        pub(super) const fn new(seed: u64) -> Self {
-            Self {
-                values: Vec::new(),
-                spare: Vec::new(),
-                seen: 0,
-                worst: 0,
-                random: seed,
-            }
-        }
-
-        pub(super) fn push(&mut self, us: u128) {
-            let value = us.min(u128::from(u32::MAX)) as u32;
-            self.seen = self.seen.saturating_add(1);
-            self.worst = self.worst.max(value);
-            if self.values.len() < MAX_WAIT_SAMPLES {
-                self.values.push(value);
-                return;
-            }
-
-            // Algorithm R: every observation has the same chance of being
-            // retained in the bounded sample for this report interval.
-            self.random ^= self.random >> 12;
-            self.random ^= self.random << 25;
-            self.random ^= self.random >> 27;
-            let slot = self.random.wrapping_mul(0x2545_f491_4f6c_dd1d) % self.seen;
-            if slot < MAX_WAIT_SAMPLES as u64 {
-                self.values[slot as usize] = value;
-            }
-        }
-
-        pub(super) fn take(&mut self) -> (Vec<u32>, u64, u32) {
-            // Keep two reusable buffers so sorting/reporting happens outside
-            // the producer lock without allocating a fresh vector each interval.
-            std::mem::swap(&mut self.values, &mut self.spare);
-            let values = std::mem::take(&mut self.spare);
-            let seen = std::mem::take(&mut self.seen);
-            let worst = std::mem::take(&mut self.worst);
-            (values, seen, worst)
-        }
-
-        pub(super) fn recycle(&mut self, mut values: Vec<u32>) {
-            values.clear();
-            if values.capacity() > self.spare.capacity() {
-                self.spare = values;
-            }
-        }
-    }
-
-    #[cfg(test)]
-    mod tests {
-        use super::{MAX_WAIT_SAMPLES, Samples};
-
-        #[test]
-        fn wait_samples_use_a_bounded_reservoir_and_report_total_count() {
-            const OBSERVATIONS: u64 = 1_000_000;
-            let mut samples = Samples::new(0x1234_5678_9abc_def0);
-            for value in 0..OBSERVATIONS {
-                samples.push(u128::from(value));
-            }
-
-            assert_eq!(samples.values.len(), MAX_WAIT_SAMPLES);
-            assert!(samples.values.capacity() <= MAX_WAIT_SAMPLES);
-            assert_eq!(samples.seen, OBSERVATIONS);
-
-            let mut unbounded = Vec::new();
-            for value in 0..OBSERVATIONS {
-                unbounded.push(value as u32);
-            }
-            assert!(unbounded.capacity() >= OBSERVATIONS as usize);
-            assert!(unbounded.capacity() >= samples.values.capacity() * 16);
-
-            let (values, seen, worst) = samples.take();
-            assert_eq!(values.len(), MAX_WAIT_SAMPLES);
-            assert_eq!(seen, OBSERVATIONS);
-            assert_eq!(worst, (OBSERVATIONS - 1) as u32);
-
-            // The producer gets an independent reusable buffer while the
-            // report sorts its snapshot outside the mutex.
-            samples.push(OBSERVATIONS.into());
-            samples.recycle(values);
-            let (next, next_seen, next_worst) = samples.take();
-            assert_eq!(next.len(), 1);
-            assert_eq!(next_seen, 1);
-            assert_eq!(next_worst, OBSERVATIONS as u32);
-            assert!(samples.values.capacity() >= MAX_WAIT_SAMPLES);
-            samples.recycle(next);
-            assert!(samples.spare.capacity() <= MAX_WAIT_SAMPLES);
-        }
-    }
-}
 #[cfg(feature = "diagnostics")]
 pub(super) use on::*;
 
@@ -169,6 +65,9 @@ mod off {
     pub(crate) fn status_written(_: Stamp) {}
     pub(crate) fn depth(_: usize) {}
     pub(crate) fn refused() {}
+    pub(crate) fn bypassed(_: usize) {}
+    pub(crate) fn capped_start() {}
+    pub(crate) fn capped_probe() {}
 }
 
 #[cfg(feature = "diagnostics")]
@@ -179,7 +78,6 @@ mod on {
     use std::time::Instant;
 
     use super::super::{BCPACK, MEMORY_SOURCE, Request, ZLIB, store};
-    use super::samples::Samples;
     use super::{Phase, Served};
 
     /// When a request or status entry was submitted.
@@ -213,9 +111,11 @@ mod on {
         [const { [const { AtomicU64::new(0) }; PHASES] }; SERVED];
     static REFUSED: AtomicU64 = AtomicU64::new(0);
     static DEPTH: AtomicU64 = AtomicU64::new(0);
-
-    static QUEUE_US: Mutex<Samples> = Mutex::new(Samples::new(0x9e37_79b9_7f4a_7c15));
-    static STATUS_US: Mutex<Samples> = Mutex::new(Samples::new(0xd1b5_4a32_d192_ed03));
+    static HEADS: HeadStats = HeadStats::new();
+    /// Microseconds: each request's wait in the queue, each status entry's
+    /// from its Submit.
+    static QUEUE_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
+    static STATUS_US: Mutex<Vec<u32>> = Mutex::new(Vec::new());
     static SINCE: Mutex<Option<Instant>> = Mutex::new(None);
 
     thread_local! {
@@ -250,14 +150,13 @@ mod on {
     /// A worker takes a request submitted at `queued`.
     pub(crate) fn started(queued: Stamp) {
         push(&QUEUE_US, queued.0.elapsed().as_micros());
-        SINCE
-            .lock()
-            .unwrap_or_else(|e| e.into_inner())
-            .get_or_insert_with(Instant::now);
+        SINCE.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Instant::now);
     }
 
-    fn push(list: &Mutex<Samples>, us: u128) {
-        list.lock().unwrap_or_else(|e| e.into_inner()).push(us);
+    fn push(list: &Mutex<Vec<u32>>, us: u128) {
+        list.lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .push(us.min(u128::from(u32::MAX)) as u32);
     }
 
     /// A worker has run `request`.
@@ -275,8 +174,7 @@ mod on {
         let bytes = u64::from(request.destination_size);
         REQUESTS[kind].fetch_add(1, Relaxed);
         BYTES[kind].fetch_add(bytes, Relaxed);
-        let size =
-            (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
+        let size = (bytes.saturating_sub(1).max(1).ilog2().saturating_sub(10) as usize / 2).min(SIZES - 1);
         BY_SIZE[size].fetch_add(1, Relaxed);
         SOURCES[usize::from(options & MEMORY_SOURCE != 0)].fetch_add(1, Relaxed);
         let served = match served {
@@ -309,6 +207,49 @@ mod on {
         REFUSED.fetch_add(1, Relaxed);
     }
 
+    struct HeadStats {
+        max_head_bypasses: AtomicU64,
+        capped_starts: AtomicU64,
+        capped_probes: AtomicU64,
+    }
+
+    impl HeadStats {
+        const fn new() -> Self {
+            Self {
+                max_head_bypasses: AtomicU64::new(0),
+                capped_starts: AtomicU64::new(0),
+                capped_probes: AtomicU64::new(0),
+            }
+        }
+
+        fn bypassed(&self, count: usize) {
+            self.max_head_bypasses.fetch_max(count as u64, Relaxed);
+        }
+
+        fn drain(&self) -> (u64, u64, u64) {
+            (
+                take(&self.max_head_bypasses),
+                take(&self.capped_starts),
+                take(&self.capped_probes),
+            )
+        }
+    }
+
+    /// One front's cumulative count after another request actually started ahead of it.
+    pub(crate) fn bypassed(count: usize) {
+        HEADS.bypassed(count);
+    }
+
+    /// A front at its bypass cap started.
+    pub(crate) fn capped_start() {
+        HEADS.capped_starts.fetch_add(1, Relaxed);
+    }
+
+    /// Nothing started while a capped front waited, even if no front would have fit.
+    pub(crate) fn capped_probe() {
+        HEADS.capped_probes.fetch_add(1, Relaxed);
+    }
+
     fn take(a: &AtomicU64) -> u64 {
         a.swap(0, Relaxed)
     }
@@ -317,26 +258,21 @@ mod on {
         bytes as f64 / 1e6
     }
 
-    /// Median, 99th percentile and worst, in ms. Large intervals use a
-    /// uniform reservoir, with the retained and total observation counts shown.
-    fn spread(list: &Mutex<Samples>) -> String {
-        let (mut us, seen, worst) = list.lock().unwrap_or_else(|e| e.into_inner()).take();
+    /// Median, 99th percentile and worst, in ms, and how many.
+    fn spread(list: &Mutex<Vec<u32>>) -> String {
+        let mut us = std::mem::take(&mut *list.lock().unwrap_or_else(|e| e.into_inner()));
         if us.is_empty() {
-            list.lock().unwrap_or_else(|e| e.into_inner()).recycle(us);
             return "none".into();
         }
         us.sort_unstable();
         let at = |q: f64| f64::from(us[((us.len() - 1) as f64 * q) as usize]) / 1e3;
-        let result = format!(
-            "median {:.2} ms, 99% {:.1}, worst {:.1} ({}/{} samples)",
+        format!(
+            "median {:.2} ms, 99% {:.1}, worst {:.1} ({})",
             at(0.5),
             at(0.99),
-            f64::from(worst) / 1e3,
-            us.len(),
-            seen
-        );
-        list.lock().unwrap_or_else(|e| e.into_inner()).recycle(us);
-        result
+            at(1.0),
+            us.len()
+        )
     }
 
     /// The lines, every five seconds while requests run. An interval
@@ -379,14 +315,7 @@ mod on {
         tracing::debug!(
             "dstorage destination sizes: to 4 KiB {}, 4-16 KiB {}, 16-64 KiB {}, 64-256 KiB {}, 256 KiB-1 MiB {}, \
              1-4 MiB {}, 4-16 MiB {}, over 16 MiB {}",
-            sizes[0],
-            sizes[1],
-            sizes[2],
-            sizes[3],
-            sizes[4],
-            sizes[5],
-            sizes[6],
-            sizes[7]
+            sizes[0], sizes[1], sizes[2], sizes[3], sizes[4], sizes[5], sizes[6], sizes[7]
         );
         let mut busy = 0;
         let served: Vec<String> = ["plain", "decoded", "from the store"]
@@ -417,14 +346,31 @@ mod on {
             served.join("; ")
         );
         let (waiting, running) = super::super::depth_now();
+        let (max_head_bypasses, capped_starts, capped_probes) = HEADS.drain();
         tracing::debug!(
             "dstorage waits: in the queue {}; Submit to status entry {}; queue now {waiting} waiting, {running} \
-             running, most waiting after a Submit {}; staging refusals {}",
+             running, most waiting after a Submit {}; staging refusals {}; \
+             max_head_bypasses={max_head_bypasses} capped_starts={capped_starts} capped_probes={capped_probes}",
             spread(&QUEUE_US),
             spread(&STATUS_US),
             take(&DEPTH),
             take(&REFUSED)
         );
         store::report();
+    }
+
+    #[test]
+    fn head_stats_keep_the_highest_count_only_until_drained() {
+        let heads = HeadStats::new();
+        heads.bypassed(1);
+        heads.bypassed(4);
+        heads.bypassed(2);
+        heads.capped_starts.store(1, Relaxed);
+        heads.capped_probes.store(3, Relaxed);
+        assert_eq!(heads.drain(), (4, 1, 3));
+        assert_eq!(heads.drain(), (0, 0, 0));
+
+        heads.bypassed(1);
+        assert_eq!(heads.drain(), (1, 0, 0));
     }
 }
