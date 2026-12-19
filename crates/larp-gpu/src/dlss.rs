@@ -382,6 +382,50 @@ impl Settle {
 
 static SETTLE_STATE: Mutex<Settle> = Mutex::new(Settle { pending: None, closed: false });
 
+/// How long the title is left alone after a frame reset before it is asked
+/// for another: the time from the first frame it rendered after the reset.
+/// A reset made while the previous one's allocations are still being
+/// settled (the Native reset, which leaves the game's memory spilled to
+/// system memory until the next one) stacks work and left the next
+/// profile stuck slow; one reset at a time, the last choice applied.
+const REST: Duration = Duration::from_secs(2);
+
+/// Where the title is in its last frame reset, for [`REST`].
+#[derive(Default)]
+struct Rest {
+    /// A frame reset began and no frame has been rendered since.
+    resetting: bool,
+    /// The first frame rendered after the last frame reset.
+    first_frame: Option<Instant>,
+}
+
+impl Rest {
+    /// The title's frame reset begins at its [`resetting`].
+    fn reset_began(&mut self) {
+        self.resetting = true;
+        self.first_frame = None;
+    }
+
+    /// The render thread begins a frame at `now`; whether a new frame reset
+    /// may be asked for. Never before the first frame of the last reset has
+    /// been rendered, then not for [`REST`] after it. Applies to every way
+    /// a request is raised (the wait for a profile to stay, the menu
+    /// closing). With no reset yet there is nothing to rest from.
+    fn frame(&mut self, now: Instant) -> bool {
+        if !self.resetting {
+            return true;
+        }
+        let first = *self.first_frame.get_or_insert(now);
+        if now.saturating_duration_since(first) >= REST {
+            *self = Rest::default();
+            return true;
+        }
+        false
+    }
+}
+
+static REST_STATE: Mutex<Rest> = Mutex::new(Rest { resetting: false, first_frame: None });
+
 /// The settings menu has closed: a change made in it is not waited on.
 pub fn menu_closed() {
     MENU_CLOSED.store(true, Relaxed);
@@ -395,8 +439,14 @@ static MENU_CLOSED: AtomicBool = AtomicBool::new(false);
 /// first test (module comment), and at every frame until the reset has
 /// taken it. Raised once what is asked has stayed as it is for [`SETTLE`]
 /// or the settings menu has closed, whichever is first, not at each step of
-/// a player going through the profiles.
+/// a player going through the profiles; and not while the title rests from
+/// its last frame reset ([`REST`]), so the resets never stack and what is
+/// asked when the rest is over is the one taken.
 pub fn render_frame_begins() {
+    let now = Instant::now();
+    // Counted at every frame, also when nothing is asked: it is the first
+    // frame after a reset that starts its rest.
+    let rested = REST_STATE.lock().unwrap_or_else(|e| e.into_inner()).frame(now);
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     let asked = asked_for();
@@ -406,7 +456,11 @@ pub fn render_frame_begins() {
         MENU_CLOSED.store(false, Relaxed);
         return;
     }
-    if settle.raise(asked, Instant::now(), MENU_CLOSED.swap(false, Relaxed)) {
+    // Both are asked at every frame (the wait for the profile to stay goes on
+    // while the title rests); the request is raised when both allow it, for
+    // what is asked then, the last choice.
+    let stayed = settle.raise(asked, now, MENU_CLOSED.swap(false, Relaxed));
+    if stayed && rested {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -446,6 +500,7 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// The title's frame reset is about to set its output and render size, the
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
+    REST_STATE.lock().unwrap_or_else(|e| e.into_inner()).reset_began();
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
@@ -2388,6 +2443,72 @@ mod tests {
         let mut s = Settle::default();
         assert!(!s.raise(1, t0 + ms(100), false));
         assert!(!s.raise(1, t0, false));
+    }
+
+    #[test]
+    fn a_frame_reset_is_not_asked_while_the_last_one_rests() {
+        use super::{REST, Rest, SETTLE, Settle};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        // What `render_frame_begins` decides at a frame: both must allow.
+        fn at(rest: &mut Rest, settle: &mut Settle, asked: u64, now: Instant, closed: bool) -> bool {
+            let rested = rest.frame(now);
+            settle.raise(asked, now, closed) && rested
+        }
+        // Without the rest the stacked request was raised 200 ms after the
+        // reset's first frame, as the menu closed (the bug).
+        let mut settle = Settle::default();
+        assert!(settle.raise(3, t0 + ms(1200), true));
+
+        // A reset began at t0 (Native); its first frame comes after 3 s of
+        // the title's own work. The player picks Ultra Performance and
+        // closes the menu 200 ms after it.
+        let (n, up) = (2, 3);
+        let mut rest = Rest::default();
+        let mut settle = Settle::default();
+        rest.reset_began();
+        let first = t0 + ms(3000);
+        assert!(!at(&mut rest, &mut settle, up, first, false));
+        assert!(!at(&mut rest, &mut settle, up, first + ms(200), true));
+        assert!(!at(&mut rest, &mut settle, up, first + REST - ms(1), false));
+        // Rested: raised once, for the last choice (asked now, not earlier).
+        assert!(at(&mut rest, &mut settle, up, first + REST, false));
+        // The reset it asked for begins; again nothing until its rest is over.
+        rest.reset_began();
+        settle.settled();
+        let again = first + REST + ms(4000);
+        assert!(!at(&mut rest, &mut settle, n, again, true));
+        assert!(!at(&mut rest, &mut settle, n, again + REST - ms(1), true));
+        assert!(at(&mut rest, &mut settle, n, again + REST, true));
+
+        // Taken back to what the title was answered with during the rest:
+        // the frame finds nothing to ask (`settled`), no reset at all.
+        let mut rest = Rest::default();
+        let mut settle = Settle::default();
+        rest.reset_began();
+        assert!(!at(&mut rest, &mut settle, up, first, true));
+        settle.settled();
+        assert!(!rest.frame(first + ms(500)));
+        assert!(rest.frame(first + REST));
+
+        // No reset yet: nothing to rest from, the wait for the profile to
+        // stay is the whole of it. Choices stepped through at the settings
+        // (Balanced to Native to Ultra Performance, under SETTLE each) make
+        // one request, for the last.
+        let mut rest = Rest::default();
+        let mut settle = Settle::default();
+        assert!(!at(&mut rest, &mut settle, 1, t0, false));
+        assert!(!at(&mut rest, &mut settle, n, t0 + ms(300), false));
+        assert!(!at(&mut rest, &mut settle, up, t0 + ms(600), false));
+        assert!(!at(&mut rest, &mut settle, up, t0 + ms(600) + SETTLE - ms(1), false));
+        assert!(at(&mut rest, &mut settle, up, t0 + ms(600) + SETTLE, false));
+
+        // A clock that steps back is a rest not over, not a panic.
+        let mut rest = Rest::default();
+        rest.reset_began();
+        assert!(!rest.frame(t0 + ms(100)));
+        assert!(!rest.frame(t0));
     }
 
     #[test]
