@@ -1363,6 +1363,27 @@ pub(crate) fn retire<T: 'static>(object: T) {
     }
 }
 
+/// What [`RETIRED`] holds now (diagnostics): its entries, how many of them
+/// are D3D12 resources, and those resources' sizes as the device places
+/// them. `None` while the list is locked: this only observes, it never
+/// waits behind the submit thread.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn retired_held() -> Option<(usize, usize, u64)> {
+    let retired = RETIRED.try_lock().ok()?;
+    let device = host().map(|h| h.device.clone());
+    let (mut resources, mut bytes) = (0, 0);
+    for (_, object) in retired.iter() {
+        let Some(resource) = object.0.downcast_ref::<ID3D12Resource>() else { continue };
+        resources += 1;
+        if let Some(device) = &device {
+            // SAFETY: the list still owns the resource; the device is live.
+            let info = unsafe { device.GetResourceAllocationInfo(0, &[resource.GetDesc()]) };
+            bytes += info.SizeInBytes;
+        }
+    }
+    Some((retired.len(), resources, bytes))
+}
+
 /// Drops what waited for submissions up to `finished`.
 fn bury(finished: u64) {
     sweepfree::bury(finished);

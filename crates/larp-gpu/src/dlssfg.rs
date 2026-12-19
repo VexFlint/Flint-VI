@@ -2882,6 +2882,17 @@ fn pacer(host: &'static Host) {
     }
 }
 
+/// What each frame generation owner still holds to retire (diagnostics):
+/// the FSR side and Streamline's. `None` while an owner is locked: this only
+/// observes, it never waits behind a presenter.
+#[cfg(feature = "diagnostics")]
+pub(crate) fn retiring_held() -> [Option<usize>; 2] {
+    let held = |side: &Mutex<Option<Presenting>>| {
+        side.try_lock().ok().map(|p| p.as_ref().map_or(0, |p| p.retiring.len()))
+    };
+    [held(&PRESENTING), held(&SL_SIDE)]
+}
+
 /// The report's line (diagnostics builds): what was counted since the last;
 /// inactive owners remain visible until their outstanding work drains.
 #[cfg(feature = "diagnostics")]

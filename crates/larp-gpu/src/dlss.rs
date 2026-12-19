@@ -426,6 +426,28 @@ impl Rest {
 
 static REST_STATE: Mutex<Rest> = Mutex::new(Rest { resetting: false, first_frame: None });
 
+/// A frame reset has begun and the first frame after it has not (diagnostics).
+#[cfg(feature = "diagnostics")]
+static HELD_AT_FIRST: AtomicBool = AtomicBool::new(false);
+
+/// What the host's retire list and the frame generation owners hold now
+/// (diagnostics), to read next to the game's memory around a frame reset:
+/// whether what waits to be released explains memory the card is short of.
+#[cfg(feature = "diagnostics")]
+fn held_at(when: &str) {
+    let host = crate::host::retired_held();
+    let fg = crate::dlssfg::retiring_held();
+    tracing::info!(
+        when,
+        host_retired = host.map(|h| h.0),
+        host_retired_resources = host.map(|h| h.1),
+        host_retired_mb = host.map(|h| h.2 as f64 / 1048576.0),
+        fg_retiring_fsr = fg[0],
+        fg_retiring_streamline = fg[1],
+        "frame reset: what waits to be released"
+    );
+}
+
 /// The settings menu has closed: a change made in it is not waited on.
 pub fn menu_closed() {
     MENU_CLOSED.store(true, Relaxed);
@@ -447,6 +469,10 @@ pub fn render_frame_begins() {
     // Counted at every frame, also when nothing is asked: it is the first
     // frame after a reset that starts its rest.
     let rested = REST_STATE.lock().unwrap_or_else(|e| e.into_inner()).frame(now);
+    #[cfg(feature = "diagnostics")]
+    if HELD_AT_FIRST.swap(false, Relaxed) {
+        held_at("at the first frame after the reset");
+    }
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
     let asked = asked_for();
@@ -501,6 +527,11 @@ fn dlss_mip_scale(selected: u64, measured: Option<f32>) -> Option<f32> {
 /// first thing it makes again: what is asked is taken from here on.
 pub fn resetting() {
     REST_STATE.lock().unwrap_or_else(|e| e.into_inner()).reset_began();
+    #[cfg(feature = "diagnostics")]
+    {
+        held_at("at the reset");
+        HELD_AT_FIRST.store(true, Relaxed);
+    }
     SIZES.store(0, Relaxed);
     crate::slotfree::frame_reset();
     crate::rr::reset_guides(None);
