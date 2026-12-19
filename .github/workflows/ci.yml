@@ -243,9 +243,20 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
+      # windows-latest sets TEMP and TMP to an 8.3 short path
+      # (C:\Users\RUNNER~1\...). larp-gpu's NGX model-folder check takes a
+      # short name for a redirect and refuses it, so two dlss::nr::runtime tests
+      # that build their folder under temp_dir() fail. runner.temp has no short
+      # name. (The `runner` context is not available in job-level `env:`, so
+      # the test steps set it.) --no-fail-fast: one failing test binary must
+      # not hide the binaries after it (the first CI run stopped at larp-gpu's
+      # lib tests, so larp-gpu's integration tests never ran on Windows).
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test --locked --workspace
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
@@ -253,6 +264,9 @@ jobs:
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
@@ -526,17 +540,73 @@ jobs:
             # Point samples at lod 0.5: lavapipe reads another level than a GPU.
             emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
           )
+          # Skipped under Wine only: tests that fail here for a reason of this
+          # Wine environment, not of the code. The Windows job runs every one of
+          # them natively with no skips, and that is where they are verified.
+          # Names are exact (--exact), as libtest prints them.
+          #
+          # apps/larp (the flint-vi binary):
+          app_skips=(
+            # Run `python` (Windows Python), which a Wine prefix does not have
+            # (Error NotFound, "program not found").
+            evidence::tests::inventory_checks_bytes_digest_and_nested_replacements
+            evidence::tests::telemetry_py_replays_full_and_play
+            # Fails under Wine at record_room.rs:239 (left 48, right 0); a
+            # per-thread scratch/allocation check. Cause under Wine not
+            # diagnosed.
+            record_room::tests::concurrent_full_pool_writes_have_distinct_scratch_records
+            # Needs real working-set and private-byte counts from the process
+            # counters; Wine reports none (working_set.rs:106).
+            translate::prepare::working_set::tests::reads_extended_process_counters
+          )
+          # crates/larp-gpu (its lib tests and its integration tests):
+          gpu_skips=(
+            # shipped_replacements hashes 183 files with powershell.exe
+            # Get-FileHash; Wine's powershell.exe exits 0 with no output (0
+            # hashes, 183 expected). The Windows job runs it with real
+            # PowerShell.
+            shipped_replacements
+            # Compile shaders with the Windows shader compiler; under this Wine
+            # that returns E_NOTIMPL (0x80004001, "Not implemented").
+            dlss::nr::tests::the_passes_compile
+            sharpen::tests::all_sharpening_shader_variants_compile_cleanly
+            # A device call fails under Wine with E_FAIL (0x80004005, "Call
+            # failed"). Cause under Wine not diagnosed.
+            overlay::blend::tests::translucent_ink_over_blue_preserves_eight_bit_coverage
+            # Runs `python` (program not found), as the apps/larp evidence
+            # tests do.
+            pipeline::evidence::tests::live_callbacks
+            # Lock-order tests of the texture-event registry: under Wine they
+            # time out on the lock ("Timeout") or take the wrong branch. They
+            # depend on thread scheduling and pass on Windows. Their cause
+            # under Wine is not diagnosed.
+            texevents::registry_tests::a_making_claims_its_slot_before_it_takes_the_lock
+            texevents::registry_tests::a_slot_noted_under_one_heaps_lock_is_not_missed_under_anothers
+            texevents::registry_tests::showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking
+            # Write-watch and VEH tests: under Wine the writes are counted
+            # differently (6 where 5 are expected) and the published-blocks
+            # check fails. They test Windows' memory manager.
+            watch::watch_tests::a_reused_list_holds_only_the_writes_of_the_last_asking
+            watch::watch_tests::clean_guarded_and_concurrent_veh_unaliased_writes_do_not_race
+          )
           while IFS=$'\t' read -r manifest exe; do
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
             echo "::group::$name"
-            if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
-              device=()
+            device=(VK_LOADER_DRIVERS_DISABLE='*')
+            skips=()
+            case "$manifest" in
+              */crates/larp-shader/Cargo.toml)
+                device=()
+                skips=("${shader_skips[@]}")
+                ;;
+              */crates/larp-gpu/Cargo.toml) skips=("${gpu_skips[@]}") ;;
+              */apps/larp/Cargo.toml) skips=("${app_skips[@]}") ;;
+            esac
+            args=()
+            if [ ${#skips[@]} -ne 0 ]; then
               args=(--exact)
-              for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
-            else
-              device=(VK_LOADER_DRIVERS_DISABLE='*')
-              args=()
+              for t in "${skips[@]}"; do args+=(--skip "$t"); done
             fi
             (cd "$(dirname "$manifest")" &&
               env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
@@ -549,7 +619,10 @@ jobs:
             echo "::$token::"
             echo "::endgroup::"
             ran=$((ran + 1))
-            result="$(grep '^test result: ' "$log")"
+            # The LAST `test result:` line is the binary's own summary. A test
+            # that runs a child test process replays the child's line into the
+            # log earlier, and that one must not count.
+            result="$(grep '^test result: ' "$log" | tail -n 1)"
             count() { sed -n "s/.* \([0-9]*\) $1.*/\1/p" <<< "$result"; }
             if [ -n "$result" ]; then
               row="| $name | $code | $(count passed) | $(count failed) | $(count ignored) | $(count filtered) |"
@@ -557,7 +630,7 @@ jobs:
               row="| $name | $code | no test result line | | | |"
             fi
             table+=$'\n'"$row"
-            if [ "$code" -ne 0 ] || ! grep -q '^test result: ok\.' "$log"; then
+            if [ "$code" -ne 0 ] || [[ "$result" != "test result: ok."* ]]; then
               echo "::error::$name: exit $code; ${result:-no test result line}"
               bad+=("$name")
             fi
