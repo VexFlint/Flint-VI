@@ -1250,6 +1250,13 @@ struct Made {
     flags: u32,
 }
 
+/// Whether the render size differs from the last one given to the feature.
+/// A context made for the pictures outlives a profile change, so the change
+/// no longer starts a context with no history: it asks for a reset instead.
+fn render_changed(last: Option<[u32; 2]>, render: [u32; 2]) -> bool {
+    last.is_some_and(|last| last != render)
+}
+
 /// What FSR's context is made for, for pictures of `picture` and inputs of
 /// `render` (the frame's, in render pixels) with creation `flags`. The
 /// context takes inputs of any size up to its `max_render`, so that is the
@@ -1415,6 +1422,9 @@ struct Presenting {
     /// The next evaluation starts anew: the frame before it was not given
     /// to the feature.
     anew: bool,
+    /// The render size of the last frame given to the feature: a context
+    /// kept across a profile change is told of the new size by a reset.
+    last_render: Option<[u32; 2]>,
     failures: u32,
     kept_failures: u32,
 }
@@ -1450,6 +1460,7 @@ impl Presenting {
             cadence: Cadence::default(),
             earlier: None,
             anew: true,
+            last_render: None,
             failures: 0,
             kept_failures: 0,
         })
@@ -2104,7 +2115,10 @@ pub(crate) fn present(
         give_up(generator, format_args!("no textures for the generated frames"));
         return aside(p, failed);
     };
-    let reset = p.anew || inputs.reset || p.earlier.is_none();
+    let reset = p.anew
+        || inputs.reset
+        || p.earlier.is_none()
+        || render_changed(p.last_render, inputs.render);
     let mut feature = p.feature.clone().filter(|f| f.made_for == wanted);
     let mut made = None;
     // Why the generation failed, if it did.
@@ -2221,6 +2235,7 @@ pub(crate) fn present(
     }
     p.failures = 0;
     p.anew = false;
+    p.last_render = Some(inputs.render);
     p.earlier = Some(view);
     RESETS.fetch_add(u64::from(reset), Relaxed);
     GENERATED[generator.index()].fetch_add(u64::from(each), Relaxed);
@@ -2926,6 +2941,15 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+
+    #[test]
+    fn a_render_size_change_under_a_kept_context_asks_for_a_reset() {
+        use super::render_changed;
+        assert!(!render_changed(None, [2560, 1440]));
+        assert!(!render_changed(Some([2560, 1440]), [2560, 1440]));
+        assert!(render_changed(Some([2560, 1440]), [2227, 1253]));
+        assert!(render_changed(Some([1280, 720]), [2560, 1440]));
+    }
 
     #[test]
     fn a_profile_change_under_the_same_pictures_keeps_the_context() {
