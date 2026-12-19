@@ -341,15 +341,72 @@ fn taken() -> u64 {
     }
 }
 
+/// How long what is asked must stay as it is before the title is asked for
+/// its frame reset, so that stepping through the profiles in the settings
+/// menu costs one reset, for the profile it stops at, and not one for each
+/// step (each is seconds of the title's own work).
+const SETTLE: Duration = Duration::from_millis(750);
+
+/// What is asked while it differs from what the title was answered with:
+/// the value and since when it has stayed so, and whether the settings menu
+/// has closed since (the player is done choosing).
+#[derive(Default)]
+struct Settle {
+    pending: Option<(u64, Instant)>,
+    closed: bool,
+}
+
+impl Settle {
+    /// Whether the request for the frame reset is raised now, at a frame
+    /// that finds `asked` not what the title was answered with: it has been
+    /// asked for [`SETTLE`], or the menu closed on it. A change of what is
+    /// asked starts the wait again.
+    fn raise(&mut self, asked: u64, now: Instant, menu_closed: bool) -> bool {
+        let since = match self.pending {
+            Some((pending, since)) if pending == asked => since,
+            _ => {
+                self.closed = false;
+                self.pending = Some((asked, now));
+                now
+            }
+        };
+        self.closed |= menu_closed;
+        self.closed || now.saturating_duration_since(since) >= SETTLE
+    }
+
+    /// A frame finds what is asked as the title was answered.
+    fn settled(&mut self) {
+        *self = Settle::default();
+    }
+}
+
+static SETTLE_STATE: Mutex<Settle> = Mutex::new(Settle { pending: None, closed: false });
+
+/// The settings menu has closed: a change made in it is not waited on.
+pub fn menu_closed() {
+    MENU_CLOSED.store(true, Relaxed);
+}
+
+static MENU_CLOSED: AtomicBool = AtomicBool::new(false);
+
 /// The title's render thread begins a frame: while what is asked is not
 /// what the title was answered with, its request for the frame reset is
 /// raised, here and on this thread so that the frame's end finds it at its
 /// first test (module comment), and at every frame until the reset has
-/// taken it.
+/// taken it. Raised once what is asked has stayed as it is for [`SETTLE`]
+/// or the settings menu has closed, whichever is first, not at each step of
+/// a player going through the profiles.
 pub fn render_frame_begins() {
     let request = RESET_REQUEST.load(Relaxed);
     let taken = TAKEN.load(Relaxed);
-    if request != 0 && taken != NOT_TAKEN && taken != asked_for() {
+    let asked = asked_for();
+    let mut settle = SETTLE_STATE.lock().unwrap_or_else(|e| e.into_inner());
+    if request == 0 || taken == NOT_TAKEN || taken == asked {
+        settle.settled();
+        MENU_CLOSED.store(false, Relaxed);
+        return;
+    }
+    if settle.raise(asked, Instant::now(), MENU_CLOSED.swap(false, Relaxed)) {
         // SAFETY: the title's global in its mapped image, a byte its own
         // code sets to 1 (`frame_reset_request`) and reads on its update
         // and render threads.
@@ -2295,6 +2352,44 @@ pub(crate) fn signed_jitter(jitter: [f32; 2], negate: bool) -> [f32; 2] {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn the_reset_waits_for_a_profile_that_stays_and_a_closed_menu_does_not_wait() {
+        use super::{SETTLE, Settle};
+        use std::time::{Duration, Instant};
+        let t0 = Instant::now();
+        let ms = Duration::from_millis;
+        let mut s = Settle::default();
+        // One change: not at once, then promptly once it has stayed.
+        assert!(!s.raise(1, t0, false));
+        assert!(!s.raise(1, t0 + SETTLE - ms(1), false));
+        assert!(s.raise(1, t0 + SETTLE, false));
+        assert!(s.raise(1, t0 + SETTLE + ms(16), false));
+        // Stepping through profiles: each step starts the wait again, so
+        // nothing is raised until the player stops.
+        let mut s = Settle::default();
+        assert!(!s.raise(1, t0, false));
+        assert!(!s.raise(2, t0 + ms(500), false));
+        assert!(!s.raise(3, t0 + ms(1000), false));
+        assert!(!s.raise(3, t0 + ms(1000) + SETTLE - ms(1), false));
+        assert!(s.raise(3, t0 + ms(1000) + SETTLE, false));
+        // The menu closing on a change raises it at once; the close of an
+        // earlier one does not carry over to a later change.
+        let mut s = Settle::default();
+        assert!(!s.raise(1, t0, false));
+        assert!(s.raise(1, t0 + ms(10), true));
+        assert!(s.raise(1, t0 + ms(26), false));
+        assert!(!s.raise(2, t0 + ms(40), false));
+        // A change that is taken back before the wait is over raises nothing.
+        let mut s = Settle::default();
+        assert!(!s.raise(1, t0, false));
+        s.settled();
+        assert!(!s.raise(1, t0 + SETTLE + ms(5), false));
+        // A clock that steps back is a wait not over, not a panic.
+        let mut s = Settle::default();
+        assert!(!s.raise(1, t0 + ms(100), false));
+        assert!(!s.raise(1, t0, false));
+    }
+
     #[test]
     fn jitter_overrides_apply_only_to_the_selected_backend() {
         let j = [0.25, -0.5];

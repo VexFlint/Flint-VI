@@ -253,6 +253,8 @@ fn capture(s: &mut State, escape: bool, confirming: bool, raw_vks: &[u8]) -> boo
 pub(super) fn close(s: &mut State, sources: u32, now: Instant) {
     mnk::set_capturing_rebind(false);
     pointer::set_open(false);
+    // A profile chosen in the menu is taken now, not after its wait.
+    larp_gpu::dlss::menu_closed();
     let menu = &mut s.menu;
     menu.open = false;
     menu.armed = false;
