@@ -95,7 +95,7 @@ From the extracted Linux package, or from a source checkout:
 
 In an interactive terminal, `./linux/setup.sh` mirrors `Install-Flint-VI.bat`: it asks for your game folder (`kdialog`/`zenity` or terminal prompt), saves it to `~/.config/larp/linux.env`, creates desktop & application-menu shortcuts (**Flint-VI** and optional **Flint-VI (Light)**), and offers to start the game (`--no-shortcuts` skips shortcuts).
 
-See [docs/linux.md](docs/linux.md).
+The settings file is described in [linux/config.example.env](linux/config.example.env); `./linux/run.sh --help` lists the launch options.
 
 ## What Flint-VI adds over upstream `larp`
 
@@ -124,7 +124,7 @@ Everything else comes from upstream `larp`, merged regularly.
 | Laptop or PC with integrated graphics | In **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe` and set it to **High performance**. |
 | NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile` (sets the NVIDIA driver shader heap automatically). |
 
-Upstream's guides cover more cases: [troubleshooting and crash offsets](docs/troubleshooting-and-crashes.md), [setup and save migration](docs/setup-and-quickstart.md), [controls and input](docs/controls-and-input.md), [frame generation](docs/frame-generation.md), [FAQ](docs/faq.md) and every [`LARP_*` variable](docs/environment-variables.md). They were written for upstream's package: read `Larp\` as the Flint-VI folder and `larp.exe` as `flint-vi.exe`.
+Upstream's long user guides are not part of this tree. The Windows steps are in [HOW-TO-PLAY-Windows.txt](docs/launchers/HOW-TO-PLAY-Windows.txt); the engine's internals (architecture, shader cache, testing) are under [docs/development/](docs/development/architecture.md).
 
 ## Reporting bugs
 

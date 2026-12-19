@@ -95,7 +95,11 @@ jobs:
           )
 
           errors = []
-          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github')
+          # Every tree the engine ships or builds from. The dropper rule below keeps
+          # its own paths: scripts/ has two PowerShell files that download on
+          # purpose (get-runtimes.ps1, publish-mirror.ps1), not yet reviewed here.
+          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github',
+                        'shaders', 'scripts', 'tools', 'launcher', 'third-party')
           for root in scan_roots:
               if not os.path.exists(root):
                   continue
@@ -126,6 +130,22 @@ jobs:
               sys.exit(1)
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
+
+      # This repository takes no AI-attribution trailers. Only the pushed tip is
+      # checked for now (not the whole branch), so an older commit that already
+      # carries one does not fail every run before its history is settled. On a
+      # pull request the checkout is a merge commit, so check the PR head itself.
+      - name: Reject AI co-author trailers in the tip commit message
+        env:
+          TIP_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          msg="$(git log -1 --format=%B "$TIP_SHA")"
+          if printf '%s\n' "$msg" | grep -Eiq '^[[:space:]]*co-authored-by:.*(openbot|claude|anthropic|copilot|chatgpt|gemini|cursor)'; then
+            echo "::error::Commit $TIP_SHA carries an AI co-author trailer; remove it from the commit message."
+            printf '%s\n' "$msg" | grep -Ei '^[[:space:]]*co-authored-by:'
+            exit 1
+          fi
+          echo "No AI co-author trailer in $TIP_SHA."
 
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
@@ -243,33 +263,56 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # Pin DXC v1.8.2502 (matches shader_replace.rs DXC 1.8.2502.11 and
-      # v072_cache_compat hashes). The Windows Kits 10.0.26100.0 DXC on
-      # windows-latest/windows-2025 was updated to 1.9.2602.17, which emits
-      # different byte-for-byte DXIL containers.
-      - name: Install pinned DXC v1.8.2502
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
         if: steps.filter.outputs.code_changed == 'true'
         shell: powershell
-        env:
-          DXC_RELEASE: v1.8.2502
-          DXC_ASSET: dxc_2025_02_20.zip
-          DXC_SHA256: 70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ASSET
-          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502'
-          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$env:DXC_RELEASE/$env:DXC_ASSET"
-          curl.exe -fsSL -o $zip $url
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC from $url" }
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          if ($actual -ne $env:DXC_SHA256) {
-            throw "DXC SHA-256 mismatch: got $actual, expected $env:DXC_SHA256"
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
           }
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-          Remove-Item -LiteralPath $zip -Force
-          $dxc = Join-Path $dir 'bin\x64\dxc.exe'
-          if (-not (Test-Path -LiteralPath $dxc)) { throw "Missing $dxc" }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
           "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Pinned DXC=$dxc"
           & $dxc --version
 
@@ -306,12 +349,27 @@ jobs:
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --locked --release -p larp
 
+      # The binary and the replacement shaders it was built with, in the folder
+      # layout of a release (bin/flint-vi.exe, bin/shader-replace/). A tester
+      # who drops only the .exe on an older install would run it with that
+      # install's older shaders, so the shaders travel with it. Retired
+      # shaders are left out, as in a release package.
+      - name: Stage PR test package (binary + matching shaders)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf pr-package
+          mkdir -p pr-package/bin
+          cp target/release/flint-vi.exe pr-package/bin/flint-vi.exe
+          python tools/release/stage_shader_replace.py target/shader-replace pr-package/bin/shader-replace
+
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: flint-vi-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: target/release/flint-vi.exe
+          path: pr-package/
           retention-days: 7
           if-no-files-found: error
 

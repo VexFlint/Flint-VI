@@ -49,36 +49,62 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # Pin DXC v1.8.2502 (matches shader_replace.rs DXC 1.8.2502.11 and
-      # v072_cache_compat hashes). GitHub runners updated Windows Kits DXC to 1.9.
-      - name: Install pinned DXC v1.8.2502
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
         shell: powershell
-        env:
-          DXC_RELEASE: v1.8.2502
-          DXC_ASSET: dxc_2025_02_20.zip
-          DXC_SHA256: 70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ASSET
-          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502'
-          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$env:DXC_RELEASE/$env:DXC_ASSET"
-          curl.exe -fsSL -o $zip $url
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC from $url" }
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          if ($actual -ne $env:DXC_SHA256) {
-            throw "DXC SHA-256 mismatch: got $actual, expected $env:DXC_SHA256"
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
           }
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-          Remove-Item -LiteralPath $zip -Force
-          $dxc = Join-Path $dir 'bin\x64\dxc.exe'
-          if (-not (Test-Path -LiteralPath $dxc)) { throw "Missing $dxc" }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
           "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Pinned DXC=$dxc"
           & $dxc --version
 
       # windows-latest sets TEMP and TMP to an 8.3 short path, which two
       # dlss::nr::runtime tests refuse as a redirect; runner.temp has none.
       # (The `runner` context is not available in job-level `env:`.)
+      # --no-fail-fast: one failing test binary must not hide the ones after it.
       - name: Run workspace unit tests
         # Use Windows PowerShell 5.1 (not pwsh 7) so PSModulePath is not
         # polluted when v072_cache_compat spawns powershell.exe for Get-FileHash.
@@ -86,7 +112,7 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --workspace --locked
+        run: cargo test --workspace --locked --no-fail-fast
 
   build:
     name: Build & stage release packages
@@ -105,12 +131,23 @@ jobs:
       - name: Determine release tag
         id: tag
         shell: bash
+        # Inputs reach the script as environment variables, never as text
+        # spliced into it, and the tag must look like a version before any
+        # step builds a path or an archive name from it.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
           else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+            TAG="$GITHUB_REF_NAME"
           fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::The release tag must look like v1.2.3 or v1.2.3-rc1."
+            exit 1
+          fi
+          echo "name=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
@@ -118,36 +155,72 @@ jobs:
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      # Pin DXC v1.8.2502 (matches shader_replace.rs DXC 1.8.2502.11 and
-      # v072_cache_compat hashes). GitHub runners updated Windows Kits DXC to 1.9.
-      - name: Install pinned DXC v1.8.2502
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
         shell: powershell
-        env:
-          DXC_RELEASE: v1.8.2502
-          DXC_ASSET: dxc_2025_02_20.zip
-          DXC_SHA256: 70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85
         run: |
           $ErrorActionPreference = 'Stop'
-          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ASSET
-          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502'
-          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$env:DXC_RELEASE/$env:DXC_ASSET"
-          curl.exe -fsSL -o $zip $url
-          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC from $url" }
-          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
-          if ($actual -ne $env:DXC_SHA256) {
-            throw "DXC SHA-256 mismatch: got $actual, expected $env:DXC_SHA256"
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
           }
-          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
-          Remove-Item -LiteralPath $zip -Force
-          $dxc = Join-Path $dir 'bin\x64\dxc.exe'
-          if (-not (Test-Path -LiteralPath $dxc)) { throw "Missing $dxc" }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
           "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
           Write-Host "Pinned DXC=$dxc"
           & $dxc --version
 
       # The workspace release profile (lto = "fat", codegen-units = 1) applies here.
+      # VODKA_BUILD_ID (<12-digit commit>-<UTC time>), as scripts/build-release.ps1
+      # sets it, is embedded in the binary; without it the build reports "dev".
+      # shader-key then checks that the embedded translation manifest is current.
       - name: Build release binary and replacement shaders
-        run: cargo build --release --locked -p larp
+        shell: bash
+        run: |
+          set -euo pipefail
+          VODKA_BUILD_ID="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
+          export VODKA_BUILD_ID
+          echo "Build id: $VODKA_BUILD_ID"
+          cargo build --release --locked -p larp
+          # As build-release.ps1: no LARP_* variable in the environment (LARP_DXIL is one).
+          env -u LARP_DXIL ./target/release/flint-vi.exe shader-key
 
       - name: Fetch Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
         shell: pwsh
@@ -198,8 +271,7 @@ jobs:
             Get-Pinned "$fsr/signedbin/$name" "$rt/fsr/$name" $pins[$name]
             Assert-Signed "$rt/fsr/$name" 'Advanced Micro Devices'
           }
-          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/fsr/LICENSE.md" "$fsr/docs/license.md"
-          if ($LASTEXITCODE -ne 0) { throw 'FidelityFX license download failed' }
+          Get-Pinned "$fsr/docs/license.md" "$rt/fsr/LICENSE.md" '32357259B965D6A8001E9E508BA60EDA6034027C5923A7D226FFBAFF813C2BFB'
 
           # NVIDIA DLSS 310.9.16 signed DLLs (upscaler + frame generation) from NVIDIA/DLSS at tag v310.9.16;
           # its license allows them in an application's package, with the license beside them.
@@ -212,8 +284,7 @@ jobs:
             Get-Pinned "$dlss/lib/Windows_x86_64/rel/$name" "$rt/dlss/$name" $dlssPins[$name]
             Assert-Signed "$rt/dlss/$name" 'NVIDIA Corporation'
           }
-          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/dlss/LICENSE.txt" "$dlss/LICENSE.txt"
-          if ($LASTEXITCODE -ne 0) { throw 'DLSS license download failed' }
+          Get-Pinned "$dlss/LICENSE.txt" "$rt/dlss/LICENSE.txt" 'D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0'
 
           # Microsoft Visual C++ runtime, app-local (flint-vi.exe imports MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1).
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -231,17 +302,43 @@ jobs:
             Set-Content -LiteralPath "$rt/allowed-dlls.sha256" -Encoding ascii
           Remove-Item -Recurse -Force "$rt/tmp"
 
+      # The release carries the replacement shaders without the retired ones
+      # (scripts/build-release.ps1 does the same). The staged folder is then
+      # checked as the package will ship: exactly the expected files with the
+      # expected SHA-256 (v072_cache_compat), and the packaged shadow and
+      # facial-rig shaders through the runtime's own reader. Windows PowerShell
+      # 5.1 and runner.temp as in the unit-test job.
+      - name: Stage and verify the shader replacements
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath 'shader-package') { Remove-Item -Recurse -Force 'shader-package' }
+          python tools/release/stage_shader_replace.py target/shader-replace shader-package
+          if ($LASTEXITCODE -ne 0) { throw 'Staging the shader replacements failed' }
+          $package = (Resolve-Path 'shader-package').Path
+          $env:VODKA_SHADER_REPLACE_DIR = $package
+          cargo test --locked -p larp-gpu --test v072_cache_compat -- --exact shipped_replacements
+          if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail v072_cache_compat::shipped_replacements' }
+          Remove-Item Env:VODKA_SHADER_REPLACE_DIR
+          $env:LARP_SHADER_REPLACE = $package
+          cargo test --locked -p larp-gpu --lib packaged_ -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail the packaged_ tests' }
+
       - name: Stage release packages (GPL-3.0 code + pinned, signed Windows runtimes)
         shell: bash
+        env:
+          TAG: ${{ steps.tag.outputs.name }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.tag.outputs.name }}"
           STAGE="dist/stage"
           rm -rf dist
           mkdir -p "$STAGE/bin/shader-replace"
 
           cp target/release/flint-vi.exe "$STAGE/bin/flint-vi.exe"
-          cp -r target/shader-replace/. "$STAGE/bin/shader-replace/"
+          cp -r shader-package/. "$STAGE/bin/shader-replace/"
           cp LICENSE README.md "$STAGE/"
           printf '%s\n' "$TAG" > "$STAGE/VERSION"
           [ -d docs ] && cp -r docs "$STAGE/"
