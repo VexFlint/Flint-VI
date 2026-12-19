@@ -243,25 +243,35 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
-      # Pin Windows SDK 10.0.26100.0 DXC when installed (matches v072_cache_compat
-      # and upstream vodka v0.8.1 shader-replace hashes) and log available DXCs.
-      - name: Select Windows SDK DXC
+      # Pin DXC v1.8.2502 (matches shader_replace.rs DXC 1.8.2502.11 and
+      # v072_cache_compat hashes). The Windows Kits 10.0.26100.0 DXC on
+      # windows-latest/windows-2025 was updated to 1.9.2602.17, which emits
+      # different byte-for-byte DXIL containers.
+      - name: Install pinned DXC v1.8.2502
         if: steps.filter.outputs.code_changed == 'true'
         shell: powershell
+        env:
+          DXC_RELEASE: v1.8.2502
+          DXC_ASSET: dxc_2025_02_20.zip
+          DXC_SHA256: 70b1913a1bfce4a3e1a5311d16246f4ecdf3a3e613abec8aa529e57668426f85
         run: |
-          $kits = Join-Path ${env:ProgramFiles(x86)} 'Windows Kits\10\bin'
-          Get-ChildItem -LiteralPath $kits -Directory -ErrorAction SilentlyContinue | ForEach-Object {
-            $exe = Join-Path $_.FullName 'x64\dxc.exe'
-            if (Test-Path -LiteralPath $exe) {
-              Write-Host "Found DXC: $exe"
-              & $exe --version
-            }
+          $ErrorActionPreference = 'Stop'
+          $zip = Join-Path $env:RUNNER_TEMP $env:DXC_ASSET
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502'
+          $url = "https://github.com/microsoft/DirectXShaderCompiler/releases/download/$env:DXC_RELEASE/$env:DXC_ASSET"
+          curl.exe -fsSL -o $zip $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC from $url" }
+          $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $zip).Hash.ToLowerInvariant()
+          if ($actual -ne $env:DXC_SHA256) {
+            throw "DXC SHA-256 mismatch: got $actual, expected $env:DXC_SHA256"
           }
-          $pinned = Join-Path $kits '10.0.26100.0\x64\dxc.exe'
-          if (Test-Path -LiteralPath $pinned) {
-            "DXC=$pinned" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
-            Write-Host "Pinned DXC=$pinned"
-          }
+          Expand-Archive -LiteralPath $zip -DestinationPath $dir -Force
+          Remove-Item -LiteralPath $zip -Force
+          $dxc = Join-Path $dir 'bin\x64\dxc.exe'
+          if (-not (Test-Path -LiteralPath $dxc)) { throw "Missing $dxc" }
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned DXC=$dxc"
+          & $dxc --version
 
       # windows-latest sets TEMP and TMP to an 8.3 short path
       # (C:\Users\RUNNER~1\...). larp-gpu's NGX model-folder check takes a
