@@ -569,7 +569,17 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let opts = options(&path, &file);
+    let mut opts = options(&path, &file);
+    if larp_core::switch::on("LARP_LIGHT_MODE") {
+        let applied = apply_light_defaults(&mut opts);
+        if !applied.is_empty() {
+            println!(
+                "light mode     {} soft defaults applied (editable in F10): {}",
+                applied.len(),
+                applied.join(", ")
+            );
+        }
+    }
     for o in &opts {
         ours(o.def, o.written());
         if o.def.key == "frame_rate" {
@@ -590,6 +600,39 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
         let value = o.written()?;
         Some((o.def.key, o.number(value)))
     }).collect())
+}
+
+/// Soft defaults applied in memory when `LARP_LIGHT_MODE=1` (from
+/// `linux/run.sh --light` or `Play-Flint-VI-Light.bat`), only for options left
+/// at `default` in `settings.ini` and not pinned by an environment variable.
+///
+/// Only proven `Page::Picture` options belong here, never `Page::Untested`
+/// raw struct fields: `--console series-s` already configures the title's own
+/// low profile, and overriding untested fields on top of it triggered an
+/// assertion during world load. None of these pin their F10 row, nothing is
+/// written to `settings.ini`, and `upscaler_mode` is left out so the player
+/// chooses it freely in F10.
+const LIGHT_DEFAULTS: &[(&str, &str)] = &[("texture_detail", "1 level down"), ("frame_rate", "30")];
+
+/// Fills the options that are still at the title's own value with
+/// [`LIGHT_DEFAULTS`] and returns what it set, as `key=value`. A value from
+/// `settings.ini` or from an environment variable is never replaced.
+fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
+    let mut applied = Vec::new();
+    for &(key, value) in LIGHT_DEFAULTS {
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
+            continue;
+        };
+        if o.wanted.is_some() || o.env.is_some() {
+            continue;
+        }
+        if let Some(pick) = parse(o.def, value) {
+            o.wanted = pick;
+            o.running = pick;
+            applied.push(format!("{key}={value}"));
+        }
+    }
+    applied
 }
 
 /// The last valid file choice wins, with environment overrides taking
@@ -2202,5 +2245,84 @@ mod tests {
         }
         assert_eq!(parse(def, "0.75").unwrap(), Some(1), "a number names its choice too");
         assert_eq!(parse(def, "0.25"), Some(Some(3)));
+    }
+}
+
+#[cfg(test)]
+mod light_mode_tests {
+    use larp_game::settings::Page;
+
+    use super::{LIGHT_DEFAULTS, Opt, SETTINGS, apply_light_defaults, parse};
+
+    fn blank_opts() -> Vec<Opt> {
+        SETTINGS
+            .iter()
+            .map(|def| Opt { def, wanted: None, running: None, queued: None, title: None, env: None })
+            .collect()
+    }
+
+    fn opt<'a>(opts: &'a [Opt], key: &str) -> &'a Opt {
+        opts.iter().find(|o| o.def.key == key).unwrap()
+    }
+
+    #[test]
+    fn every_light_default_is_a_tested_picture_setting_and_leaves_upscaler_free() {
+        assert!(
+            !LIGHT_DEFAULTS.iter().any(|&(k, _)| matches!(k, "upscaler" | "upscaler_mode" | "resolution")),
+            "light defaults must not touch upscaler, upscaler_mode, or resolution"
+        );
+        for &(key, value) in LIGHT_DEFAULTS {
+            let def = SETTINGS
+                .iter()
+                .find(|s| s.key == key)
+                .unwrap_or_else(|| panic!("unknown LIGHT_DEFAULTS key `{key}`"));
+            assert_eq!(def.page, Page::Picture, "LIGHT_DEFAULTS must never touch Page::Untested fields (`{key}`)");
+            assert!(!def.at_launch(), "`{key}` is read from the file, not given at the launch");
+            assert!(matches!(parse(def, value), Some(Some(_))), "invalid LIGHT_DEFAULTS value `{value}` for `{key}`");
+        }
+    }
+
+    #[test]
+    fn light_defaults_fill_only_unset_options_without_pinning_env() {
+        let mut opts = blank_opts();
+        // A user who chose 60 fps in settings.ini keeps it.
+        let fps = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        fps.wanted = parse(fps.def, "60").unwrap();
+        fps.running = fps.wanted;
+
+        let applied = apply_light_defaults(&mut opts);
+        assert_eq!(applied, vec!["texture_detail=1 level down"]);
+
+        let fps = opt(&opts, "frame_rate");
+        assert_eq!(fps.text(fps.wanted), "60");
+        assert!(fps.env.is_none());
+
+        // A light default reaches the run (`written`) without pinning the F10 row.
+        let tex = opt(&opts, "texture_detail");
+        assert_eq!(tex.text(tex.wanted), "1 level down");
+        assert_eq!(tex.written(), Some(1.0));
+        assert!(tex.env.is_none());
+
+        // An option an environment variable pins is never overwritten.
+        let mut pinned = blank_opts();
+        let tex = pinned.iter_mut().find(|o| o.def.key == "texture_detail").unwrap();
+        tex.env = Some(("2 levels down".to_owned(), 2.0));
+        assert_eq!(apply_light_defaults(&mut pinned), vec!["frame_rate=30"]);
+        let tex = opt(&pinned, "texture_detail");
+        assert!(tex.wanted.is_none());
+        assert_eq!(tex.written(), Some(2.0));
+
+        // The upscaler is left completely alone.
+        let upscaler = opt(&opts, "upscaler_mode");
+        assert!(upscaler.wanted.is_none() && upscaler.env.is_none());
+    }
+
+    #[test]
+    fn light_defaults_change_nothing_else() {
+        let mut opts = blank_opts();
+        let applied = apply_light_defaults(&mut opts);
+        assert_eq!(applied, vec!["texture_detail=1 level down", "frame_rate=30"]);
+        let touched: Vec<&str> = opts.iter().filter(|o| o.wanted.is_some()).map(|o| o.def.key).collect();
+        assert_eq!(touched, vec!["frame_rate", "texture_detail"], "only the safe Picture options");
     }
 }
