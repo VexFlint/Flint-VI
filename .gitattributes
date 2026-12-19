@@ -14,3 +14,6 @@ docs/linux.md text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
 docs/launchers/*.txt text eol=crlf
+# Shader replacement sources are hashed byte for byte (shipped_replacements).
+# Windows autocrlf would turn them into CRLF and break every SHA-256.
+shaders/** text eol=lf
