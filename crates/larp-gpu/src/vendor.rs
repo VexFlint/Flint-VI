@@ -424,6 +424,17 @@ pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
 }
 
+/// The host device is on an AMD GPU (once the host is chosen; before, no):
+/// for AMD's driver extensions, which only an AMD driver answers.
+pub(crate) fn amd() -> bool {
+    policy().vendor == Vendor::Amd
+}
+
+/// The process runs under Wine/Proton (known before the host is chosen).
+pub(crate) fn wine() -> bool {
+    crate::host::on_wine()
+}
+
 /// For wording only: the host device is on an RTX 50 GPU, which has every
 /// DLSS frame generation rate natively.
 pub(crate) fn blackwell_gpu() -> bool {

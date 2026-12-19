@@ -261,6 +261,11 @@ pub fn offered() -> Result<(Generator, u32), String> {
     })
 }
 
+/// The count last given to [`ask`] (0: off).
+pub(crate) fn asked_count() -> u32 {
+    ASKED.load(Relaxed)
+}
+
 /// Asks for `count` frames generated to each of the title's (0: off), from
 /// any thread at any time; taken at the title's next present. What will be
 /// generated: `count` within what [`offered`] says, 0 where it offers none.

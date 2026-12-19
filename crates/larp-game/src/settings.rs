@@ -33,6 +33,9 @@ pub enum Target {
     /// The driver's low latency mode (`larp_gpu::reflex`): 0 off, 1 on,
     /// 2 on with boost.
     Reflex,
+    /// AMD Anti-Lag 2 (`larp_gpu::antilag`): 0 off, 1 on; left at default
+    /// it is on with an AMD card, off with any other.
+    AntiLag2,
     /// Experimental NVIDIA Reflex 2 Frame Warp: 0 off (default), 1 on.
     FrameWarp,
     /// The most Frame Warp turns a frame, in degrees
@@ -125,6 +128,7 @@ impl Target {
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
             Target::Reflex => Some("on"),
+            Target::AntiLag2 => Some("on with an AMD card, else off"),
             Target::FrameWarp => Some("off"),
             Target::FrameWarpReach => Some("1.9"),
             Target::FrameGeneration => Some("off"),
@@ -154,6 +158,7 @@ impl Target {
             Target::Field { .. } | Target::OutputSize { .. } | Target::DrawScale => true,
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -703,6 +708,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("off", 0.0), c("on", 1.0), c("boost", 2.0)],
         when: When::Now,
         env: Some("LARP_REFLEX"),
+    },
+    Setting {
+        key: "antilag2",
+        page: Page::Picture,
+        label: "AMD Anti-Lag 2",
+        about: "Starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.",
+        target: Target::AntiLag2,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_ANTILAG2"),
     },
     Setting {
         key: "frame_warp",

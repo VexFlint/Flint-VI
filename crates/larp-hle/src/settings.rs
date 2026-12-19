@@ -284,7 +284,9 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             _ => None,
         },
         // One of the option's own values, by its text.
-        Target::Reflex => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        Target::Reflex | Target::AntiLag2 => {
+            s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value)
+        }
         // `frame_warp` is intentionally settings-only (`env: None`).
         Target::FrameWarp => None,
         // Degrees, using the exact same parse + clamp policy as `larp_gpu::framewarp`.
@@ -374,6 +376,9 @@ fn ours(def: &Setting, value: Option<f64>) {
             Some(2.0) => Mode::Boost,
             _ => Mode::On,
         }),
+        // On at 1; at default, on with an AMD card (told at the first tick,
+        // when the card is known).
+        Target::AntiLag2 => larp_gpu::antilag::set(value.map(|v| v == 1.0)),
         Target::FrameWarp => larp_gpu::framewarp::set_mode(larp_gpu::framewarp::Mode::from_u8(
             value.unwrap_or(0.0) as u8,
         )),
@@ -441,6 +446,7 @@ fn ours_status(def: &Setting) -> String {
         }
         Target::RainFix => String::new(),
         Target::Reflex => larp_gpu::reflex::status(),
+        Target::AntiLag2 => larp_gpu::antilag::status(),
         Target::FrameWarp | Target::FrameWarpReach => larp_gpu::framewarp::status(),
         Target::FrameGeneration => larp_gpu::dlssfg::status(),
         Target::Upscaler | Target::UpscalerScale => larp_gpu::dlss::status(),
@@ -916,6 +922,7 @@ unsafe fn get(block: *const u8, target: Target) -> Option<f64> {
             )),
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler
@@ -962,6 +969,7 @@ unsafe fn put(block: *mut u8, target: Target, v: f64) {
             }
             Target::UpscalerScale
             | Target::Reflex
+            | Target::AntiLag2
             | Target::FrameWarp
             | Target::FrameWarpReach
             | Target::Upscaler

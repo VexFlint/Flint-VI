@@ -202,6 +202,9 @@ options! {
             .when(|v| v("frame_generation") > 0.0),
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
+        "antilag2" => row("AMD Anti-Lag 2",
+            "Makes the game react faster to your input on AMD GPUs. It turns itself off while frame generation \
+             is on."),
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
              frame generation or with frame generation off."),
