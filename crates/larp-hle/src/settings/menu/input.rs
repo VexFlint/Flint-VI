@@ -94,6 +94,14 @@ pub(super) fn poll(s: &mut State, held: u32, anything: bool, raw_vks: &[u8]) -> 
 }
 
 pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], now: Instant) -> bool {
+    let open_requested = OPEN_REQUESTED.swap(false, Ordering::AcqRel);
+    poll_requested(s, held, anything, raw_vks, now, open_requested)
+}
+
+/// [`poll_at`] with the pause menu's open request given, so a test needs no shared flag.
+pub(super) fn poll_requested(
+    s: &mut State, held: u32, anything: bool, raw_vks: &[u8], now: Instant, open_requested: bool,
+) -> bool {
     // Switching between Escape and B without releasing both is still one
     // Back action, but a different button must not prolong the closing press.
     let escape_pressed = held & BACK != 0 && s.menu.held & BACK == 0;
@@ -104,9 +112,12 @@ pub(super) fn poll_at(s: &mut State, held: u32, anything: bool, raw_vks: &[u8], 
     s.menu.held = held;
 
     // F10 always wins, even during the release wait or a simultaneous click.
-    if pressed & TOGGLE != 0 {
+    // The pause menu's own entry only ever opens the menu.
+    if open_requested || pressed & TOGGLE != 0 {
         if s.menu.open {
-            act(s, Action::Close(TOGGLE), now);
+            if !open_requested {
+                act(s, Action::Close(TOGGLE), now);
+            }
         } else {
             s.menu.open = true;
             s.menu.swallow = None;

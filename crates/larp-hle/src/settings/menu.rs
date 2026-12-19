@@ -13,6 +13,7 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use larp_gpu::overlay;
@@ -23,6 +24,15 @@ use catalog::{Item, Tab};
 use controls::Id;
 pub use input::{input, input_with_keys};
 pub(crate) use input::{input_with_pad_ids, suspend};
+
+/// Set by the pause menu's own entry; the next input poll opens the menu.
+static OPEN_REQUESTED: AtomicBool = AtomicBool::new(false);
+
+/// Schedules an open on the input poll, so the press that chose the entry is
+/// consumed like F10's.
+pub(super) fn request_open() {
+    OPEN_REQUESTED.store(true, Ordering::Release);
+}
 
 /// The menu's actions, as bits of what is held.
 pub const UP: u32 = 1;

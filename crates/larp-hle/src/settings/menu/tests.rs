@@ -1038,3 +1038,27 @@ fn a_pinned_generator_still_warns_when_it_is_not_loaded() {
         assert!(v.info.notice.as_ref().unwrap().contains("not installed"));
     }
 }
+
+#[test]
+fn the_pause_menu_entry_opens_the_menu_but_never_closes_it() {
+    let mut s = open_menu();
+    s.menu = Menu::default();
+    assert!(!s.menu.open);
+    let now = Instant::now();
+
+    // Nothing requested, nothing pressed: the menu stays shut.
+    assert!(!input::poll_requested(&mut s, 0, false, &[], now, false));
+    assert!(!s.menu.open);
+
+    // The pause menu's entry opens it.
+    assert!(input::poll_requested(&mut s, 0, false, &[], now, true));
+    assert!(s.menu.open && s.menu.swallow.is_none());
+
+    // A second request while it is open keeps it open (F10 would close it).
+    assert!(input::poll_requested(&mut s, 0, true, &[], now, true));
+    assert!(s.menu.open);
+
+    // F10 still toggles it shut.
+    assert!(input::poll_requested(&mut s, TOGGLE, true, &[0x79], now, false));
+    assert!(s.menu.swallow.is_some());
+}

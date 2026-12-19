@@ -257,6 +257,22 @@ pub fn run(
             }
         }
     }
+    // The pause menu's own rows (LARP settings, Exit Game). Only the build
+    // whose offsets they were found on takes them; any other title runs as before.
+    let pause_build = larp_game::identify(&hash)
+        .is_some_and(|build| build.blake3 == larp_game::KNOWN_BUILDS[0].blake3);
+    if pause_build {
+        // The one script-event hook, before any module registers a receiver:
+        // the pause menu's entry and Exit Game share it.
+        // SAFETY: the recognized title image is mapped and has not started yet.
+        let events = unsafe { larp_hle::scriptevents::install(&image) };
+        if let Err(why) = install_pause_after_dispatcher(events, || {
+            // SAFETY: the recognized title image is mapped and has not started yet.
+            unsafe { larp_hle::settings::pause::install(&image) }
+        }) {
+            tracing::warn!(why, "pause menu: installation skipped");
+        }
+    }
     // DualSense adaptive triggers, R2 notch, PS5 rumble curve, light bar and
     // USB haptics (ported from larpcity/larp #1525/#1380/#1672): hooks into
     // the title before it runs, and their release when `run` returns.
@@ -367,6 +383,23 @@ pub fn run(
     }
     println!("title exited with {code}");
     Ok(())
+}
+
+fn install_pause_after_dispatcher(
+    dispatcher: Result<(), &'static str>,
+    install_pause: impl FnOnce() -> Result<(), &'static str>,
+) -> Result<(), &'static str> {
+    dispatcher.and_then(|()| install_pause())
+}
+
+#[cfg(test)]
+#[test]
+fn pause_hooks_are_not_installed_without_the_dispatcher() {
+    assert_eq!(
+        install_pause_after_dispatcher(Err("slot write failed"), || panic!("pause hooks ran")),
+        Err("slot write failed"),
+    );
+    assert_eq!(install_pause_after_dispatcher(Ok(()), || Ok(())), Ok(()));
 }
 
 /// The title's calls into the console's ray-tracing structure builder

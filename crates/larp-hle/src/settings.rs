@@ -29,6 +29,7 @@
 mod file;
 mod menu;
 mod panels;
+pub mod pause;
 
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
