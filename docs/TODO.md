@@ -1,22 +1,26 @@
 # Flint-VI: what to fix next
 
-Working list after the v0.5.0 release (tag `v0.5.0`, commit `79c9d9f7`). Work branch: `dev/v0.5.1`.
+Working list after the v0.5.0 release (tag `v0.5.0`, commit `79c9d9f7`).
+
+- **v0.5.1:** small fix release: frame generation starts on Inherit (item 1) and this list.
+- **v0.5.2:** AMD Ray Regeneration (FSR Redstone, item 2).
+
 Tick an item only after it is tested; say how it was tested next to it.
 
-## Now: v0.5.0 follow-up
+## v0.5.1 (fix release)
 
 ### 1. Frame generation must start on "Inherit"
 
-Status: **done in `dev/v0.5.1` (launcher Rust tests pass for it); not yet checked in the launcher UI.**
+Status: **done, on `main` (PR #36); ships in v0.5.1.** Launcher Rust tests pass for it; not yet checked in the
+launcher UI.
 
 Details in item 2b below, kept for the record.
 
-## Next: v0.5.1
+## v0.5.2
 
 ### 2. AMD Ray Regeneration (FSR Redstone denoiser)
 
-Status: **on hold until v0.5.0 is settled on `main` and tested on Windows.** Research is done; the steps
-below are the plan for v0.5.1.
+Status: **planned for v0.5.2.** Research is done; the steps below are the plan.
 
 What is already known:
 
@@ -34,7 +38,7 @@ What is already known:
 
 Steps, in order (each one has its check):
 
-- [ ] Bring the smoke harness onto `dev/v0.5.1` (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
+- [ ] Bring the smoke harness onto the v0.5.2 work branch (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
       before rc4). Check: `cargo xwin check` clean, harness still runs.
 - [ ] Step 1b: one minimal **dispatch** in the same harness. Check: returns OK and the log shows the pipeline
       being built under vkd3d-proton (this is what proves FP8/WMMA works).
@@ -83,12 +87,12 @@ Settings → Launcher → "Launch overrides" and switches it to Inherit.
 
 ### 5. Release follow-up for v0.5.0
 
-- [ ] `main` still points at v0.4.5.1; PR #35 is a draft. Merge only when Vex says so.
+- [x] `main` holds v0.5.0: PR #35 merged on 2026-12-20.
 - [ ] Final review of the v0.5.0 diff (Rook) and the security audit (Warden) were skipped before publishing.
 - [ ] Not tested: the published Windows zip and its installer on a clean Windows install.
 - [ ] Not measured: FPS against rc3 / v0.4.5.1 on the same scene; the opening cutscene ("NINE MONTHS AGO") on
       v0.5.0 with ray tracing on.
-- [ ] Commit `48d7a09c` still carries an AI co-author trailer. Removing it needs a force push: Vex decides.
+- [x] AI co-author trailers in history (`48d7a09c` and nine commits of 2026-12-12): Vex decided to keep them.
 
 ### 6. 4 GB cards (tests on an RTX 3050 Laptop 4 GB, Windows 11, 19 and 20 Dec 2026)
 
