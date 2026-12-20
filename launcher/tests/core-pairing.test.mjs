@@ -75,7 +75,7 @@ test('startup publishes both paths before automatic installs, switch commits onl
   assert.equal(s.setupChecks[0].detail, bundled)
   assert.equal(s.pathStates.larpExe.state, 'ok')
   assert.equal(s.runtimesChecked, true)
-  assert.equal(s.automaticRuntimeIds('startup', s, s.packages).length, 1)
+  assert.equal(s.automaticRuntimeIds('startup', s, s.packages).length, 0)
   assert.equal(s.calls.filter(x => x === 'save_config').length, 1)
 })
 
@@ -86,7 +86,7 @@ test('Keep persists only for the two build IDs and never changes the selected pa
   await s.resolveCoreMismatch('keep')
   assert.equal(s.host.hidden, true)
   assert.equal(s.config.paths.larpExe, old)
-  assert.equal(s.automaticRuntimeIds('startup', s, s.packages).length, 1)
+  assert.equal(s.automaticRuntimeIds('startup', s, s.packages).length, 0)
   assert.ok(!s.saved)
   for (const [override, hidden] of [[{}, true], [{ launcherBuild: 'newer' }, false], [{ selectedBuild: 'other' }, false]]) {
     const next = fixture(storage)

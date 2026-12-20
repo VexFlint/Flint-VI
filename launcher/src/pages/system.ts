@@ -1,5 +1,6 @@
 import { renderRunnerSetup, setupReport } from '../runner-settings'
 import { backendText } from '../backend-text'
+import { confirmAction } from '../confirm'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
 import { applyPresetSettings, consoleProfileEdit } from '../graphics-presets'
@@ -41,10 +42,27 @@ function runtimeDot(status: string): string {
   return status === 'Verified' ? 'ok' : status === 'Installed' ? 'warn' : status === 'Downloading' ? 'live' : 'hollow'
 }
 
+function runtimeDisclosure(id: string): { approxBytes: number; origin: string; licenseName: string } | undefined {
+  switch (id) {
+    case 'agility': return { approxBytes: 3_900_000, origin: 'Microsoft Corporation (api.nuget.org)', licenseName: 'Microsoft DirectX SDK License' }
+    case 'sdl': return { approxBytes: 1_600_000, origin: 'libsdl-org (github.com/libsdl-org/SDL)', licenseName: 'zlib License' }
+    case 'dlss': return { approxBytes: 49_300_000, origin: 'NVIDIA Corporation (github.com/NVIDIA/DLSS)', licenseName: 'NVIDIA DLSS SDK License' }
+    case 'dlss-rr': return { approxBytes: 52_400_000, origin: 'NVIDIA Corporation (github.com/NVIDIA/DLSS)', licenseName: 'NVIDIA DLSS SDK License' }
+    case 'dlss-latewarp': return { approxBytes: 15_700_000, origin: 'NVIDIA Corporation (github.com/skuza-oss/vodka-runtimes)', licenseName: 'NVIDIA NGX SDK License' }
+    case 'dlss-int8': return { approxBytes: 165_700_000, origin: 'sdli1995 (github.com/sdli1995/dlssg_for_sm86)', licenseName: 'Third-Party Notices (bundled)' }
+    case 'fsr': return { approxBytes: 14_800_000, origin: 'AMD (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)', licenseName: 'MIT License' }
+    case 'xess': return { approxBytes: 58_700_000, origin: 'Intel Corporation (github.com/intel/xess)', licenseName: 'Intel Simplified Software License' }
+    case 'streamline': return { approxBytes: 36_800_000, origin: 'NVIDIA Corporation (github.com/NVIDIA-RTX/Streamline)', licenseName: 'MIT / NVIDIA RTX SDK License' }
+    case 'mfg': return { approxBytes: 320_000, origin: 'dashdogy (github.com/dashdogy/MFG-Unlocker)', licenseName: 'Open Source (GitHub Release)' }
+    default: return undefined
+  }
+}
+
 function renderRuntimeRow(pkg: Package): string {
   const id = esc(pkg.id)
   const status = state.runtimeProgress?.id === pkg.id ? 'Downloading' : pkg.status
   const unavailable = !state.config.paths.larpExe || state.runtimeLoading
+  const disclosure = runtimeDisclosure(pkg.id)
   return `
     <article class="runtime-row">
       <div class="runtime-info">
@@ -53,6 +71,7 @@ function renderRuntimeRow(pkg: Package): string {
           <h3 class="runtime-title" id="package-${id}">${tx(pkg.title)}</h3>
         </div>
         ${pkg.detail && pkg.detail !== pkg.title ? `<p class="runtime-detail">${tx(pkg.detail)}</p>` : ''}
+        ${disclosure ? `<p class="runtime-files-note">~${esc(formatBytes(disclosure.approxBytes))} · ${esc(disclosure.origin)} · ${esc(disclosure.licenseName)}</p>` : ''}
         ${pkg.missing.length ? `<p class="runtime-files-note">${tx('Missing: {0}', pkg.missing.join(', '))}</p>` : ''}
         ${pkg.mismatched.length ? `<p class="runtime-files-note">${tx('SHA-256 differs: {0}', pkg.mismatched.join(', '))}</p>` : ''}
       </div>
@@ -239,46 +258,62 @@ export function finishRuntimeInstall(): void {
   state.runtimeAuto?.settled()
 }
 
+async function confirmRuntimeDownload(ids: string[]): Promise<boolean> {
+  if (state.tab !== 'System') {
+    state.tab = 'System'
+    views.renderPane()
+    views.updateChrome()
+  }
+  const rows = ids.map(id => {
+    const pkg = state.packages.find(item => item.id === id)
+    const name = t(pkg?.title ?? id)
+    const info = runtimeDisclosure(id)
+    const details = info
+      ? `~${formatBytes(info.approxBytes)} · ${info.origin} · ${info.licenseName} · SHA-256`
+      : 'SHA-256'
+    return `<li><strong>${esc(name)}</strong><br><small>${esc(details)}</small></li>`
+  }).join('')
+  const firstTitle = state.packages.find(item => item.id === ids[0])?.title ?? ids[0]
+  const heading = ids.length > 1 ? t('Install recommended') : t('Install {0}', t(firstTitle))
+  return confirmAction(heading, `<ul class="runtime-confirm-list">${rows}</ul>`, t('Download and install'))
+}
+
 async function installRuntimeIds(ids: string[], trigger?: import('../runtime-auto').RuntimeTrigger, batch?: number): Promise<void> {
   const larpExe = state.config.paths.larpExe
+  if (trigger || state.runtimeBusy || state.setupBusy || state.updateInstalling || state.process?.active ||
+      state.starting || !larpExe || !ids.length) return
+  if (state.runtimeAuto?.active) return
+  if (!(await confirmRuntimeDownload(ids))) return
   if (state.runtimeBusy || state.setupBusy || state.updateInstalling || state.process?.active ||
-      (state.starting && !trigger) || !larpExe || !ids.length) return
-  if (!trigger) {
-    if (state.runtimeAuto?.active) return
-    state.runtimeAuto?.retry(ids)
-    state.runtimeBusy = true
-    setNotice()
-  }
+      state.starting || larpExe !== state.config.paths.larpExe) return
+  state.runtimeAuto?.retry(ids)
+  state.runtimeBusy = true
+  setNotice()
   const request = ++state.runtimeRequest
   state.runtimeLoading = false
   try {
-    if (!trigger && ids.length > 1) batch = await invoke<number>('begin_runtime_batch', { automatic: false })
+    if (ids.length > 1) batch = await invoke<number>('begin_runtime_batch', { automatic: false })
     for (const id of ids) {
-      // An edit can switch providers or disable an opt-in while the previous DLL downloads.
       if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe ||
           state.process?.active || state.setupBusy || state.updateInstalling) return
-      if (trigger && state.runtimeAuto?.canceling) return
-      if (trigger && (!state.config.launch.autoRuntimes || !selectedRuntimes().pending.some(pkg => pkg.id === id && pkg.status === 'Missing')
-          || (id === 'fsr' && state.config.linux?.fsr))) continue
       const title = state.packages.find(pkg => pkg.id === id)?.title ?? id
       state.runtimeProgress = { id, message: t('Installing {0}…', t(title)), bytes: 0, total: null }
       if (state.tab === 'Settings' && (state.settingsTab === 'graphics' || state.search || state.changedOnly)) {
         views.refreshSettingsViewPreservingFocus()
       } else views.updateChrome()
       drawRuntimeProgress()
-      const packages = await invoke<Package[]>('install_runtimes', { larpExe, id, automatic: !!trigger, batch })
+      const packages = await invoke<Package[]>('install_runtimes', { larpExe, id, automatic: false, batch })
       if (request !== state.runtimeRequest || larpExe !== state.config.paths.larpExe) return
       state.packages = packages
       state.runtimesChecked = true
       state.runtimeAuto?.settled()
     }
-    if (!trigger) setNotice(t('Runtime installation complete.'))
+    setNotice(t('Runtime installation complete.'))
   } catch (error) {
-    if (trigger) throw error
     if (request === state.runtimeRequest) await refreshRuntimes(false)
     setNotice(error, true)
   } finally {
-    if (!trigger) finishRuntimeInstall()
+    finishRuntimeInstall()
   }
 }
 

@@ -660,6 +660,11 @@ async fn install_runtimes(
     let state = state.inner().clone();
     async_runtime::spawn_blocking(move || {
         let automatic = automatic.unwrap_or(false);
+        if automatic {
+            return Err(RuntimeFailure::Message(
+                "Automatic runtime downloads are disabled; confirm in System -> Runtimes.".into(),
+            ));
+        }
         // Keep the guard until runtime_operation has released the installation lock.
         let (lease, _auto_guard) = claim_runtime_batch(&state, automatic, batch)?;
         runtime_operation(&state, &larp_exe, automatic, |root| {

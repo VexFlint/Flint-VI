@@ -646,7 +646,7 @@ mod tests {
         config.launch.game_language = "fr-FR".into();
         config.launch.disable_native_mods = true;
         config.launch.auto_minimize = false;
-        config.launch.auto_runtimes = false;
+        config.launch.auto_runtimes = true;
         config.launch.gpu_crash_diagnostics = true;
         let (mut config, _) = edit(base, config, Action::Create("Mine".into())).unwrap();
         config.launch.mip_bias = Some(-0.5);
@@ -661,7 +661,7 @@ mod tests {
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
         assert_eq!(shared["launch"]["autoMinimize"], true);
-        assert_eq!(shared["launch"]["autoRuntimes"], true);
+        assert_eq!(shared["launch"]["autoRuntimes"], false);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
         shared["launch"]["ultimateEdition"] = false.into();
@@ -677,7 +677,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(config.launch.auto_runtimes);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert!(
             config.profiles["Mine"]
@@ -697,7 +697,7 @@ mod tests {
         assert_eq!(config.launch.mfg_unlocker, local);
         assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
-        assert!(!config.launch.auto_runtimes);
+        assert!(config.launch.auto_runtimes);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
         assert_eq!(Config::load(base).unwrap().active_profile, "Default");
         let (config, _) = edit(base, config, Action::Select("Mine (2)".into())).unwrap();

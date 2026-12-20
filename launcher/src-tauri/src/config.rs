@@ -178,7 +178,7 @@ impl Default for LaunchOptions {
             perf_overlay: false,
             hide_pipeline_banner: false,
             auto_minimize: true,
-            auto_runtimes: true,
+            auto_runtimes: false,
             game_language: "auto".into(),
             ultrawide: false,
             disable_native_mods: false,
@@ -633,14 +633,14 @@ mod tests {
     use super::*;
 
     #[test]
-    fn auto_runtimes_defaults_on_and_round_trips_without_forking_default() {
+    fn auto_runtimes_defaults_off_and_round_trips_without_forking_default() {
         let mut config: Config = serde_json::from_str(r#"{"launch":{"autoMinimize":false}}"#).unwrap();
-        assert!(config.launch.auto_runtimes);
-        config.launch.auto_runtimes = false;
+        assert!(!config.launch.auto_runtimes);
+        config.launch.auto_runtimes = true;
         let saved = serde_json::to_value(&config).unwrap();
-        assert_eq!(saved["launch"]["autoRuntimes"], false);
+        assert_eq!(saved["launch"]["autoRuntimes"], true);
         let mut restored: Config = serde_json::from_value(saved).unwrap();
-        assert!(!restored.launch.auto_runtimes);
+        assert!(restored.launch.auto_runtimes);
         assert!(!restored.migrate_profiles());
     }
 

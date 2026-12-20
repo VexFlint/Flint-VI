@@ -15,16 +15,6 @@ use zip::ZipArchive;
 
 const MAX_DOWNLOAD: u64 = 512 * 1024 * 1024;
 const MAX_MEMBER: u64 = 192 * 1024 * 1024;
-const NR_DLL: &str = "nvngx_dlssnr.dll";
-// Only the pinned NR archive and its two known DLLs need higher limits.
-const NR_ARCHIVE_SIZE: u64 = 745_405_590;
-const NR_MAX_MEMBER: u64 = 276_162_560;
-
-#[cfg(windows)]
-const NR_ARCHIVE: Source = Source::Archive {
-    url: "https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip",
-    pin: Some("ccdaeed76f8a1cf4247909b11635b79aa23a727012a7baf867c8b4796f7488e4"),
-};
 
 struct Member {
     name: &'static str,
@@ -34,11 +24,7 @@ struct Member {
 
 impl Member {
     fn size_limit(&self) -> u64 {
-        if self.name == NR_DLL {
-            NR_MAX_MEMBER
-        } else {
-            MAX_MEMBER
-        }
+        MAX_MEMBER
     }
 
     const fn new(name: &'static str, in_archive: &'static str, sha256: &'static str) -> Self {
@@ -70,16 +56,8 @@ struct Package {
 }
 
 impl Package {
-    fn is_nr(&self) -> bool {
-        matches!(self.id, "dlss-nr" | "dlss-nr-compat")
-    }
-
     fn download_limit(&self) -> u64 {
-        if self.is_nr() {
-            NR_ARCHIVE_SIZE
-        } else {
-            MAX_DOWNLOAD
-        }
+        MAX_DOWNLOAD
     }
 }
 
@@ -168,34 +146,6 @@ const PACKAGES: &[Package] = &[
             "nvngx_latewarp.dll",
             "",
             "4cd075c1602458f731480db39c8c84965fb15c36e77c5ecc3304a6c199a893d2",
-        )],
-    },
-    // The two openNR 310.9.16 reference hashes identify the signed input and
-    // unsigned FP16 output. Never put the latter on the NGX search path.
-    #[cfg(windows)]
-    Package {
-        id: "dlss-nr",
-        title: "DLSS 5 Neural Rendering 310.9.16 (RTX 50, NVIDIA-signed)",
-        detail: "Experimental",
-        folder: "dlss",
-        source: NR_ARCHIVE,
-        members: &[Member::new(
-            NR_DLL,
-            "OptiScaler/streamline/nvngx_dlssnr.dll",
-            "2bc19bc09a7b89dd44f73e2ac0108fcc586e2154bdd0830f242f4f040e28789f",
-        )],
-    },
-    #[cfg(windows)]
-    Package {
-        id: "dlss-nr-compat",
-        title: "DLSS 5 Neural Rendering 310.9.16 (RTX 20/30/40, unsigned openNR)",
-        detail: "Experimental",
-        folder: "dlss-nr-compat",
-        source: NR_ARCHIVE,
-        members: &[Member::new(
-            NR_DLL,
-            NR_DLL,
-            "cdfa6c1ec784867182164c7836f324f087b5c9f374d0c9fe46f54999feabf3ed",
         )],
     },
     Package {
@@ -798,41 +748,9 @@ pub(crate) fn open_runtime_folder(larp_exe: PathBuf, id: Option<String>) -> crat
     })())
 }
 
-// Keep the two NR directories distinct even if one is a junction to the
-// other. Deny directory renames but allow staging and renaming files inside.
 fn prepare_dir(root: &Path, package: &Package) -> Result<(PathBuf, Option<File>)> {
     let dir = root.join(package.folder);
     fs::create_dir_all(&dir)?;
-    #[cfg(windows)]
-    if package.is_nr() {
-        use std::os::windows::fs::{MetadataExt, OpenOptionsExt};
-        use windows::Win32::Storage::FileSystem::{
-            FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS, FILE_FLAG_OPEN_REPARSE_POINT,
-            FILE_SHARE_READ, FILE_SHARE_WRITE,
-        };
-        let guard = File::options()
-            .read(true)
-            .share_mode((FILE_SHARE_READ | FILE_SHARE_WRITE).0)
-            .custom_flags((FILE_FLAG_BACKUP_SEMANTICS | FILE_FLAG_OPEN_REPARSE_POINT).0)
-            .open(&dir)?;
-        let meta = guard.metadata()?;
-        ensure!(
-            meta.is_dir() && meta.file_attributes() & FILE_ATTRIBUTE_REPARSE_POINT.0 == 0,
-            "Cannot install Neural Rendering into a linked directory"
-        );
-        // Also reject a link in the opposite direction, from the other
-        // package to this otherwise ordinary directory.
-        let other = root.join(if package.id == "dlss-nr" {
-            "dlss-nr-compat"
-        } else {
-            "dlss"
-        });
-        ensure!(
-            !other.try_exists()? || !same_file::is_same_file(&dir, other)?,
-            "Neural Rendering requires separate runtime directories"
-        );
-        return Ok((dir, Some(guard)));
-    }
     Ok((dir, None))
 }
 
@@ -889,7 +807,7 @@ fn install_one(
 fn bulk_packages() -> impl Iterator<Item = &'static Package> {
     PACKAGES
         .iter()
-        .filter(|p| !p.is_nr() && crate::platform::runtime_allowed(p.id))
+        .filter(|p| crate::platform::runtime_allowed(p.id))
 }
 
 pub fn install(app: &AppHandle, root: &Path, id: Option<&str>, batch: &InstallBatch) -> Result<()> {
