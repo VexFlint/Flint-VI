@@ -419,6 +419,23 @@ pub(crate) fn policy() -> &'static HostPolicy {
     HOST.get().unwrap_or_else(|| &UNSELECTED)
 }
 
+/// The make of the host's GPU, as far as a settings row needs it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum HostMake {
+    Nvidia,
+    Amd,
+    Other,
+}
+
+/// The make of the host's GPU, or `None` while the host is not chosen yet.
+pub fn host_make() -> Option<HostMake> {
+    selected().then(|| match policy().vendor {
+        Vendor::Nvidia => HostMake::Nvidia,
+        Vendor::Amd => HostMake::Amd,
+        _ => HostMake::Other,
+    })
+}
+
 /// For wording only: the host device is on an NVIDIA GPU.
 pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia

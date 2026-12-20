@@ -30,7 +30,7 @@ pub(super) fn refresh(s: &mut State, now: Instant, mut dirty: bool) {
 
 fn visible(s: &State, item: Item) -> bool {
     let Item::Option(key) = item else { return true };
-    option(s, key).is_some() && catalog::relevant(key, &|k| {
+    option(s, key).is_some() && catalog::make_allows(key, larp_gpu::host_make()) && catalog::relevant(key, &|k| {
         option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default()
     })
 }

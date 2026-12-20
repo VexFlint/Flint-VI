@@ -2,6 +2,7 @@
 use std::borrow::Cow;
 
 use larp_game::settings::Setting;
+use larp_gpu::HostMake;
 use crate::settings::definitions;
 
 use crate::modules::gameinput::mnk;
@@ -190,7 +191,9 @@ options! {
             "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
             .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
-            "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM."),
+            "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM. Hidden with FSR or \
+             XeSS upscaling, because it only works with DLSS.")
+            .when(|v| v("upscaler") != 2.0 && v("upscaler") != 3.0),
     }
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",
@@ -523,6 +526,20 @@ pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
     entry(key).is_none_or(|e| (e.visible)(value))
 }
 
+/// Rows that only one make of GPU can use: Reflex, Frame Warp, Ray
+/// Reconstruction and Neural Rendering need an NVIDIA card (the layer refuses
+/// them elsewhere), Anti-Lag 2 needs an AMD card. Nothing is hidden while the
+/// host is not chosen yet.
+pub(super) fn make_allows(key: &str, make: Option<HostMake>) -> bool {
+    let Some(make) = make else { return true };
+    match key {
+        "reflex" | "frame_warp" | "frame_warp_reach" | "ray_reconstruction" | "neural_rendering"
+        | "neural_rendering_scale" => make == HostMake::Nvidia,
+        "antilag2" => make == HostMake::Amd,
+        _ => true,
+    }
+}
+
 /// Frame Warp runs alone or with DLSS frame generation, never with FSR or
 /// XeSS frame generation (the layer pauses it there, `framewarp::WarpState`).
 /// The generator is read only while frames are generated.
@@ -691,11 +708,35 @@ mod tests {
     }
 
     #[test]
-    fn rows_of_the_other_make_stay_visible() {
-        // A feature of one card can be tried on another: Reflex is never
-        // hidden by the frame generation rules.
-        for generated in [0.0, 1.0] {
-            assert!(relevant("reflex", &|key| panic!("reflex reads no option, asked for {key} ({generated})")));
+    fn rows_of_one_make_are_hidden_on_the_other() {
+        let nvidia_only = ["reflex", "frame_warp", "frame_warp_reach", "ray_reconstruction", "neural_rendering",
+            "neural_rendering_scale"];
+        for key in nvidia_only {
+            assert!(make_allows(key, Some(HostMake::Nvidia)), "{key} on NVIDIA");
+            assert!(!make_allows(key, Some(HostMake::Amd)), "{key} on AMD");
+            assert!(!make_allows(key, Some(HostMake::Other)), "{key} on another make");
+            assert!(make_allows(key, None), "{key} before the host is chosen");
+        }
+        assert!(make_allows("antilag2", Some(HostMake::Amd)));
+        assert!(!make_allows("antilag2", Some(HostMake::Nvidia)));
+        assert!(!make_allows("antilag2", Some(HostMake::Other)));
+        assert!(make_allows("antilag2", None));
+    }
+
+    #[test]
+    fn rows_for_every_card_are_never_hidden_by_make() {
+        for key in ["upscaler", "frame_generation", "frame_generator", "texture_detail", "motion_blur"] {
+            for make in [None, Some(HostMake::Nvidia), Some(HostMake::Amd), Some(HostMake::Other)] {
+                assert!(make_allows(key, make), "{key} {make:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn ray_reconstruction_is_hidden_with_fsr_or_xess_upscaling() {
+        for (upscaler, shown) in [(0.0, true), (1.0, true), (2.0, false), (3.0, false)] {
+            assert_eq!(relevant("ray_reconstruction", &|key| if key == "upscaler" { upscaler } else { 0.0 }), shown,
+                "upscaler {upscaler}");
         }
     }
 }
