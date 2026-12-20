@@ -127,14 +127,21 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         inventory
             .buses
             .extend(bus::adapter(&device, vendor, model, vram, &name));
-        // Keep the additional model lookup local to Health. The shared GPU
-        // label also drives architecture-dependent launch settings.
-        let label = gpu.map_or_else(
-            || format!("{name} PCI {pci}"),
-            |(label, _)| format!("{name} {label}"),
-        );
+        // The AMD model name (sysfs or libdrm) is only for display: the
+        // architecture keeps coming from the PCI form, as before, because it
+        // drives architecture-dependent launch settings.
+        let pci_label = format!("{name} PCI {pci}");
+        let (label, arch_label) = match (gpu, amd.as_deref()) {
+            (Some((label, _)), _) => {
+                let label = format!("{name} {label}");
+                (label.clone(), label)
+            }
+            (None, Some(model)) => (format!("{name} {model}"), pci_label),
+            (None, None) => (pci_label.clone(), pci_label),
+        };
         cards.push((
             label,
+            arch_label,
             format!("{name} kernel {driver} {}", version.trim())
                 .trim_end()
                 .to_owned(),
@@ -143,15 +150,15 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
         ));
     }
     inventory.count = cards.len();
-    if let [(name, _, vendor, vram)] = cards.as_slice() {
-        hardware.arch = crate::hardware::architecture(Some(name));
+    if let [(_, arch_label, _, vendor, vram)] = cards.as_slice() {
+        hardware.arch = crate::hardware::architecture(Some(arch_label));
         hardware.vendor_id = *vendor;
         hardware.vram_bytes = *vram;
     }
     if !cards.is_empty() {
         cards.sort();
         let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, d, _, _)| (g, d)).unzip();
+            cards.into_iter().map(|(g, _, d, _, _)| (g, d)).unzip();
         hardware.gpu = Some(gpus.join(", "));
         hardware.driver = Some(drivers.join(", "));
     }
@@ -293,7 +300,8 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     fs::write(amd.join("resource"), "0x100000000 0x10fffffff 0x14220c\n").unwrap();
     let mut single = empty_hardware();
     assert!(describe(&mut single, root, "").bus_check().is_some());
-    assert_eq!(single.gpu.as_deref(), Some("card1 PCI 1002:73BF"));
+    // The libdrm name is shown; the architecture still comes from the PCI form.
+    assert_eq!(single.gpu.as_deref(), Some("card1 AMD Radeon RX 6800"));
     assert_eq!(single.arch, "unknown");
     fs::write(
         nv.join("uevent"),
@@ -323,4 +331,35 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     assert!(check.detail.contains("Guest selection unverified"));
     assert!(hw.vendor_id.is_none() && hw.vram_bytes.is_none());
     assert_eq!(hw.arch, "unknown");
+}
+
+#[test]
+fn amd_card_shows_its_libdrm_name_when_sysfs_has_none() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    let card = root.join("sys/class/drm/card1/device");
+    let drm = root.join("usr/share/libdrm");
+    for d in [&card, &drm] {
+        fs::create_dir_all(d).unwrap();
+    }
+    fs::write(card.join("uevent"), "PCI_ID=1002:7550\n").unwrap();
+    fs::write(card.join("product_name"), "").unwrap();
+    fs::write(card.join("revision"), "0xc0\n").unwrap();
+    fs::write(
+        drm.join("amdgpu.ids"),
+        "7550,\tC0,\tAMD Radeon RX 9070 XT\n7550,\tC3,\tAMD Radeon RX 9070\n",
+    )
+    .unwrap();
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "");
+    assert_eq!(hw.gpu.as_deref(), Some("card1 AMD Radeon RX 9070 XT"));
+    assert_eq!(hw.vendor_id, Some(0x1002));
+    // Unchanged: the architecture is still read from the PCI form.
+    assert_eq!(hw.arch, "unknown");
+
+    // Without a libdrm match the PCI form stays.
+    fs::write(card.join("revision"), "0xff\n").unwrap();
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "");
+    assert_eq!(hw.gpu.as_deref(), Some("card1 PCI 1002:7550"));
 }
