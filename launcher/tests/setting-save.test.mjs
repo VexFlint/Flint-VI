@@ -375,7 +375,11 @@ test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on',
   }
   const rdna4 = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
   const rdna3 = { vendorId: 0x1002, arch: 'rdna3', gpu: 'AMD Radeon RX 7900 XTX' }
+  const linuxRdna4 = { vendorId: 0x1002, arch: 'unknown', gpu: 'card1 PCI 1002:7550' }
+  const linuxRdna3 = { vendorId: 0x1002, arch: 'unknown', gpu: 'card1 PCI 1002:744C' }
   assert.equal(dim(rdna4).disabled, false)
+  assert.equal(dim(linuxRdna4).disabled, false)
+  assert.equal(dim(linuxRdna3).disabled, true)
   assert.equal(dim(rdna3).disabled, true)
   assert.equal(dim(nvidia).disabled, true)
   assert.equal(dim(rdna3, { ray_regeneration: 'on' }).disabled, false)

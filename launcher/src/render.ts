@@ -109,8 +109,11 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+// On Linux the shared GPU label stays "cardN PCI 1002:XXXX" for AMD, so its
+// arch is unknown. Navi 48 (7550, 7551) and Navi 44 (7590) are RDNA 4.
 function isRdna4Gpu(): boolean {
-  return vendor(state.hardware) === 'amd' && state.hardware?.arch === 'rdna4'
+  if (vendor(state.hardware) !== 'amd') return false
+  return state.hardware?.arch === 'rdna4' || /\bPCI 1002:(7550|7551|7590)\b/i.test(state.hardware?.gpu ?? '')
 }
 
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
