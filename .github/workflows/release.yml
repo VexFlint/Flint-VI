@@ -26,9 +26,106 @@ permissions:
   contents: read
 
 jobs:
-  # Runs beside `build` (no `needs:`): the tests use the dev profile, the build
-  # uses the release profile, so the two compile different artifacts anyway.
-  # `publish` waits for both.
+  build-linux-launcher:
+    name: Build & test Linux Tauri launcher
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      build_id: ${{ steps.meta.outputs.build_id }}
+      sha256: ${{ steps.native.outputs.sha256 }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Determine release tag and shared build ID
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::The release tag must look like v1.2.3 or v1.2.3-rc1."
+            exit 1
+          fi
+          BUILD_ID="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Install Linux Tauri system packages and pnpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          npm install --global pnpm@11.21.0
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Linux launcher Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "launcher/src-tauri -> target/linux-launcher"
+          shared-key: "linux-launcher"
+
+      - name: Test and build shared launcher UI
+        run: |
+          pnpm --dir launcher install --frozen-lockfile
+          pnpm --dir launcher test
+          pnpm --dir launcher build
+
+      - name: Test and build native Linux Tauri launcher
+        id: native
+        env:
+          CARGO_TARGET_DIR: target/linux-launcher
+          VODKA_BUILD_ID: ${{ steps.meta.outputs.build_id }}
+          VODKA_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
+          cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml
+          mkdir -p dist-linux-launcher
+          cp "$CARGO_TARGET_DIR/release/larp-launcher" dist-linux-launcher/flint-launcher
+          chmod 0755 dist-linux-launcher/flint-launcher
+          python3 -c '
+          import pathlib, sys
+          expected = ("VODKA-BUILD-ID:" + sys.argv[1] + ";").encode("ascii")
+          data = pathlib.Path("dist-linux-launcher/flint-launcher").read_bytes()
+          if expected not in data:
+              raise SystemExit(f"Missing {expected!r} in flint-launcher")
+          ' "$VODKA_BUILD_ID"
+          SHA="$(sha256sum dist-linux-launcher/flint-launcher | cut -d' ' -f1)"
+          echo "Linux launcher SHA-256: $SHA"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload native Linux launcher for release staging
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-linux-launcher-${{ steps.meta.outputs.tag }}
+          path: dist-linux-launcher/flint-launcher
+          retention-days: 1
+          if-no-files-found: error
+
+  # Runs beside `build` and `build-linux-launcher`: the tests use the dev profile,
+  # the build uses the release profile, so the two compile different artifacts anyway.
+  # `publish` waits for all of them.
   test:
     name: Workspace unit tests
     runs-on: windows-2025
@@ -114,12 +211,34 @@ jobs:
           TMP: ${{ runner.temp }}
         run: cargo test --workspace --locked --no-fail-fast
 
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Build launcher frontend and run Windows Tauri launcher tests
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}\launcher-test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install pnpm' }
+          pnpm --dir launcher install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
+          pnpm --dir launcher build
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm build failed' }
+          cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw 'Windows launcher tests failed' }
+
   build:
     name: Build & stage release packages
+    needs: [build-linux-launcher]
     runs-on: windows-2025
     timeout-minutes: 90
     outputs:
-      tag: ${{ steps.tag.outputs.name }}
+      tag: ${{ needs.build-linux-launcher.outputs.tag }}
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
@@ -128,26 +247,35 @@ jobs:
         with:
           persist-credentials: false
 
-      - name: Determine release tag
-        id: tag
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Install pnpm and build shared launcher UI
         shell: bash
-        # Inputs reach the script as environment variables, never as text
-        # spliced into it, and the tag must look like a version before any
-        # step builds a path or an archive name from it.
-        env:
-          EVENT_NAME: ${{ github.event_name }}
-          INPUT_TAG: ${{ inputs.tag }}
         run: |
-          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
-            TAG="$INPUT_TAG"
-          else
-            TAG="$GITHUB_REF_NAME"
-          fi
-          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$ ]]; then
-            echo "::error::The release tag must look like v1.2.3 or v1.2.3-rc1."
+          set -euo pipefail
+          npm install --global pnpm@11.21.0
+          pnpm --dir launcher install --frozen-lockfile
+          pnpm --dir launcher build
+
+      - name: Download native Linux launcher artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flint-linux-launcher-${{ needs.build-linux-launcher.outputs.tag }}
+          path: dist-linux-launcher
+
+      - name: Verify native Linux launcher SHA-256
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build-linux-launcher.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(sha256sum dist-linux-launcher/flint-launcher | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$EXPECTED_SHA" ]; then
+            echo "::error::Linux launcher SHA-256 mismatch: got $ACTUAL, expected $EXPECTED_SHA"
             exit 1
           fi
-          echo "name=$TAG" >> "$GITHUB_OUTPUT"
 
       - name: Install the pinned Rust toolchain (rust-toolchain.toml)
         run: rustup toolchain install
@@ -211,16 +339,25 @@ jobs:
       # VODKA_BUILD_ID (<12-digit commit>-<UTC time>), as scripts/build-release.ps1
       # sets it, is embedded in the binary; without it the build reports "dev".
       # shader-key then checks that the embedded translation manifest is current.
-      - name: Build release binary and replacement shaders
+      - name: Build release binary, Windows Tauri launcher, and replacement shaders
         shell: bash
+        env:
+          VODKA_BUILD_ID: ${{ needs.build-linux-launcher.outputs.build_id }}
+          VODKA_SOURCE_COMMIT: ${{ github.sha }}
         run: |
           set -euo pipefail
-          VODKA_BUILD_ID="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
-          export VODKA_BUILD_ID
           echo "Build id: $VODKA_BUILD_ID"
           cargo build --release --locked -p larp
           # As build-release.ps1: no LARP_* variable in the environment (LARP_DXIL is one).
           env -u LARP_DXIL ./target/release/flint-vi.exe shader-key
+          CARGO_TARGET_DIR=target/launcher cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml
+          python -c '
+          import pathlib, sys
+          expected = ("VODKA-BUILD-ID:" + sys.argv[1] + ";").encode("ascii")
+          for path in ("target/release/flint-vi.exe", "target/launcher/release/larp-launcher.exe"):
+              if expected not in pathlib.Path(path).read_bytes():
+                  raise SystemExit(f"Missing {expected!r} in {path}")
+          ' "$VODKA_BUILD_ID"
 
       - name: Fetch the redistributable Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
         shell: pwsh
@@ -339,7 +476,7 @@ jobs:
       - name: Stage release packages (GPL-3.0 code + pinned, signed Windows runtimes)
         shell: bash
         env:
-          TAG: ${{ steps.tag.outputs.name }}
+          TAG: ${{ needs.build-linux-launcher.outputs.tag }}
         run: |
           set -euo pipefail
           STAGE="dist/stage"
@@ -349,6 +486,7 @@ jobs:
           cp target/release/flint-vi.exe "$STAGE/bin/flint-vi.exe"
           cp -r shader-package/. "$STAGE/bin/shader-replace/"
           cp LICENSE README.md THIRD-PARTY-NOTICES.md "$STAGE/"
+          [ -f ABOUT.md ] && cp ABOUT.md "$STAGE/"
           # Licence texts of everything we ship or build in (see THIRD-PARTY-NOTICES.md).
           # The runtime ones come from the pinned downloads of the fetch step, the others
           # from the repository (same files scripts/build-release.ps1 copies).
@@ -367,9 +505,10 @@ jobs:
           printf '%s\n' "$TAG" > "$STAGE/VERSION"
           [ -d docs ] && cp -r docs "$STAGE/"
 
-          # Windows package: binary, shaders, docs, license
+          # Windows package: binary, Tauri launcher, shaders, docs, license
           mkdir -p "dist/Flint-VI-${TAG}-windows"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
+          cp target/launcher/release/larp-launcher.exe "dist/Flint-VI-${TAG}-windows/Flint-Launcher.exe"
           # Installer, play launcher, and updater at the root: the installer picks
           # the game folder and puts a "Flint-VI" shortcut on the desktop.
           cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Play-Flint-VI-4GB.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
@@ -384,11 +523,12 @@ jobs:
           mkdir -p "dist/Flint-VI-${TAG}-windows/scripts"
           cp scripts/get-runtimes.ps1 "dist/Flint-VI-${TAG}-windows/scripts/"
 
-          # Linux / Proton package: adds linux/ launcher scripts
+          # Linux / Proton package: adds native Tauri launcher and linux/ scripts
           mkdir -p "dist/Flint-VI-${TAG}-linux-proton"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-linux-proton/"
+          cp dist-linux-launcher/flint-launcher "dist/Flint-VI-${TAG}-linux-proton/flint-launcher"
           cp -r linux "dist/Flint-VI-${TAG}-linux-proton/"
-          chmod +x "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
+          chmod +x "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
 
           # Safety check: no game files at all, and no DLL except the pinned,
           # signed runtimes the fetch step verified (matched by SHA-256).
@@ -426,9 +566,10 @@ jobs:
               [ -s "$pkg/$f" ] || { echo "::error::$pkg is missing $f"; exit 1; }
             done
           done
-          for f in bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt Get-Optional-Runtimes.bat scripts/get-runtimes.ps1; do
+          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt Get-Optional-Runtimes.bat scripts/get-runtimes.ps1; do
             [ -s "dist/Flint-VI-${TAG}-windows/$f" ] || { echo "::error::the Windows package is missing $f"; exit 1; }
           done
+          [ -s "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" ] || { echo "::error::the Linux package is missing flint-launcher"; exit 1; }
 
           (
             cd dist
@@ -447,7 +588,7 @@ jobs:
         if: github.event_name == 'workflow_dispatch' && !inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Flint-VI-${{ steps.tag.outputs.name }}-test
+          name: Flint-VI-${{ needs.build-linux-launcher.outputs.tag }}-test
           path: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
@@ -459,7 +600,7 @@ jobs:
         if: github.event_name != 'workflow_dispatch' || inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Flint-VI-${{ steps.tag.outputs.name }}-staged
+          name: Flint-VI-${{ needs.build-linux-launcher.outputs.tag }}-staged
           path: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
@@ -469,7 +610,7 @@ jobs:
 
   publish:
     name: Publish GitHub Release
-    needs: [test, build]
+    needs: [test, build-linux-launcher, build]
     if: github.event_name != 'workflow_dispatch' || inputs.publish
     runs-on: ubuntu-latest
     timeout-minutes: 15

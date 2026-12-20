@@ -47,6 +47,15 @@ def _is_linux_shell_script(name: str) -> bool:
     return not name.endswith("/") and path.suffix == ".sh" and "linux" in path.parts
 
 
+def _is_linux_executable(name: str) -> bool:
+    if _is_linux_shell_script(name):
+        return True
+    if not _is_safe_member_name(name) or name.endswith("/"):
+        return False
+    path = PurePosixPath(name)
+    return path.name == "flint-launcher" and len(path.parts) in (1, 2)
+
+
 def check_archive(archive: Path) -> list[str]:
     """Return metadata or unsafe-path problems for Linux release ZIPs."""
     problems: list[str] = []
@@ -63,7 +72,8 @@ def check_archive(archive: Path) -> list[str]:
         if not scripts:
             return ["no linux/*.sh entries found; is this a Linux release ZIP?"]
 
-        for item in scripts:
+        executables = [item for item in entries if _is_linux_executable(item.filename)]
+        for item in executables:
             mode = item.external_attr >> 16
             if item.create_system != 3:
                 problems.append(
@@ -95,18 +105,20 @@ def fix_archive(archive: Path) -> int:
             if not scripts:
                 raise ValueError("no linux/*.sh entries found; refusing to rewrite the archive")
 
+            executables = [item for item in entries if _is_linux_executable(item.filename)]
+
             # A Unix symlink or special file ending in .sh is not a script file
             # whose executable bit should be repaired. Reject it rather than
             # silently converting its file type into a regular file.
             non_regular = [
                 item.filename
-                for item in scripts
+                for item in executables
                 if item.create_system == 3
                 and stat.S_IFMT(item.external_attr >> 16) not in (0, stat.S_IFREG)
             ]
             if non_regular:
                 raise ValueError(
-                    "refusing to rewrite non-regular Unix Linux shell-script entries: "
+                    "refusing to rewrite non-regular Unix Linux executable entries: "
                     + ", ".join(non_regular)
                 )
 
@@ -114,7 +126,7 @@ def fix_archive(archive: Path) -> int:
                 item.create_system != 3
                 or stat.S_IFMT(item.external_attr >> 16) != stat.S_IFREG
                 or stat.S_IMODE(item.external_attr >> 16) != 0o755
-                for item in scripts
+                for item in executables
             )
             if changed == 0:
                 return 0
@@ -130,7 +142,7 @@ def fix_archive(archive: Path) -> int:
                 destination.comment = source.comment
                 for item in entries:
                     updated = copy.copy(item)
-                    if _is_linux_shell_script(item.filename):
+                    if _is_linux_executable(item.filename):
                         updated.create_system = 3
                         dos_attributes = item.external_attr & 0xFFFF
                         updated.external_attr = (stat.S_IFREG | 0o755) << 16 | dos_attributes
