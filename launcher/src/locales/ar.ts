@@ -508,6 +508,7 @@ export default {
   "Newest save {0}": "أحدث حفظ: {0}",
   "Older than your current saves": "أقدم من ملفات الحفظ الحالية",
   "Import…": "استيراد…",
+  "Found saves from an earlier install ({0}). Import them?": "تم العثور على حفظات من تثبيت سابق ({0}). هل تريد استيرادها؟",
   "Importing saves…": "جارٍ استيراد ملفات الحفظ…",
   "Backing up saves…": "جارٍ نسخ ملفات الحفظ احتياطيًا…",
   "Restoring saves…": "جارٍ استعادة ملفات الحفظ…",

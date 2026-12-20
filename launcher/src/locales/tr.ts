@@ -508,6 +508,7 @@ export default {
   "Newest save {0}": "En yeni kayıt: {0}",
   "Older than your current saves": "Mevcut kayıtlarınızdan daha eski",
   "Import…": "İçe aktar…",
+  "Found saves from an earlier install ({0}). Import them?": "Önceki bir kurulumdan kayıtlar bulundu ({0}). İçe aktarılsın mı?",
   "Importing saves…": "Kayıtlar içe aktarılıyor…",
   "Backing up saves…": "Kayıtlar yedekleniyor…",
   "Restoring saves…": "Kayıtlar geri yükleniyor…",

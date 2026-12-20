@@ -25,7 +25,7 @@ import {
   updateQuickGraphics,
   updateShaderDrawer,
 } from './pages/play'
-import { refreshSaveSources } from './pages/saves'
+import { offerEarlierSaves, refreshSaveSources } from './pages/saves'
 import {
   selectSettingsSection,
   drawSettingsTabContent,
@@ -517,7 +517,7 @@ async function refreshSetup(): Promise<void> {
     if (state.firstRunPending) redraw()
     else if (state.tab === 'Play') updateFactsBar()
   })
-  await Promise.all([checks, refreshSaveSources().then(redraw)])
+  await Promise.all([checks, refreshSaveSources().then(redraw).then(offerEarlierSaves)])
 }
 
 function handleProcessStatus(payload: DiagnosticStatus): void {

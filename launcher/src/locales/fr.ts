@@ -505,6 +505,7 @@ export default {
   "Newest save {0}": "Dernière sauvegarde : {0}",
   "Older than your current saves": "Plus anciennes que vos sauvegardes actuelles",
   "Import…": "Importer…",
+  "Found saves from an earlier install ({0}). Import them?": "Sauvegardes d'une installation précédente trouvées ({0}). Les importer ?",
   "Importing saves…": "Importation des sauvegardes…",
   "Backing up saves…": "Copie des sauvegardes…",
   "Restoring saves…": "Restauration des sauvegardes…",

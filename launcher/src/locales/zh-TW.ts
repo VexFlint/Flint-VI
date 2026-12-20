@@ -509,6 +509,7 @@ export default {
   "Newest save {0}": "最新存檔：{0}",
   "Older than your current saves": "比目前的存檔更早",
   "Import…": "匯入…",
+  "Found saves from an earlier install ({0}). Import them?": "找到先前安裝的存檔（{0}）。要匯入嗎？",
   "Importing saves…": "正在匯入存檔…",
   "Backing up saves…": "正在備份存檔…",
   "Restoring saves…": "正在還原存檔…",

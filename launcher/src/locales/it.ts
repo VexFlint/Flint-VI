@@ -508,6 +508,7 @@ export default {
   "Newest save {0}": "Ultimo salvataggio: {0}",
   "Older than your current saves": "Meno recenti dei salvataggi attuali",
   "Import…": "Importa…",
+  "Found saves from an earlier install ({0}). Import them?": "Trovati salvataggi di un'installazione precedente ({0}). Importarli?",
   "Importing saves…": "Importazione salvataggi…",
   "Backing up saves…": "Creazione copia di sicurezza…",
   "Restoring saves…": "Ripristino salvataggi…",

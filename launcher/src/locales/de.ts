@@ -545,6 +545,7 @@ export default {
   "Newest save {0}": "Neuester Spielstand: {0}",
   "Older than your current saves": "Älter als deine aktuellen Spielstände",
   "Import…": "Importieren…",
+  "Found saves from an earlier install ({0}). Import them?": "Spielstände einer früheren Installation gefunden ({0}). Importieren?",
   "Importing saves…": "Spielstände werden importiert…",
   "Backing up saves…": "Spielstände werden gesichert…",
   "Restoring saves…": "Spielstände werden wiederhergestellt…",

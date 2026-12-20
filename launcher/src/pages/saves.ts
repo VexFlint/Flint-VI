@@ -17,6 +17,53 @@ import './saves.css'
 
 export { confirmSaveImport } from './saves/confirm'
 
+const offerKey = (dataDir: string) => 'earlier-saves-offer:' + dataDir
+
+/**
+ * The source to offer when the current folder holds no story saves yet and another install's
+ * folder does (sources come newest first, and never include the current folder).
+ */
+export function earlierSavesOffer(
+  current: { slots: number } | undefined,
+  sources: SaveSource[] | null,
+  dataDir: string,
+): SaveSource | undefined {
+  if (!current || current.slots > 0) return undefined
+  return sources?.find(src => src.dataDir !== dataDir)
+}
+
+let offered: SaveSource | undefined
+
+// After a start that skips the first-run steps (a launcher config carried over from another
+// install, say): empty current saves plus saves found elsewhere is the "my progress is gone"
+// case, so say so and offer the import (it still shows the preview and keeps a backup).
+export async function offerEarlierSaves(): Promise<void> {
+  const dataDir = state.config.paths.dataDir
+  if (!dataDir || state.firstRunPending || state.notice) return
+  try { if (localStorage.getItem(offerKey(dataDir))) return } catch { /* session only */ }
+  const current = await currentSaves(dataDir).catch(() => undefined)
+  if (dataDir !== state.config.paths.dataDir || state.notice) return
+  offered = earlierSavesOffer(current, state.saveSources, dataDir)
+  if (!offered) return
+  setNotice(t('Found saves from an earlier install ({0}). Import them?', slotCount(offered.slots)), false, [
+    { label: 'Import…', action: 'notice-import-saves', primary: true },
+    { label: 'Later', action: 'notice-skip-saves' },
+  ])
+}
+
+export async function acceptEarlierSaves(): Promise<void> {
+  const src = offered
+  setNotice()
+  if (src) await importSaveSource(src)
+}
+
+export function declineEarlierSaves(): void {
+  const dataDir = state.config.paths.dataDir
+  try { localStorage.setItem(offerKey(dataDir), '1') } catch { /* session only */ }
+  offered = undefined
+  setNotice()
+}
+
 function redrawSaves(): void {
   if (state.tab === 'Saves') views.renderPane()
 }

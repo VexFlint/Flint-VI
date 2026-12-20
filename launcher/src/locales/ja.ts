@@ -502,6 +502,7 @@ export default {
   "Newest save {0}": "最新のセーブ {0}",
   "Older than your current saves": "現在のセーブデータより古い",
   "Import…": "インポート…",
+  "Found saves from an earlier install ({0}). Import them?": "以前のインストールのセーブデータが見つかりました（{0}）。インポートしますか？",
   "Importing saves…": "セーブデータをインポートしています…",
   "Backing up saves…": "セーブデータをバックアップしています…",
   "Restoring saves…": "セーブデータを復元しています…",

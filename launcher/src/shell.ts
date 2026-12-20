@@ -13,7 +13,7 @@ import { refreshBindings } from './pages/keybinds'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
 import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
-import { refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
+import { acceptEarlierSaves, declineEarlierSaves, refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   drawSettingsTabContent,
   flushPendingWrites,
@@ -725,6 +725,12 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       state.capturingBind = null
       selectTab('Setup')
       el('crash-card')?.focus()
+      break
+    case 'notice-import-saves':
+      await acceptEarlierSaves()
+      break
+    case 'notice-skip-saves':
+      declineEarlierSaves()
       break
     case 'notice-open-setup':
       state.capturingBind = null

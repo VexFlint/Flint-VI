@@ -503,6 +503,7 @@ export default {
   "Newest save {0}": "Последнее сохранение: {0}",
   "Older than your current saves": "Старее текущих сохранений",
   "Import…": "Импортировать…",
+  "Found saves from an earlier install ({0}). Import them?": "Найдены сохранения предыдущей установки ({0}). Импортировать?",
   "Importing saves…": "Импорт сохранений…",
   "Backing up saves…": "Создание резервной копии…",
   "Restoring saves…": "Восстановление сохранений…",

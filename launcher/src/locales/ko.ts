@@ -508,6 +508,7 @@ export default {
   "Newest save {0}": "최신 세이브: {0}",
   "Older than your current saves": "현재 세이브보다 오래됨",
   "Import…": "가져오기…",
+  "Found saves from an earlier install ({0}). Import them?": "이전 설치의 저장 데이터를 찾았습니다({0}). 가져올까요?",
   "Importing saves…": "세이브 가져오는 중…",
   "Backing up saves…": "세이브 백업 중…",
   "Restoring saves…": "세이브 복원 중…",

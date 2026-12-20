@@ -508,6 +508,7 @@ export default {
   "Newest save {0}": "Última partida: {0}",
   "Older than your current saves": "Anteriores a tus partidas actuales",
   "Import…": "Importar…",
+  "Found saves from an earlier install ({0}). Import them?": "Se encontraron partidas guardadas de una instalación anterior ({0}). ¿Importarlas?",
   "Importing saves…": "Importando partidas…",
   "Backing up saves…": "Creando copia de seguridad…",
   "Restoring saves…": "Restaurando partidas…",
