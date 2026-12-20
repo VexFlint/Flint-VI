@@ -7128,7 +7128,7 @@ cbuffer C : register(b0) { uint count; uint entries; uint bias; uint unused; };
 ByteAddressBuffer src : register(t0);
 ByteAddressBuffer table : register(t1);
 RWByteAddressBuffer outb : register(u0);
-RWByteAddressBuffer misses : register(u1);
+RWStructuredBuffer<uint> misses : register(u1);
 ByteAddressBuffer copies : register(t2);
 RWByteAddressBuffer arrayb : register(u2);
 bool before(uint2 a, uint2 b) { return a.y < b.y || (a.y == b.y && a.x < b.x); }
@@ -7166,7 +7166,7 @@ void main(uint3 id : SV_DispatchThreadID) {
             d3.x &= 0x00FFFFFFu;
             d3.zw = uint2(0u, 0u);
             uint was;
-            misses.InterlockedAdd(0, 1u, was);
+            InterlockedAdd(misses[0], 1u, was);
         }
     }
     outb.Store4(64u * i, d0);
@@ -7278,13 +7278,24 @@ void main(uint3 id : SV_DispatchThreadID) {
 
 /// A range of the pool copied to another: `quads` 16-byte units from byte `source` to byte
 /// `dest` of u0, the threads stepping by `threads`.
+///
+/// Uses `RWStructuredBuffer<uint>` (like `indirect.rs` and `host.rs`) instead of
+/// `RWByteAddressBuffer::Load4`: Wine's builtin `d3dcompiler_47` (vkd3d-shader) does not
+/// implement `Load4` on `RWByteAddressBuffer`, which otherwise fails compilation and disables
+/// host ray tracing on Linux/Proton unless native Microsoft `d3dcompiler_47.dll` is installed.
 const COPY: &str = r"
 cbuffer C : register(b0) { uint source; uint dest; uint quads; uint threads; };
-RWByteAddressBuffer pool : register(u0);
+RWStructuredBuffer<uint> pool : register(u0);
 [numthreads(64, 1, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
+    uint s = source >> 2;
+    uint d = dest >> 2;
     for (uint q = id.x; q < quads; q += threads) {
-        pool.Store4(dest + 16u * q, pool.Load4(source + 16u * q));
+        uint off = 4u * q;
+        pool[d + off]      = pool[s + off];
+        pool[d + off + 1u] = pool[s + off + 1u];
+        pool[d + off + 2u] = pool[s + off + 2u];
+        pool[d + off + 3u] = pool[s + off + 3u];
     }
 }
 ";
@@ -8737,6 +8748,98 @@ mod meshlet_bounds_tests {
         }
     }
 }
+/// Every pass of ours must compile with whatever `d3dcompiler_47` the process gets. Under
+/// Wine/Proton that is the builtin one (vkd3d-shader) unless a native one was installed, and it
+/// lacks `Load*` on `RWByteAddressBuffer`; when it fails, host ray tracing stays off
+/// (the dark cutscene of v0.5.0-rc3). CI runs these tests under Wine with the builtin compiler.
+#[cfg(test)]
+mod pass_compile_tests {
+    use super::*;
+
+    fn compile(what: &str, source: &str) -> Result<(), String> {
+        let mut code: Option<ID3DBlob> = None;
+        let mut errors: Option<ID3DBlob> = None;
+        // SAFETY: static source string and entry/target literals live for the call.
+        let res = unsafe {
+            D3DCompile(
+                source.as_ptr().cast(),
+                source.len(),
+                PCSTR::null(),
+                None,
+                None,
+                s!("main"),
+                s!("cs_5_1"),
+                0,
+                0,
+                &mut code,
+                Some(&mut errors),
+            )
+        };
+        let text = errors
+            .map(|e| {
+                // SAFETY: the blob's own bytes.
+                let b = unsafe { std::slice::from_raw_parts(e.GetBufferPointer().cast::<u8>(), e.GetBufferSize()) };
+                String::from_utf8_lossy(b).into_owned()
+            })
+            .unwrap_or_default();
+        if res.is_err() {
+            return Err(format!("{what} does not compile: {res:?} {text}"));
+        }
+        // SAFETY: valid COM blob returned by D3DCompile.
+        if unsafe { code.expect("compiled DXBC blob").GetBufferSize() } == 0 {
+            return Err(format!("{what}: empty blob"));
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn every_pass_compiles_with_the_compiler_the_process_has() {
+        let failures: Vec<String> = [
+            ("decode of meshlet positions", DECODE),
+            ("positions", POSITIONS),
+            ("instances with their copies", INSTANCES),
+            ("triangle positions", TRIANGLES),
+            ("copies of positions", COPY),
+        ]
+        .into_iter()
+        .filter_map(|(what, source)| compile(what, source).err())
+        .collect();
+        assert!(failures.is_empty(), "{}", failures.join("\n"));
+    }
+
+    #[test]
+    fn instances_pass_counts_misses_in_a_structured_buffer() {
+        // `InterlockedAdd` on `RWByteAddressBuffer` is not in Wine's builtin compiler either.
+        assert!(INSTANCES.contains("RWStructuredBuffer<uint> misses"));
+        assert!(!INSTANCES.contains(".InterlockedAdd("));
+    }
+
+    #[test]
+    fn copy_pass_stays_off_the_read_write_byte_address_buffer() {
+        assert!(COPY.contains("RWStructuredBuffer<uint>"));
+        assert!(!COPY.contains("RWByteAddressBuffer"));
+        assert!(!COPY.contains(".Load4("));
+    }
+
+    #[test]
+    fn no_pass_reads_a_read_write_byte_address_buffer() {
+        // Wine's builtin compiler has no `Load*` on `RWByteAddressBuffer`: such buffers are
+        // only written (`Store*`), reads go through `ByteAddressBuffer` (SRV) or a structured UAV.
+        for (what, source) in [("decode", DECODE), ("positions", POSITIONS), ("instances", INSTANCES), ("triangles", TRIANGLES)] {
+            let writers: Vec<&str> = source
+                .lines()
+                .filter_map(|l| l.trim().strip_prefix("RWByteAddressBuffer "))
+                .filter_map(|l| l.split_whitespace().next())
+                .collect();
+            for name in writers {
+                for method in ["Load(", "Load2(", "Load3(", "Load4("] {
+                    assert!(!source.contains(&format!("{name}.{method}")), "{what}: {name}.{method}");
+                }
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod triangles_shader_tests {
     use super::*;
