@@ -86,6 +86,21 @@ try {
         if ($_.Exception.Message -notmatch 'Empty component') { throw }
     }
     Test-RuntimeArray
+
+    # All = everything the launcher bulk-installs; Neural Rendering stays opt-in.
+    Assert-Plan (Invoke-RuntimeFile -Arguments @('-Components', 'All')) @('Microsoft Direct3D', 'NVIDIA DLSS 310.9.16',
+        'NVIDIA DLSS Ray Reconstruction', 'NVIDIA Reflex 2', 'DLSS INT8', 'NVIDIA Streamline', 'Universal MFG',
+        'AMD FidelityFX', 'Intel XeSS', 'SDL3')
+    Assert-Plan (Invoke-RuntimeFile -Arguments @('-Components', 'all,SDL3,DLSSRR')) @('Microsoft Direct3D',
+        'NVIDIA DLSS 310.9.16', 'NVIDIA DLSS Ray Reconstruction', 'NVIDIA Reflex 2', 'DLSS INT8', 'NVIDIA Streamline',
+        'Universal MFG', 'AMD FidelityFX', 'Intel XeSS', 'SDL3')
+    Assert-Plan (Invoke-RuntimeFile -Arguments @('-Components', 'DLSSNR,dlssnrcompat')) @(
+        'NVIDIA DLSS 5 Neural Rendering 310.9.16 (RTX 50', 'NVIDIA DLSS 5 Neural Rendering 310.9.16 (RTX 20/30/40')
+    $null = Invoke-RuntimeFile -Arguments @('-Components', 'All,nope') -ExpectedError 'Unknown component'
+    . $installer -Components All -WhatIf
+    if ($selected.Count -ne 10 -or ($selected -contains 'DLSSNR') -or ($selected -contains 'DLSSNRCOMPAT')) {
+        throw "Unexpected All selection: $selected"
+    }
 } finally {
     if (Test-Path -LiteralPath $fixture) {
         $resolved = (Resolve-Path -LiteralPath $fixture).ProviderPath

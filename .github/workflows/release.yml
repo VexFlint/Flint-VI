@@ -226,15 +226,32 @@ jobs:
         shell: pwsh
         run: |
           # Unmodified, signed redistributables that flint-vi.exe loads from
-          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR, DLSS) or by a
-          # valid Microsoft signature (VC++ runtime, taken from this runner's
-          # Visual Studio redist folder). Anything else fails the build.
+          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR, DLSS, Streamline,
+          # XeSS, SDL3) or by a valid Microsoft signature (VC++ runtime, taken from this
+          # runner's Visual Studio redist folder). Signed files must also carry a valid
+          # signature from their publisher; SDL3.dll is unsigned upstream, so only its
+          # SHA-256 pin guards it. Anything else fails the build.
+          # NOT shipped here, licence or size: DLSS INT8, MFG Unlocker, Reflex 2 Frame
+          # Warp, DLSS Neural Rendering. scripts/get-runtimes.ps1 (packaged) fetches
+          # them from their publishers with the same kind of pin.
           $ErrorActionPreference = 'Stop'
           $rt = 'dist-runtimes'
-          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt", "$rt/tmp" | Out-Null
+          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/streamline", "$rt/xess", "$rt/root", "$rt/vcrt", "$rt/tmp" | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           function Get-Pinned([string]$Uri, [string]$Out, [string]$Sha) {
             & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $Out $Uri
             if ($LASTEXITCODE -ne 0) { throw "download failed: $Uri" }
+            Assert-Hash $Out $Sha
+          }
+          # Extracts exactly one named member of a downloaded archive, then checks its SHA-256.
+          function Expand-Pinned([string]$Zip, [string]$Member, [string]$Out, [string]$Sha) {
+            $cwd = (Get-Location).Path
+            $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $cwd $Zip))
+            try {
+              $entry = $archive.GetEntry($Member)
+              if (-not $entry) { throw "$Zip does not contain $Member" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $cwd $Out), $true)
+            } finally { $archive.Dispose() }
             Assert-Hash $Out $Sha
           }
           function Assert-Hash([string]$Path, [string]$Sha) {
@@ -279,12 +296,59 @@ jobs:
           $dlssPins = @{
             'nvngx_dlss.dll'  = 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E'
             'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
+            # Ray Reconstruction (off by default in the game; same signed NVIDIA/DLSS release).
+            'nvngx_dlssd.dll' = 'B49435AE346F227FEAFE7BBE937D88277EA0EE7323975EC06488F377FDB46CEE'
           }
           foreach ($name in $dlssPins.Keys) {
             Get-Pinned "$dlss/lib/Windows_x86_64/rel/$name" "$rt/dlss/$name" $dlssPins[$name]
             Assert-Signed "$rt/dlss/$name" 'NVIDIA Corporation'
           }
           Get-Pinned "$dlss/LICENSE.txt" "$rt/dlss/LICENSE.txt" 'D4216E39EBEF5F9B50A6712EBB37BEEB5379862A67733A9999C651F21592AAF0'
+
+          # NVIDIA Streamline 2.14.16 (DLSS frame generation + Reflex plugins), the folder the game
+          # looks for beside the exe. Same archive and pins as scripts/get-runtimes.ps1.
+          Get-Pinned 'https://github.com/NVIDIA-RTX/Streamline/releases/download/v2.14.16/streamline-sdk-v2.14.16.zip' "$rt/tmp/streamline.zip" '32041E51DB0CAB709A271B72A352281B690C2ABBD669A827809401A5DD23956B'
+          $slPins = [ordered]@{
+            'sl.interposer.dll' = @('bin/x64/sl.interposer.dll', 'B1D7395AEBD7B9722841D64DCF7433680020B6A8E421F851C16D5BA0C2182EDF')
+            'sl.common.dll'     = @('bin/x64/sl.common.dll', '38EEA3B4209AFC455636EA372B5933D65FCC13BECEC6C84D101DCFC4D8648F75')
+            'sl.dlss_g.dll'     = @('bin/x64/sl.dlss_g.dll', '3ED9538DF724993BEA8A050195A6A78B9C8C8A566D5B05ADE477AAB3C390E90F')
+            'sl.reflex.dll'     = @('bin/x64/sl.reflex.dll', '443577E869352436FF7EC8F4D9C90418D3E95368436CE219261E0F4F07A38122')
+            'sl.pcl.dll'        = @('bin/x64/sl.pcl.dll', '5698C38E722318681F215C9FE68E45B9BEDD51378ACC699D8EEE26E961E57770')
+            'nvngx_dlssg.dll'   = @('bin/x64/nvngx_dlssg.dll', '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7')
+          }
+          foreach ($name in $slPins.Keys) {
+            Expand-Pinned "$rt/tmp/streamline.zip" $slPins[$name][0] "$rt/streamline/$name" $slPins[$name][1]
+            Assert-Signed "$rt/streamline/$name" 'NVIDIA Corporation'
+          }
+          # Licence texts that travel with the Streamline binaries.
+          $slLicenses = [ordered]@{
+            'license.txt'            = @('license.txt', '7B6F23E7D6F3AD6292F9308D2B42CDC3D82AE4E9B2ABB55F230279D83BEDD43D')
+            '3rd-party-licenses.md'  = @('3rd-party-licenses.md', 'CB251639994465F31D2178C16ACEDF1FF4F9CEF1C370A09782ED36D4C86C1DCA')
+            'nvngx_dlss.license.txt' = @('bin/x64/nvngx_dlss.license.txt', '3027F23CA5A46DD9CB8183FBD522983A86F64D7DAAC5982912BF9F214671F294')
+            'reflex.license.txt'     = @('bin/x64/reflex.license.txt', 'EBF83C07FB3B2939908C3795D887AFDE3161C89A28BA391724EFC784CE1BDABE')
+          }
+          foreach ($name in $slLicenses.Keys) {
+            Expand-Pinned "$rt/tmp/streamline.zip" $slLicenses[$name][0] "$rt/streamline/$name" $slLicenses[$name][1]
+          }
+
+          # Intel XeSS SDK 3.0.2 (alternative upscaler; frame generation on any card), signed by Intel.
+          Get-Pinned 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip' "$rt/tmp/xess.zip" '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990'
+          $xessPins = [ordered]@{
+            'libxess.dll'    = @('bin/libxess.dll', '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7')
+            'libxess_fg.dll' = @('bin/libxess_fg.dll', 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27')
+            'libxell.dll'    = @('bin/libxell.dll', 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7')
+          }
+          foreach ($name in $xessPins.Keys) {
+            Expand-Pinned "$rt/tmp/xess.zip" $xessPins[$name][0] "$rt/xess/$name" $xessPins[$name][1]
+            Assert-Signed "$rt/xess/$name" 'Intel Corporation'
+          }
+          Expand-Pinned "$rt/tmp/xess.zip" 'LICENSE.txt' "$rt/xess/LICENSE.txt" '784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF'
+
+          # SDL3 3.4.20 (optional pads: Switch Pro, 8BitDo, generic). zlib licence. The upstream DLL
+          # is not Authenticode-signed, so the SHA-256 pin is its only guard; it sits beside the exe.
+          Get-Pinned 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip' "$rt/tmp/sdl3.zip" '368BED8B24E44AD9EA372990814F2343FCFB9E468ABB7F8F4A3BC146C7304752'
+          Expand-Pinned "$rt/tmp/sdl3.zip" 'SDL3.dll' "$rt/root/SDL3.dll" '66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40'
+          Expand-Pinned "$rt/tmp/sdl3.zip" 'LICENSE.txt' "$rt/root/sdl3-license.txt" '1C040B8271B37E5076359F8FD54240E371114112924D2DF81EF87C7D6A1DFDFD'
 
           # Microsoft Visual C++ runtime, app-local (flint-vi.exe imports MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1).
           $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
@@ -297,7 +361,7 @@ jobs:
           Write-Host "VC++ runtime from $($crt.FullName)"
 
           # The only DLLs the packaging step may ship: exactly these files.
-          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt" -Filter *.dll |
+          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/streamline", "$rt/xess", "$rt/root", "$rt/vcrt" -Filter *.dll |
             ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower() } |
             Set-Content -LiteralPath "$rt/allowed-dlls.sha256" -Encoding ascii
           Remove-Item -Recurse -Force "$rt/tmp"
@@ -350,9 +414,15 @@ jobs:
           # the game folder and puts a "Flint-VI" shortcut on the desktop.
           cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Play-Flint-VI-4GB.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
           cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
-          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS, VC++ runtime.
-          cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss "dist/Flint-VI-${TAG}-windows/bin/"
-          cp dist-runtimes/vcrt/*.dll "dist/Flint-VI-${TAG}-windows/bin/"
+          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS (+ Ray Reconstruction),
+          # Streamline, XeSS, SDL3, VC++ runtime.
+          cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss dist-runtimes/streamline dist-runtimes/xess "dist/Flint-VI-${TAG}-windows/bin/"
+          cp dist-runtimes/root/* dist-runtimes/vcrt/*.dll "dist/Flint-VI-${TAG}-windows/bin/"
+          # The runtimes we may not redistribute (DLSS INT8, MFG Unlocker, Frame Warp, Neural Rendering)
+          # are fetched by the player from their publishers, pinned by SHA-256:
+          #   powershell -ExecutionPolicy Bypass -File scripts\get-runtimes.ps1 -Destination bin -Components All
+          mkdir -p "dist/Flint-VI-${TAG}-windows/scripts"
+          cp scripts/get-runtimes.ps1 "dist/Flint-VI-${TAG}-windows/scripts/"
 
           # Linux / Proton package: adds linux/ launcher scripts
           mkdir -p "dist/Flint-VI-${TAG}-linux-proton"

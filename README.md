@@ -149,7 +149,10 @@ To run it where it was built, give it each runtime piece:
 | Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (from the package's `bin\D3D12\`, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
 | FSR | `LARP_FSR_PATH`, else `fsr\` beside the exe |
 | DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (from the package's `bin\dlss\`) |
-| SDL3 (optional: Switch Pro, 8BitDo, generic pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside the exe (not in the package) |
+| Streamline (DLSS frame generation, Reflex) | `streamline\` beside the exe (from the package's `bin\streamline\`) |
+| XeSS | `LARP_XESS_PATH`, else `xess\` beside the exe (from the package's `bin\xess\`) |
+| SDL3 (optional: Switch Pro, 8BitDo, generic pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside the exe (from the package's `bin\`) |
+| DLSS INT8, MFG Unlocker, Frame Warp, Neural Rendering | not redistributable: `scripts\get-runtimes.ps1 -Destination bin -Components All` downloads them from their publishers with pinned SHA-256 (Neural Rendering only when named: `DLSSNR` or `DLSSNRCOMPAT`) |
 
 `flint-vi.exe` links the Visual C++ runtime dynamically, so a PC without the package's `bin\*.dll` needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 

@@ -7,10 +7,17 @@ Directory containing vodka.exe. Defaults to the parent of the scripts directory.
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
 Use DLSSRR, DLSSLATEWARP, and DLSSINT8 to install the optional DLSS runtimes.
+Use All to install every runtime the launcher installs in one go: the default set
+plus DLSSRR, DLSSLATEWARP, and DLSSINT8. Neural Rendering (DLSSNR for RTX 50,
+DLSSNRCOMPAT for RTX 20/30/40) is experimental, downloads a 745 MB archive, and is
+only installed when named explicitly. The launcher loads the INT8 accelerator
+only when the MFG unlocker is not in use, so having both on disk is fine.
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components D3D12,DLSS,Streamline,MFG,SDL3
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Components DLSSRR,DLSSINT8
+.EXAMPLE
+.\scripts\get-runtimes.ps1 -Components All
 .EXAMPLE
 .\scripts\get-runtimes.ps1 -Destination F:\Games\larp-60fps -WhatIf
 #>
@@ -19,7 +26,7 @@ param(
     [string]$Destination,
     [ArgumentCompleter({
         param($command, $parameter, $word)
-        'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
+        'All', 'D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'DLSSNR', 'DLSSNRCOMPAT', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3' -like "$word*"
     })]
     [string[]]$Components = @('D3D12', 'DLSS', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3'),
     [switch]$Help
@@ -40,6 +47,9 @@ function New-RuntimeFile {
 
 $dlss = 'https://github.com/NVIDIA/DLSS/raw/9981c6350dc58c0ce21f024fd65e31e851c31689'
 $fsr = 'https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX'
+$nrArchive = 'https://github.com/ShyVortex/dlss-unlocked/releases/download/NR-v0.10.11/dlss-unlocked-standalone-NR-v0.10.11.zip'
+# Everything the launcher bulk-installs. Neural Rendering stays opt-in (large, experimental).
+$allComponents = @('D3D12', 'DLSS', 'DLSSRR', 'DLSSLATEWARP', 'DLSSINT8', 'Streamline', 'MFG', 'FSR', 'XeSS', 'SDL3')
 $runtimes = @{
     D3D12 = @{
         Label = 'Microsoft Direct3D 12 Agility SDK 1.620.2'
@@ -96,6 +106,25 @@ $runtimes = @{
             (New-RuntimeFile 'dlssg_sm86/rr/nvngx_dlssd.dll' '8be37e0da7a04852a84e45315f7d231ca59a3c3c71f6b4ea9680e883966b3cbf')
             (New-RuntimeFile 'dlssg_sm86/rr/rr_kernels.dll' '66450c1e516c8341323adb95eb4b872b8165ee6bec0edc0c7919368c94d4cc7a')
             (New-RuntimeFile 'THIRD_PARTY_NOTICES.txt' '4963071aad4988b4b2323a35eb36ae0fbb23faba3d50be03cf0d85313f5206b9')
+        )
+    }
+    DLSSNR = @{
+        Label = 'NVIDIA DLSS 5 Neural Rendering 310.9.16 (RTX 50, NVIDIA-signed)'
+        Folder = 'dlss'
+        Signer = 'NVIDIA Corporation'
+        Archive = $nrArchive
+        ArchiveSha256 = 'CCDAEED76F8A1CF4247909B11635B79AA23A727012A7BAF867C8B4796F7488E4'
+        Files = @(
+            (New-RuntimeFile 'nvngx_dlssnr.dll' '2BC19BC09A7B89DD44F73E2AC0108FCC586E2154BDD0830F242F4F040E28789F' 'OptiScaler/streamline/nvngx_dlssnr.dll')
+        )
+    }
+    DLSSNRCOMPAT = @{
+        Label = 'NVIDIA DLSS 5 Neural Rendering 310.9.16 (RTX 20/30/40, unsigned openNR)'
+        Folder = 'dlss-nr-compat'
+        Archive = $nrArchive
+        ArchiveSha256 = 'CCDAEED76F8A1CF4247909B11635B79AA23A727012A7BAF867C8B4796F7488E4'
+        Files = @(
+            (New-RuntimeFile 'nvngx_dlssnr.dll' 'CDFA6C1EC784867182164C7836F324F087B5C9F374D0C9FE46F54999FEABF3ED')
         )
     }
     Streamline = @{
@@ -204,10 +233,13 @@ if (-not $Components.Count) { throw 'Specify at least one component.' }
 foreach ($token in ($Components -split ',')) {
     $name = $token.Trim()
     if (-not $name) { throw 'Empty component name in -Components.' }
-    if (-not $runtimes.ContainsKey($name)) {
-        throw "Unknown component '$name'. Choose from: $(($runtimes.Keys | Sort-Object) -join ', ')."
+    $expanded = if ($name -eq 'All') { $allComponents } else { @($name) }
+    foreach ($item in $expanded) {
+        if (-not $runtimes.ContainsKey($item)) {
+            throw "Unknown component '$item'. Choose from: All, $(($runtimes.Keys | Sort-Object) -join ', ')."
+        }
+        if ($selected -notcontains $item) { $selected += $item }
     }
-    if ($selected -notcontains $name) { $selected += $name }
 }
 
 if (-not $PSBoundParameters.ContainsKey('Destination')) {
