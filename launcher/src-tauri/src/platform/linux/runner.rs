@@ -55,7 +55,8 @@ impl Default for Options {
             fsr: Default::default(),
             game_file: Default::default(),
             automatic: Default::default(),
-            pins: Values::from([("frame_generation".into(), "off".into())]),
+            // Nothing pinned: every row, frame generation included, starts on Inherit.
+            pins: Values::default(),
         }
     }
 }
@@ -358,10 +359,10 @@ mod tests {
             ctx.inherited("LARP_FRAME_GENERATOR"),
             Some(OsStr::new("dlss"))
         );
-        // The default Linux pin takes precedence over an inherited multiplier.
+        // No default pin on Linux: the inherited multiplier is kept.
         assert_eq!(
             ctx.inherited("LARP_FRAME_GENERATION"),
-            Some(OsStr::new("off"))
+            Some(OsStr::new("3x"))
         );
         // The launch plan reads this one to keep the DLSS hooks out.
         assert_eq!(ctx.inherited("LARP_XESS_FG"), Some(OsStr::new("2")));
@@ -375,5 +376,12 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn fresh_linux_options_pin_nothing_so_frame_generation_inherits() {
+        let options = Options::default();
+        assert!(options.pins.is_empty(), "{:?}", options.pins);
+        assert!(!options.pins.contains_key("frame_generation"));
     }
 }
