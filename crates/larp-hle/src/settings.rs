@@ -577,7 +577,19 @@ pub fn load(path: PathBuf) {
         }
     };
     let file = file::File::parse(&text);
-    let mut opts = options(&path, &file);
+    let (mut opts, translated) = options_with_aliases(&path, &file);
+    if !translated.is_empty() {
+        let pairs: Vec<String> = translated
+            .iter()
+            .map(|(old, new)| format!("{old}->{new}"))
+            .collect();
+        println!(
+            "settings       {}: translated {} legacy key(s): {}",
+            path.display(),
+            pairs.len(),
+            pairs.join(", ")
+        );
+    }
     if larp_core::switch::on("LARP_LIGHT_MODE") {
         let applied = apply_light_defaults(&mut opts);
         if !applied.is_empty() {
@@ -643,9 +655,50 @@ fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
     applied
 }
 
+/// Legacy `settings.ini` keys from LARP v0.4.5.1 mapped to their v0.8.1 names.
+/// Unconfirmed keys (`hdr_peak_nits`, `fov_*`) are intentionally omitted.
+const LEGACY_KEY_ALIASES: &[(&str, &str)] = &[
+    ("object_detail_distance", "lod_scale"),
+    ("texture_distance_all", "tex_lod_scale_global"),
+    ("texture_distance_high_mat", "tex_lod_scale_mat_high"),
+    ("texture_distance_medium_mat", "tex_lod_scale_mat_med"),
+    ("texture_distance_low_mat", "tex_lod_scale_mat_low"),
+    ("texture_distance_buildings", "tex_lod_scale_buildings"),
+    ("texture_distance_objects", "tex_lod_scale_objects"),
+    ("texture_distance_hd_models", "tex_lod_scale_hd"),
+    ("texture_distance_lone_hd", "tex_lod_scale_orphan_hd"),
+    ("texture_distance_distant", "tex_lod_scale_lod"),
+    ("texture_distance_far_1", "tex_lod_scale_slod1"),
+    ("texture_distance_far_2", "tex_lod_scale_slod2"),
+    ("texture_distance_far_3", "tex_lod_scale_slod3"),
+    ("texture_distance_far_4", "tex_lod_scale_slod4"),
+    ("texture_upgrades_a_frame", "max_tex_upgrades_per_frame"),
+    ("decoration_texture_shift", "decoration_resolution_shift"),
+    ("texture_level_bias", "manual_mip_bias"),
+    ("people_texture_limit", "ped_max_texture_quality"),
+    ("people_props_texture_limit", "ped_prop_max_texture_quality"),
+    ("vehicle_texture_limit", "vehicle_max_texture_quality"),
+    ("weapon_texture_limit", "weapon_max_texture_quality"),
+];
+
+fn legacy_alias(key: &str) -> Option<&'static str> {
+    LEGACY_KEY_ALIASES
+        .iter()
+        .find(|&&(old, _)| old == key)
+        .map(|&(_, new)| new)
+}
+
 /// The last valid file choice wins, with environment overrides taking
-/// precedence through `Opt::written` on both startup paths.
+/// precedence through `Opt::written` on both startup paths. Legacy keys are
+/// translated only when the current key does not appear anywhere in `file`.
 fn options(path: &Path, file: &file::File) -> Vec<Opt> {
+    options_with_aliases(path, file).0
+}
+
+fn options_with_aliases(
+    path: &Path,
+    file: &file::File,
+) -> (Vec<Opt>, Vec<(&'static str, &'static str)>) {
     let mut opts: Vec<Opt> = definitions()
         .map(|def| Opt {
             def,
@@ -656,6 +709,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
             env: env(def),
         })
         .collect();
+    let mut translated = Vec::new();
     for line in file.strays() {
         tracing::warn!(
             "settings: {} line {line}: not a `key = value` line, ignored",
@@ -663,7 +717,34 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
         );
     }
     for e in file.entries() {
-        let Some(o) = opts.iter_mut().find(|o| o.def.key == e.key) else {
+        let target_key = if let Some(new_key) = legacy_alias(e.key) {
+            if file.entries().any(|other| other.key == new_key) {
+                tracing::info!(
+                    "settings: {} line {}: legacy key `{}` ignored because `{}` is present",
+                    path.display(),
+                    e.line,
+                    e.key,
+                    new_key
+                );
+                continue;
+            }
+            let &(old_static, _) = LEGACY_KEY_ALIASES
+                .iter()
+                .find(|&&(old, _)| old == e.key)
+                .unwrap();
+            tracing::info!(
+                "settings: {} line {}: translated legacy key `{}` -> `{}`",
+                path.display(),
+                e.line,
+                old_static,
+                new_key
+            );
+            translated.push((old_static, new_key));
+            new_key
+        } else {
+            e.key
+        };
+        let Some(o) = opts.iter_mut().find(|o| o.def.key == target_key) else {
             tracing::warn!(
                 "settings: {} line {}: unknown key `{}`, ignored",
                 path.display(),
@@ -700,7 +781,7 @@ fn options(path: &Path, file: &file::File) -> Vec<Opt> {
     for o in &mut opts {
         o.running = o.wanted;
     }
-    opts
+    (opts, translated)
 }
 
 fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
@@ -2408,5 +2489,81 @@ mod light_mode_tests {
 
         *state() = None;
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn every_legacy_v045_alias_translates_when_new_key_is_absent() {
+        assert_eq!(LEGACY_KEY_ALIASES.len(), 21);
+        for &(old_key, new_key) in LEGACY_KEY_ALIASES {
+            let def = SETTINGS
+                .iter()
+                .find(|s| s.key == new_key)
+                .unwrap_or_else(|| panic!("missing target setting `{new_key}` for `{old_key}`"));
+            let chosen = def
+                .choices
+                .last()
+                .unwrap_or_else(|| panic!("no choices on `{new_key}`"));
+            let ini = format!("[untested]\n{old_key} = {}\n", chosen.text);
+            let parsed = file::File::parse(&ini);
+            let (mut opts, translated) = options_with_aliases(Path::new("settings.ini"), &parsed);
+            assert_eq!(translated, vec![(old_key, new_key)], "alias `{old_key}`");
+            let o = opts.iter_mut().find(|o| o.def.key == new_key).unwrap();
+            o.env = None;
+            assert_eq!(o.text(o.wanted), chosen.text, "`{old_key}` -> `{new_key}`");
+            assert_eq!(o.written(), Some(chosen.value), "`{old_key}` -> `{new_key}`");
+        }
+
+        // Unconfirmed keys remain unaliased on purpose.
+        for excluded in [
+            "hdr_peak_nits",
+            "fov_first_on_foot",
+            "fov_first_vehicle",
+            "fov_third_on_foot",
+            "fov_third_vehicle",
+        ] {
+            assert_eq!(legacy_alias(excluded), None, "{excluded}");
+        }
+    }
+
+    #[test]
+    fn new_key_always_wins_over_legacy_alias_regardless_of_line_order() {
+        for &(old_key, new_key) in LEGACY_KEY_ALIASES {
+            let def = SETTINGS.iter().find(|s| s.key == new_key).unwrap();
+            let first = &def.choices[0];
+            let last = def.choices.last().unwrap();
+            assert_ne!(first.text, last.text, "{new_key}");
+
+            // Case 1: old key first, new key later -> new key wins.
+            let old_then_new = format!(
+                "[untested]\n{old_key} = {}\n{new_key} = {}\n",
+                first.text, last.text
+            );
+            let (opts, translated) =
+                options_with_aliases(Path::new("settings.ini"), &file::File::parse(&old_then_new));
+            assert!(translated.is_empty(), "must not translate `{old_key}` when `{new_key}` exists");
+            assert_eq!(opt(&opts, new_key).text(opt(&opts, new_key).wanted), last.text);
+
+            // Case 2: new key first, old key later -> new key STILL wins (never overwritten).
+            let new_then_old = format!(
+                "[untested]\n{new_key} = {}\n{old_key} = {}\n",
+                last.text, first.text
+            );
+            let (opts, translated) =
+                options_with_aliases(Path::new("settings.ini"), &file::File::parse(&new_then_old));
+            assert!(translated.is_empty(), "must not overwrite `{new_key}` with `{old_key}`");
+            assert_eq!(opt(&opts, new_key).text(opt(&opts, new_key).wanted), last.text);
+
+            // Case 3: new key explicitly set to `default` first, old key later -> `default` wins.
+            let default_then_old = format!(
+                "[untested]\n{new_key} = default\n{old_key} = {}\n",
+                last.text
+            );
+            let (opts, translated) = options_with_aliases(
+                Path::new("settings.ini"),
+                &file::File::parse(&default_then_old),
+            );
+            assert!(translated.is_empty(), "explicit `{new_key} = default` must beat `{old_key}`");
+            assert_eq!(opt(&opts, new_key).wanted, None);
+        }
     }
 }
