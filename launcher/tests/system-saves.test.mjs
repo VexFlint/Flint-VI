@@ -7,7 +7,7 @@ import { t } from '../src/i18n.ts'
 
 const names = ['esc', 'tx', 'renderSetup', 'renderHardware', 'renderSetupRow', 'runtimeDisclosure', 'renderRuntimeRow', 'renderRuntimes',
   'renderRuntimeBadgeHtml', 'runtimeDot', 'runSetupAction', 'applySetupFix', 'reviewSetupChange', 'applyAllSetupFixes', 'compactGpuName', 'formatBytes', 'larpRootDir',
-  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate']
+  'isBulkSetupFix', 'confirmSaveImport', 'confirmSaveRestore', 'slotCount', 'saveDate', 'earlierSavesOffer']
 const functions = statements.filter(n => ts.isFunctionDeclaration(n) && names.includes(n.name.text))
 assert.equal(functions.length, names.length)
 const script = launcherScript(functions.map(n => n.getText().replace(/^export /, '')).join('\n'))
@@ -172,4 +172,18 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   }
   await s.reviewSetupChange('pagefile', false)
   assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
+})
+
+test('an install with no story saves is offered the newest saves found elsewhere, once they exist', () => {
+  const s = fixture()
+  const older = { dataDir: '/old/data', label: 'Previous Linux install', slots: 3, newest: 9, chosen: false }
+  const other = { ...older, dataDir: '/other/data', newest: 5 }
+  // The sources come newest first: the first one that is not the current folder is offered.
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, [older, other], '/new/data'), older)
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, [{ ...older, dataDir: '/new/data' }, other], '/new/data'), other)
+  // Saves already here, nothing found, still looking, or the current saves unknown: no offer.
+  assert.equal(s.earlierSavesOffer({ slots: 2 }, [older], '/new/data'), undefined)
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, [], '/new/data'), undefined)
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, null, '/new/data'), undefined)
+  assert.equal(s.earlierSavesOffer(undefined, [older], '/new/data'), undefined)
 })
