@@ -260,7 +260,7 @@ fn record_probe(frame: u64, slots: &[Slot], depth_resource: usize, depth_format:
 
 /// Inspects an `OMSetRenderTargets` binding with `(resource_address, rtv_view_format)` per slot.
 pub(crate) fn bound(slots: &[(usize, u32)], depth_resource: usize, depth_format: u32, complete: bool) {
-    let eligible = complete && depth_resource != 0 && super::ready();
+    let eligible = complete && depth_resource != 0 && (super::ready() || super::fsr_rr_map_only());
     let map = tracking_map(slots.len(), eligible, super::map).filter(|map| {
         slots.iter().zip(&map.pass).all(|(&(resource, format), &expected)| {
             if resource == 0 { expected == 0 } else { expected != 0 && (format == 0 || format == expected) }

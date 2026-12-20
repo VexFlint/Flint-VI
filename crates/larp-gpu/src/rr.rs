@@ -85,6 +85,47 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
+/// True when `LARP_FSR_RR=1` enables the read-only AMD Ray Regeneration
+/// signal-mapping log (`map-only` mode for v0.5.2 Step 2).
+pub(crate) fn fsr_rr_map_only() -> bool {
+    static MAP_ONLY: OnceLock<bool> = OnceLock::new();
+    *MAP_ONLY.get_or_init(|| env_flag("LARP_FSR_RR").unwrap_or(false))
+}
+
+const FSR_RR_STATIC_CANDIDATES: &[&str] = &[
+    "63381c3250b287fa", // SpatialFilter_Std
+    "ff6fdf23ce0b9048", // SpatialFilter
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics
+    "34992f2b65a789a5", // TemporalResolve1_Alpha
+    "2cc4c197ee29e291", // Reflections candidate
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0
+    "940c2635dc1312f4", // FinalGather_1_1_1_0
+    "34fb51b8a0312e82", // Temporal GI reprojection & accumulation (0x845c3237)
+    "afeea48bbb9913ad", // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled (0x3a87e43f)
+];
+
+static FSR_RR_DYNAMIC_CANDIDATES: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+pub(crate) fn is_fsr_rr_static_candidate(hash: &str) -> bool {
+    FSR_RR_STATIC_CANDIDATES.contains(&hash)
+}
+
+pub(crate) fn note_fsr_rr_candidate(hash: &str) {
+    FSR_RR_DYNAMIC_CANDIDATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hash.to_owned());
+}
+
+pub(crate) fn is_fsr_rr_candidate(hash: &str) -> bool {
+    is_fsr_rr_static_candidate(hash)
+        || FSR_RR_DYNAMIC_CANDIDATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(hash)
+}
+
 pub fn status() -> String {
     if !crate::dlss::rr_available() {
         return "Unavailable (NGX SuperSamplingDenoising missing; check bin/dlss/nvngx_dlssd.dll).".to_owned();
