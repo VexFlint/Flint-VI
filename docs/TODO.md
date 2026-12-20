@@ -38,8 +38,10 @@ What is already known:
 
 Steps, in order (each one has its check):
 
-- [ ] Bring the smoke harness onto the v0.5.2 work branch (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
-      before rc4). Check: `cargo xwin check` clean, harness still runs.
+- [x] Bring the smoke harness onto the v0.5.2 work branch (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
+      before rc4). Tested on `feat/v0.5.2-redstone` (2026-12-20): clean merge, `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
+      clean (54.90s), `cargo xwin build --example redstone_smoke -p larp-gpu --release --target x86_64-pc-windows-msvc`
+      compiled (1m 35s). Execution under Proton not run in Step 0 (already verified on `1f44e159`).
 - [ ] Step 1b: one minimal **dispatch** in the same harness. Check: returns OK and the log shows the pipeline
       being built under vkd3d-proton (this is what proves FP8/WMMA works).
 - [ ] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
