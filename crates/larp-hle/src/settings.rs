@@ -22,9 +22,8 @@
 //! step off for a frame and then back, so the title's HDR picture takes its
 //! HDR settings at a start where it would not (`hdr_step`).
 //!
-//! An option the title takes only at its start (the output size) is given
-//! at the launch by its environment variable and is in neither the file nor
-//! the menu (`larp_game::settings::Setting::at_launch`).
+//! The output size (`resolution`) is saved in `settings.ini` and takes effect
+//! at the next start; `LARP_RESOLUTION`, when set, wins over the file.
 
 mod file;
 mod menu;
@@ -300,8 +299,10 @@ fn env(s: &Setting) -> Option<(String, f64)> {
             "4" => Some(3.0),
             t => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(t)).map(|c| c.value),
         },
-        // One of the title's sizes, by its text (`2560x1440`).
-        Target::OutputSize { .. } => s.choices.iter().find(|c| c.text.eq_ignore_ascii_case(text.trim())).map(|c| c.value),
+        // One of the supported launch sizes, by its text (`2560x1440`, `3440x1440`).
+        Target::OutputSize { .. } => {
+            larp_game::settings::output_choice(text.trim()).map(|(w, h)| size(w, h))
+        }
         // The levels down, 0 to 2 (0 or 1 for a switch), or one of the
         // option's own values.
         Target::TextureDetail | Target::FirstPerson => match text.trim() {
@@ -738,7 +739,10 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     for o in opts.iter().filter(|o| matches!(o.def.target, Target::OutputSize { .. })) {
         let given = match &o.env {
             Some((_, v)) => format!("{} from {}", o.number(*v), o.def.env.unwrap_or_default()),
-            None => "the title's own, its saved setting".to_owned(),
+            None => match o.running {
+                Some(i) => format!("{} from {}", o.def.choices[i].text, path.display()),
+                None => "the title's own, its saved setting".to_owned(),
+            },
         };
         println!("resolution     the title's output size this run: {given}");
     }
@@ -753,13 +757,14 @@ fn install(path: PathBuf, file: file::File, opts: Vec<Opt>) {
     });
 }
 
-/// The output size this run asks for (the environment's); `None` where the
-/// title keeps its own saved one. Known from [`load`] on.
+/// The output size this run asks for (the environment's, else the file's at
+/// the start); `None` where the title keeps its own saved one. Known from
+/// [`load`] on.
 pub fn output_size() -> Option<(u32, u32)> {
     let guard = state();
     let s = guard.as_ref()?;
     let o = s.opts.iter().find(|o| matches!(o.def.target, Target::OutputSize { .. }))?;
-    o.env.as_ref().map(|(_, v)| size_of(*v))
+    o.written().map(size_of)
 }
 
 /// Whether this run keeps one of the title's screen effects (the variable's value, else the
@@ -2261,7 +2266,7 @@ mod tests {
 mod light_mode_tests {
     use larp_game::settings::Page;
 
-    use super::{LIGHT_DEFAULTS, Opt, SETTINGS, apply_light_defaults, parse};
+    use super::*;
 
     fn blank_opts() -> Vec<Opt> {
         SETTINGS
@@ -2333,5 +2338,75 @@ mod light_mode_tests {
         assert_eq!(applied, vec!["texture_detail=1 level down", "frame_rate=30"]);
         let touched: Vec<&str> = opts.iter().filter(|o| o.wanted.is_some()).map(|o| o.def.key).collect();
         assert_eq!(touched, vec!["frame_rate", "texture_detail"], "only the safe Picture options");
+    }
+
+    #[test]
+    fn resolution_reads_from_file_for_next_start_while_env_wins() {
+        let template = file::default_text();
+        assert!(template.contains("\nresolution = default\n"));
+        assert!(template.contains("3840x2160, 2560x1440, 1920x1080, 1664x936, 1280x720"));
+        assert!(!template.contains("3440x1440"));
+
+        // Unlisted 16:10 / ultrawide sizes are rejected in settings.ini (only
+        // LARP_RESOLUTION activates the startup any-resolution patches).
+        let unlisted = file::File::parse("[picture]\nresolution = 3440x1440\n");
+        let mut opts = options(Path::new("settings.ini"), &unlisted);
+        let res = opts.iter_mut().find(|o| o.def.key == "resolution").unwrap();
+        res.env = None;
+        assert_eq!(res.wanted, None);
+        assert_eq!(res.written(), None);
+
+        // A listed size in settings.ini feeds `written()` and `output_size()`,
+        // while `LARP_RESOLUTION` takes precedence when set.
+        let parsed = file::File::parse("[picture]\nresolution = 2560x1440\n");
+        let mut opts = options(Path::new("settings.ini"), &parsed);
+        let res = opts.iter_mut().find(|o| o.def.key == "resolution").unwrap();
+        res.env = None;
+        assert_eq!(res.written().map(size_of), Some((2560, 1440)));
+
+        let dir = std::env::temp_dir().join(format!(
+            "flint-res-test-{}-{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        std::fs::create_dir_all(&dir).unwrap();
+        let path = dir.join("settings.ini");
+        std::fs::write(&path, "[picture]\nresolution = 2560x1440\n").unwrap();
+
+        install(path.clone(), parsed, opts);
+        assert_eq!(output_size(), Some((2560, 1440)));
+
+        // Editing in F10 saves to settings.ini for the next start without
+        // altering `running` / `output_size()` of the current session.
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            let idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+            let pick_4k = parse(s.opts[idx].def, "3840x2160").unwrap();
+            menu::change_for_test(s, idx, pick_4k);
+            assert_eq!(s.opts[idx].text(s.opts[idx].wanted), "3840x2160");
+            assert_eq!(s.opts[idx].text(s.opts[idx].running), "2560x1440");
+        }
+        assert_eq!(output_size(), Some((2560, 1440)));
+        let saved_text = std::fs::read_to_string(&path).unwrap();
+        assert!(saved_text.contains("resolution = 3840x2160"));
+
+        // Environment variable wins over the file's choice and locks the row.
+        {
+            let mut guard = state();
+            let s = guard.as_mut().unwrap();
+            let idx = s.opts.iter().position(|o| o.def.key == "resolution").unwrap();
+            s.opts[idx].env = Some(("1920x1080".into(), size(1920, 1080)));
+            let pick_720 = parse(s.opts[idx].def, "1280x720").unwrap();
+            menu::change_for_test(s, idx, pick_720);
+            assert_eq!(s.opts[idx].text(s.opts[idx].wanted), "3840x2160");
+        }
+        assert_eq!(output_size(), Some((1920, 1080)));
+
+        *state() = None;
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

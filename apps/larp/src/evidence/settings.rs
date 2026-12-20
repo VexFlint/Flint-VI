@@ -136,7 +136,7 @@ impl Settings {
             let Some((k, v)) = line.split_once('=') else {
                 continue;
             };
-            if SETTINGS.iter().any(|s| s.key == k.trim() && !s.at_launch()) {
+            if SETTINGS.iter().any(|s| s.key == k.trim() && !matches!(s.target, Target::OutputSize { .. }) && !s.at_launch()) {
                 ensure!(
                     file.insert(k.trim(), v.trim()).is_none(),
                     "duplicate setting {k}"

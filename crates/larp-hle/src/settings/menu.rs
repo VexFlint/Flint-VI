@@ -225,3 +225,8 @@ pub(crate) fn first_binding_row() -> usize {
     catalog::groups(Tab::KeyBindings).iter().flat_map(|g| g.items)
         .position(|&item| item == Item::Control(Id::Bind(0))).unwrap()
 }
+
+#[cfg(test)]
+pub(super) fn change_for_test(s: &mut State, o: usize, to: super::Pick) {
+    change::change(s, o, to);
+}

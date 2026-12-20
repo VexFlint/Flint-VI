@@ -122,7 +122,7 @@ fn setting(s: &State, item: Item) -> Setting {
             let opt = option(s, key).unwrap();
             let def = opt.def;
             let current = effective(s, opt);
-            let control = if matches!(def.target, OptionTarget::OutputSize { .. }) {
+            let control = if matches!(def.target, OptionTarget::OutputSize { .. }) && opt.env.is_some() {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
             } else if opt.env.is_some() {

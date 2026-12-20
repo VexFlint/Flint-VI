@@ -241,8 +241,8 @@ options! {
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
-        "resolution" => row("Resolution",
-            "The game sets this once when it starts. Change it in the launcher before you play."),
+        "resolution" => row("Resolution (next start)",
+            "Output size of the window and back buffers. Saved to settings.ini and applied the next time the game starts."),
         "frame_rate" => row("Frame rate limit",
             "A steady lower limit can feel smoother than a higher frame rate that jumps around."),
     }
@@ -499,7 +499,6 @@ pub(super) fn choice(key: &str, text: &'static str) -> Cow<'static, str> {
 
 pub(super) fn kind(def: &Setting) -> Kind {
     match def.choices {
-        _ if def.key == "resolution" => Kind::Fixed,
         [a, b] if (a.text, b.text) == ("off", "on") => Kind::Switch,
         _ => entry(def.key).map_or(Kind::Stepper, |e| e.kind),
     }
@@ -530,7 +529,7 @@ mod tests {
     #[test]
     fn every_setting_and_control_appears_once_with_short_distinct_copy() {
         let mut expected: Vec<_> = definitions()
-            .filter(|s| (!s.at_launch() && !s.ini_only()) || s.key == "resolution")
+            .filter(|s| !s.at_launch() && !s.ini_only())
             .map(|s| Item::Option(s.key))
             .collect();
         expected.extend([
@@ -571,7 +570,7 @@ mod tests {
             }
         }
         let control = |key: &str| kind(definitions().find(|s| s.key == key).unwrap());
-        assert_eq!(control("resolution"), Kind::Fixed);
+        assert_eq!(control("resolution"), Kind::Stepper);
         assert_eq!(control("rt_directional_shadows"), Kind::Stepper);
         assert_eq!(control("first_person_fov"), Kind::Slider);
         assert_eq!(choice("upscaler", "off"), "TAAU");

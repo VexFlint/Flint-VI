@@ -257,16 +257,31 @@ pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
     ((w * k).round() as u32, (h * k).round() as u32)
 }
 
+/// All output sizes accepted from `LARP_RESOLUTION` at startup: the title's
+/// 5 built-in 16:9 modes ([`TITLE_SIZES`]), plus 3440x1440 and the 16:10
+/// presets handled by `apps/larp`'s any-resolution patches before settings load.
+const LAUNCH_SIZES: &[(&str, (u32, u32))] = &[
+    ("3840x2400", (3840, 2400)),
+    ("3840x2160", (3840, 2160)),
+    ("3440x1440", (3440, 1440)),
+    ("2560x1600", (2560, 1600)),
+    ("2560x1440", (2560, 1440)),
+    ("1920x1200", (1920, 1200)),
+    ("1920x1080", (1920, 1080)),
+    ("1680x1050", (1680, 1050)),
+    ("1664x936", (1664, 936)),
+    ("1280x800", (1280, 800)),
+    ("1280x720", (1280, 720)),
+];
+
 /// The size a `LARP_RESOLUTION`-style text names, if it is one of the
-/// Resolution option's choices (case ignored, e.g. `2560x1600`).
+/// supported launch presets (case ignored, e.g. `2560x1600`).
 pub fn output_choice(text: &str) -> Option<(u32, u32)> {
-    let def = SETTINGS
+    let trimmed = text.trim();
+    LAUNCH_SIZES
         .iter()
-        .find(|s| matches!(s.target, Target::OutputSize { .. }))?;
-    def.choices
-        .iter()
-        .find(|c| c.text.eq_ignore_ascii_case(text.trim()))
-        .map(|c| size_of(c.value))
+        .find(|(name, _)| name.eq_ignore_ascii_case(trimmed))
+        .map(|&(_, size)| size)
 }
 
 /// When a changed value reaches the game.
@@ -345,10 +360,11 @@ impl Setting {
 
 
     /// Whether the option is given at the launch alone, by its environment
-    /// variable: the output size, which the launcher passes through
-    /// `LARP_RESOLUTION` instead of writing into `settings.ini`.
+    /// variable, and omitted from `settings.ini` and F10. None is now:
+    /// `resolution` is saved in `settings.ini` for the next start, while
+    /// `LARP_RESOLUTION` still wins over it.
     pub const fn at_launch(&self) -> bool {
-        matches!(self.target, Target::OutputSize { .. })
+        false
     }
 }
 
@@ -485,16 +501,10 @@ pub const SETTINGS: &[Setting] = &[
         // camera, the UI and the render pools its aspect.
         target: Target::OutputSize { width_at: 0x654, height_at: 0x658 },
         choices: &[
-            c("3840x2400", size(3840, 2400)),
             c("3840x2160", size(3840, 2160)),
-            c("3440x1440", size(3440, 1440)),
-            c("2560x1600", size(2560, 1600)),
             c("2560x1440", size(2560, 1440)),
-            c("1920x1200", size(1920, 1200)),
             c("1920x1080", size(1920, 1080)),
-            c("1680x1050", size(1680, 1050)),
             c("1664x936", size(1664, 936)),
-            c("1280x800", size(1280, 800)),
             c("1280x720", size(1280, 720)),
         ],
         when: When::Start("the title makes its window and back buffers at this size once, at start"),
@@ -1171,7 +1181,8 @@ mod tests {
     #[test]
     fn ultrawide_preset_requests_the_any_resolution_patches_at_launch() {
         let def = SETTINGS.iter().find(|s| s.key == "resolution").unwrap();
-        assert!(def.at_launch());
+        assert!(!def.at_launch());
+        assert_eq!(def.choices.len(), TITLE_SIZES.len());
         assert_eq!(def.env, Some("LARP_RESOLUTION"));
         let (w, h) = output_choice(" 3440X1440 ").unwrap();
         assert_eq!((w, h), (3440, 1440));
