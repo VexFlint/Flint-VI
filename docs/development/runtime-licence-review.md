@@ -30,6 +30,8 @@ Text: `LICENSE.md` of the SDK (`licenses\AMD-FidelityFX-LICENSE.md`). It has two
 a binary-only redistribution licence for "all files except as noted", and an MIT licence for
 a list of files. The three DLLs we ship (`signedbin\amd_fidelityfx_loader_dx12.dll`,
 `upscaler_dx12.dll`, `framegeneration_dx12.dll`) are on the MIT list; we comply with the stricter text anyway.
+The Ray Regeneration denoiser (`signedbin\amd_fidelityfx_denoiser_dx12.dll`) is on the same MIT list. It is not
+in the release zip: the launcher, `get-runtimes.ps1` and `linux/setup.sh` download it with a pinned SHA-256.
 
 | Condition | Met? | How |
 |---|---|---|

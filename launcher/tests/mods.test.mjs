@@ -66,7 +66,7 @@ test('busy state prevents changes but leaves browsing and refresh available', ()
   assert.match(renderMods({ ...list, vise: null, mods: [] }, '', false, false), /No native mods found/)
 })
 
-const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'xess']
+const packages = ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg', 'fsr', 'fsr-rr', 'xess']
   .map(id => ({ id, status: 'Verified' }))
 const settings = { upscaler: 'default', generator: 'default', generation: 'off', int8: false, rr: 'off', unlocker: false, frameWarp: 'off' }
 test('only recommend packages needed by the selected GPU and features', () => {
@@ -77,6 +77,10 @@ test('only recommend packages needed by the selected GPU and features', () => {
   assert.deepEqual(plan(0x10de, { upscaler: 'off' }), ['agility', 'sdl'])
   assert.deepEqual(plan(0x10de, { rr: 'on', int8: true, frameWarp: 'on', generation: '3x', unlocker: true }, 'ada'),
     ['agility', 'sdl', 'dlss', 'dlss-int8', 'dlss-rr', 'dlss-latewarp', 'streamline', 'mfg'])
+  // AMD Ray Regeneration needs its denoiser plus the FSR loader, whatever the upscaler.
+  assert.deepEqual(plan(0x1002, { rayRegeneration: 'on' }), ['agility', 'sdl', 'fsr', 'fsr-rr'])
+  assert.deepEqual(plan(0x1002, { upscaler: 'off', rayRegeneration: 'on' }), ['agility', 'sdl', 'fsr', 'fsr-rr'])
+  assert.deepEqual(plan(0x10de, { rayRegeneration: 'on' }, 'ada'), ['agility', 'sdl', 'dlss'])
   assert.equal(vendor({ vendorId: 0x1002, gpu: 'NVIDIA' }), 'amd')
   assert.equal(vendor({ gpu: 'Intel Arc' }), 'intel')
   assert.equal(vendor(), 'unknown')

@@ -762,6 +762,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
+  'fsr-rr': 'Ray Regeneration (AMD)',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',

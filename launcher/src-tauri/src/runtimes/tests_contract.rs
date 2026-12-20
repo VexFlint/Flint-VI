@@ -24,6 +24,7 @@ fn windows_catalog_is_ordered_and_lookup_accepts_only_exact_package_ids() {
             "files",
             "amd_fidelityfx_loader_dx12.dll amd_fidelityfx_upscaler_dx12.dll amd_fidelityfx_framegeneration_dx12.dll",
         ),
+        ("fsr-rr", "fsr", "files", "amd_fidelityfx_denoiser_dx12.dll"),
         (
             "xess",
             "xess",

@@ -57,6 +57,8 @@ interface Selection {
   customUnlocker?: boolean
   neuralRendering?: boolean
   frameWarp?: string
+  /** AMD Ray Regeneration (Redstone denoiser); it loads through the FSR loader. */
+  rayRegeneration?: string
 }
 
 export function runtimePlan(packages: Package[], gpu: Hardware | undefined, selected: Selection, agility = true) {
@@ -75,6 +77,7 @@ export function runtimePlan(packages: Package[], gpu: Hardware | undefined, sele
     if (selected.int8) wanted.add('dlss-int8')
   }
   if (rtx && selected.frameWarp === 'on') wanted.add('dlss-latewarp')
+  if (target === 'amd' && selected.rayRegeneration === 'on') wanted.add('fsr').add('fsr-rr')
   if (!['default', 'off'].includes(selected.generation)) {
     // Streamline includes the DLSS frame generator independently of the upscaler.
     wanted.add(fg === 'dlss' ? 'streamline' : fg)

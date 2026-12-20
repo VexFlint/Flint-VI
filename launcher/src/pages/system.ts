@@ -51,6 +51,7 @@ function runtimeDisclosure(id: string): { approxBytes: number; origin: string; l
     case 'dlss-latewarp': return { approxBytes: 15_700_000, origin: 'NVIDIA Corporation (github.com/skuza-oss/vodka-runtimes)', licenseName: 'NVIDIA NGX SDK License' }
     case 'dlss-int8': return { approxBytes: 165_700_000, origin: 'sdli1995 (github.com/sdli1995/dlssg_for_sm86)', licenseName: 'Third-Party Notices (bundled)' }
     case 'fsr': return { approxBytes: 14_800_000, origin: 'AMD (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)', licenseName: 'MIT License' }
+    case 'fsr-rr': return { approxBytes: 9_000_000, origin: 'AMD (github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK)', licenseName: 'MIT License' }
     case 'xess': return { approxBytes: 58_700_000, origin: 'Intel Corporation (github.com/intel/xess)', licenseName: 'Intel Simplified Software License' }
     case 'streamline': return { approxBytes: 36_800_000, origin: 'NVIDIA Corporation (github.com/NVIDIA-RTX/Streamline)', licenseName: 'MIT / NVIDIA RTX SDK License' }
     case 'mfg': return { approxBytes: 320_000, origin: 'dashdogy (github.com/dashdogy/MFG-Unlocker)', licenseName: 'Open Source (GitHub Release)' }

@@ -87,10 +87,14 @@ Steps, in order (each one has its check):
 - [x] Licence: in the SDK's `docs/license.md` (commit `7539ae8b`, the one `get-runtimes.ps1` pins), the denoiser DLL
       is listed (line 627) under **"These source files … are subject to the following license:"**, the MIT-style
       block, next to the loader, upscaler and frame generation DLLs we already fetch. Redistribution is allowed with
-      the copyright and permission notice. It is still **not** in the repo and **not** fetched by setup yet: the
-      player supplies it in `bin/fsr` (`LARP_FSR_PATH`). Without it the option falls back silently.
-- [ ] Fetch `amd_fidelityfx_denoiser_dx12.dll` with a pinned SHA-256 in `scripts/get-runtimes.ps1` and
-      `linux/setup.sh`, like the other FSR DLLs, so release players get it.
+      the copyright and permission notice. It is still **not** in the repo and is **not** in the release zip. The
+      launcher downloads it (see next item); without it the option falls back silently.
+- [x] Fetch `amd_fidelityfx_denoiser_dx12.dll` with a pinned SHA-256 (`4ca5182d…0f853c`, 8,993,552 bytes, AMD
+      Authenticode certificate present, same SDK commit `7539ae8b`). Launcher: new runtime package `fsr-rr`
+      ("AMD FSR Ray Regeneration 2.4.0", folder `fsr`), listed in Runtimes like the others, recommended with `fsr`
+      when Ray Regeneration is on (AMD), and an "Install Ray Regeneration (AMD)" button under the option when it is
+      missing. Also in `scripts/get-runtimes.ps1` (FSR set) and `linux/setup.sh` (`FSR_DLLS`). Hash matches the DLL
+      tested in game. **Not tested:** the download button clicked in the launcher, Windows signature check.
 
 ### 2b. Frame generation must start on "Inherit" (details)
 
