@@ -773,11 +773,7 @@ fn install_one(
                 package,
                 &dir,
                 url,
-                if package.is_nr() {
-                    "Downloading…"
-                } else {
-                    "Downloading official archive"
-                },
+                "Downloading official archive",
                 batch,
             )?;
             progress(app, package, "Verifying archive files", 0, None);

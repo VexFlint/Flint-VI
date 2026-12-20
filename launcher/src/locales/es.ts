@@ -1,4 +1,10 @@
 export default {
+  "About Flint": "Acerca de Flint",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "Software libre bajo GPL-3.0-or-later. Basado en VODKA (skuza-oss/vodka) y LARP (larpcity/larp), conservando todos los créditos originales y las rutas de guardado intactas.",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "Violeta obsidiana profundo y amatista",
+  "Ember": "Brasa",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "Reduce la latencia de entrada en GPUs AMD. Se desactiva mientras la generación de fotogramas está activa.",
   "Launcher and core builds differ. Shader preparation may fail.": "El lanzador y el núcleo son de compilaciones distintas. La preparación de shaders puede fallar.",
   "No matching bundled vodka.exe found.": "No se encontró un vodka.exe incluido que coincida.",
   "Use bundled vodka.exe": "Usar vodka.exe incluido",
