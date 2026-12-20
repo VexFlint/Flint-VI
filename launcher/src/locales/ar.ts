@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "التعديلات متوقفة",
   "Add a mod": "إضافة تعديل",
   "Open mods folder": "فتح مجلد التعديلات",
+  "Ray Regeneration (AMD)": "إعادة توليد الأشعة (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "مزيل ضوضاء FSR Redstone التجريبي لبطاقات RDNA 4. يزيل حاليًا ضوضاء الانعكاسات المتتبعة بالأشعة.",
 } satisfies Record<string, string>

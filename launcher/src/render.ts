@@ -109,6 +109,10 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+function isRdna4Gpu(): boolean {
+  return vendor(state.hardware) === 'amd' && state.hardware?.arch === 'rdna4'
+}
+
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
 function neuralRenderingGpu(gpu: string): boolean {
   const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
@@ -318,6 +322,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
     if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+  }
+  if (key === 'ray_regeneration') {
+    const enabled = settingValue('ray_regeneration') === 'on'
+    if (enabled) return { disabled: false }
+    if (!isRdna4Gpu()) {
+      return { disabled: true, offHint: t(friendlyDescriptions.ray_regeneration) }
+    }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -790,6 +801,7 @@ export {
   isFieldModified,
   isIntelGpu,
   isNvidiaGpu,
+  isRdna4Gpu,
   isLaunchModified,
   isTitleModified,
   larpRootDir,

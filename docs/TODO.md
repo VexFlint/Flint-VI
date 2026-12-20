@@ -71,7 +71,10 @@ Steps, in order (each one has its check):
       missing inputs/non-RDNA4/missing DLL, 5s coverage log). Checked: `cargo xwin check --workspace`, `clippy`
       clean on touched files, Wine `rr::` (`33/33`, 1 ignored) and `draw::` (`125/125`, 2 ignored); not yet
       tested live on GPU / in-game A/B.
-- [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested.
+- [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested (código pronto:
+      `ray_regeneration` em `settings.ini`, menu F10 e UI do launcher; testado em Wine `settings::` 125 OK / `rr::` 34 OK,
+      Rust do launcher 389 OK e `advice-orphans`/`ui`/`mods`/`frameMetrics`/`shaderStats` 29 OK; build release de
+      `flint-launcher` e testes JS com `typescript` aguardam `pnpm install && pnpm build` / CI).
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
       in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits.
 - [ ] Licence: the denoiser DLL is in the SDK's binary-only list; confirm the heading it sits under in

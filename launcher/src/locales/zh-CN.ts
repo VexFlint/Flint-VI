@@ -2021,4 +2021,6 @@ export default {
   "Mods are off": "模组已关闭",
   "Add a mod": "添加模组",
   "Open mods folder": "打开模组文件夹",
+  "Ray Regeneration (AMD)": "光线再生 (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "适用于 RDNA 4 GPU 的实验性 FSR Redstone 降噪器。目前用于光追反射降噪。",
 } satisfies Record<string, string>

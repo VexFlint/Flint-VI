@@ -719,6 +719,7 @@ static STATE: Mutex<State> = Mutex::new(State { ctx: None, frame_index: 0, prev_
 static SEEN_THIS_FRAME: Mutex<(u64, Vec<usize>)> = Mutex::new((0, Vec::new()));
 static PERMANENT_OFF: AtomicBool = AtomicBool::new(false);
 static RUNTIME_READY: OnceLock<Result<(), String>> = OnceLock::new();
+static LAST_DISABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
 static LOGGED_WARNINGS: std::sync::LazyLock<Mutex<HashSet<String>>> =
     std::sync::LazyLock::new(|| Mutex::new(HashSet::new()));
 
@@ -736,8 +737,34 @@ fn warn_once(reason: &str) {
 }
 
 fn disable_permanently(reason: &str) {
+    {
+        let mut last = LAST_DISABLE_REASON.lock().unwrap_or_else(|e| e.into_inner());
+        if last.is_none() {
+            *last = Some(reason.to_owned());
+        }
+    }
     PERMANENT_OFF.store(true, Relaxed);
     warn_once(reason);
+}
+
+pub(super) fn status() -> String {
+    if PERMANENT_OFF.load(Relaxed) {
+        let why = LAST_DISABLE_REASON
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .clone()
+            .unwrap_or_else(|| "disabled".to_owned());
+        return format!("Fell back to title denoiser ({why}).");
+    }
+    if !super::fsr_rr_active() {
+        return "Off (using the game's built-in denoisers).".to_owned();
+    }
+    let applied = TOTAL_APPLIED.load(Relaxed);
+    if applied > 0 {
+        format!("Active (reflections: {applied} frames denoised).")
+    } else {
+        "On (waiting for ray-traced reflection pass).".to_owned()
+    }
 }
 
 fn ensure_runtime() -> Result<(), &'static str> {

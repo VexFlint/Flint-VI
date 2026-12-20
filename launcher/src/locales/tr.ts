@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "Modlar kapalı",
   "Add a mod": "Mod ekle",
   "Open mods folder": "Mod klasörünü aç",
+  "Ray Regeneration (AMD)": "Işın Yenileme (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "RDNA 4 GPU'lar için deneysel FSR Redstone gürültü giderici. Şu anda ışın izlemeli yansımaları temizler.",
 } satisfies Record<string, string>

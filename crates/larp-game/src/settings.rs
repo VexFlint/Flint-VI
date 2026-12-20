@@ -52,6 +52,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// AMD FSR Redstone Ray Regeneration: 0 off, 1 on.
+    RayRegeneration,
     /// DLSS 5 neural rendering on the finished picture
     /// (`larp_gpu::dlss::nr`, experimental): 0 off, 1 on.
     NeuralRendering,
@@ -124,6 +126,7 @@ impl Target {
             Target::UpscalerScale => None,
             Target::Sharpening => Some("0.2"),
             Target::RayReconstruction => Some("off"),
+            Target::RayRegeneration => Some("off"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralRenderingScale => Some("100%"),
             Target::Sharpener => Some("rcas"),
@@ -165,6 +168,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::NeuralRendering
             | Target::NeuralRenderingScale
             | Target::FrameGeneration
@@ -688,6 +692,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("100%", 1.0), c("75%", 0.75), c("50%", 0.5), c("25%", 0.25)],
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "ray_regeneration",
+        page: Page::Picture,
+        label: "Ray Regeneration (AMD)",
+        about: "Experimental AMD FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections. Requires amd_fidelityfx_denoiser_dx12.dll in fsr\\.",
+        target: Target::RayRegeneration,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FSR_RR"),
     },
     Setting {
         key: "frame_generation",

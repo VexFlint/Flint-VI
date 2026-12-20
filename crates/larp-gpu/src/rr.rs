@@ -86,15 +86,41 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
-/// True when `LARP_FSR_RR=1` enables AMD Ray Regeneration (v0.5.2 Step 3)
-/// and the Step 2 signal-mapping log.
-pub(crate) fn fsr_rr_active() -> bool {
+/// Override from `settings.rs` for AMD Ray Regeneration: 0 = unset (use env), 1 = off, 2 = on.
+static ASKED_FSR_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets or clears the runtime override for AMD Ray Regeneration (`ray_regeneration`).
+pub fn ask_fsr(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_FSR_OVERRIDE.store(code, Relaxed);
+}
+
+fn fsr_rr_env() -> bool {
     static ACTIVE: OnceLock<bool> = OnceLock::new();
     *ACTIVE.get_or_init(|| env_flag("LARP_FSR_RR").unwrap_or(false))
 }
 
+/// True when `ray_regeneration = on` or `LARP_FSR_RR=1` enables AMD Ray Regeneration.
+pub fn fsr_rr_active() -> bool {
+    match ASKED_FSR_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => fsr_rr_env(),
+    }
+}
+
+/// True only when `LARP_FSR_RR=1` is set in the environment (Step 2 diagnostic log).
 pub(crate) fn fsr_rr_map_only() -> bool {
-    fsr_rr_active()
+    fsr_rr_env()
+}
+
+/// Live status line for the F10 menu's Ray Regeneration (AMD) option.
+pub fn fsr_status() -> String {
+    fsr::status()
 }
 
 const FSR_RR_STATIC_CANDIDATES: &[&str] = &[
@@ -784,5 +810,16 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn ask_fsr_overrides_active_state_and_status() {
+        ask_fsr(Some(false));
+        assert!(!fsr_rr_active());
+        assert!(fsr_status().starts_with("Off"));
+        ask_fsr(Some(true));
+        assert!(fsr_rr_active());
+        assert!(fsr_status().starts_with("On"));
+        ask_fsr(None);
     }
 }

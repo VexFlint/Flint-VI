@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'isRdna4Gpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
@@ -365,6 +365,17 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on', () => {
+  const dim = (hardware, saved = {}) => launcher(hardware, saved).getFieldDimState('ray_regeneration')
+  const rdna4 = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
+  const rdna3 = { vendorId: 0x1002, arch: 'rdna3', gpu: 'AMD Radeon RX 7900 XTX' }
+  assert.equal(dim(rdna4).disabled, false)
+  assert.equal(dim(rdna3).disabled, true)
+  assert.equal(dim(nvidia).disabled, true)
+  assert.equal(dim(rdna3, { ray_regeneration: 'on' }).disabled, false)
+  assert.equal(titleSwitchOff.ray_regeneration, 'off')
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

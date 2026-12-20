@@ -506,6 +506,31 @@ fn neural_rendering_round_trips_launcher_and_f10_choices() {
     std::fs::remove_file(s.path).unwrap();
 }
 
+#[test]
+fn ray_regeneration_round_trips_launcher_and_f10_choices() {
+    if !isolated(&[]) { return }
+    use crate::settings::options;
+
+    let mut s = open_menu();
+    s.path = std::env::temp_dir().join(format!("larp-fsr-rr-menu-{}.ini", std::process::id()));
+    let launcher = "[picture]\nray_regeneration = off\n; keep\n";
+    std::fs::write(&s.path, launcher).unwrap();
+    s.file = file::File::parse(launcher);
+    s.opts = options(&s.path, &s.file);
+    let idx = s.opts.iter().position(|o| o.def.target == OptionTarget::RayRegeneration).unwrap();
+    assert_eq!(s.opts[idx].when(false), When::Now);
+    crate::settings::ours(s.opts[idx].def, s.opts[idx].written());
+    assert!(!larp_gpu::rr::fsr_rr_active());
+    change(&mut s, idx, Some(1));
+    assert!(larp_gpu::rr::fsr_rr_active());
+    let saved = std::fs::read_to_string(&s.path).unwrap();
+    assert!(saved.contains("ray_regeneration = on"));
+    assert!(saved.contains("; keep"));
+    change(&mut s, idx, None);
+    assert!(!larp_gpu::rr::fsr_rr_active());
+    std::fs::remove_file(s.path).unwrap();
+}
+
 fn press(s: &mut State, key: u32) {
     let now = s.menu.sampled.unwrap_or_else(Instant::now);
     assert!(input::poll_at(s, key, true, &[], now));

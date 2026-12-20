@@ -141,7 +141,7 @@ pub use stall::ticks;
 pub mod streamed;
 pub mod tablefill;
 mod vendor;
-pub use vendor::{HostMake, TranslationFixture, TranslationProfile, host_make, stand_in_for};
+pub use vendor::{HostMake, TranslationFixture, TranslationProfile, host_make, host_rdna4, stand_in_for};
 mod vmcalls;
 mod watch;
 pub mod wcheap;

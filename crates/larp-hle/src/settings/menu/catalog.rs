@@ -242,6 +242,9 @@ options! {
         "neural_rendering_scale" => row("Neural Rendering resolution",
             "Lower values reduce GPU work and soften fine detail. Your display resolution stays the same.")
             .slider().when(|v| v("neural_rendering") > 0.0),
+        "ray_regeneration" => row("Ray Regeneration (AMD)",
+            "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections. \
+             Requires amd_fidelityfx_denoiser_dx12.dll in fsr\\."),
     }
     SCREEN("Screen") {
         "display_mode" => row("Display mode", "Alt+Enter switches between them while you play."),
@@ -536,12 +539,18 @@ pub(super) fn locked(key: &str, value: &dyn Fn(&str) -> f64) -> Option<&'static 
 /// Reflex 2 through NGX), Ray Reconstruction (a DLSS feature) and Neural
 /// Rendering work only on an NVIDIA card; Anti-Lag 2 needs an AMD card. Nothing
 /// is hidden while the host is not chosen yet.
+#[cfg(test)]
 pub(super) fn make_allows(key: &str, make: Option<HostMake>) -> bool {
+    host_allows(key, make, true)
+}
+
+pub(super) fn host_allows(key: &str, make: Option<HostMake>, rdna4: bool) -> bool {
     let Some(make) = make else { return true };
     match key {
         "reflex" | "frame_warp" | "frame_warp_reach" | "ray_reconstruction" | "neural_rendering"
         | "neural_rendering_scale" => make == HostMake::Nvidia,
         "antilag2" => make == HostMake::Amd,
+        "ray_regeneration" => make == HostMake::Amd && rdna4,
         _ => true,
     }
 }
@@ -732,6 +741,11 @@ mod tests {
         assert!(!make_allows("antilag2", Some(HostMake::Nvidia)));
         assert!(!make_allows("antilag2", Some(HostMake::Other)));
         assert!(make_allows("antilag2", None));
+        assert!(host_allows("ray_regeneration", Some(HostMake::Amd), true));
+        assert!(!host_allows("ray_regeneration", Some(HostMake::Amd), false));
+        assert!(!host_allows("ray_regeneration", Some(HostMake::Nvidia), true));
+        assert!(!host_allows("ray_regeneration", Some(HostMake::Other), true));
+        assert!(host_allows("ray_regeneration", None, false));
     }
 
     #[test]

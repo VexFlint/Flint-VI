@@ -436,6 +436,11 @@ pub fn host_make() -> Option<HostMake> {
     })
 }
 
+/// Whether the chosen host adapter is an AMD RDNA 4 GPU.
+pub fn host_rdna4() -> bool {
+    selected() && policy().family == GpuFamily::Rdna4
+}
+
 /// For wording only: the host device is on an NVIDIA GPU.
 pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia

@@ -36,6 +36,7 @@ export function searchAliases(key: string, def?: Definition): string[] {
   ]
   if (key.startsWith('runner-')) parts.push('Launch overrides', 'Inherit')
   if (key === 'neural_rendering' || key === 'neural_rendering_scale') parts.push('DLSS5', 'DLSS 5')
+  if (key === 'ray_regeneration') parts.push('Redstone', 'FSR Redstone', 'AMD Ray Reconstruction', 'LARP_FSR_RR')
   if (key === 'importSaves') parts.push('Import saves')
   if (key === 'version') parts.push('Other versions', 'Previous versions')
   if (key === 'desktopShortcut') parts.push('Desktop shortcut', 'Create shortcut', 'Remove shortcut')
