@@ -89,6 +89,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
             "Check the selected installation.",
         )),
     }
+    checks.extend(crate::pcsetup::check_ray_tracing(&config.paths.data_dir));
     checks.push(match super::dry_check(config.clone()) {
         Ok(_) => Check::new(
             "setup",

@@ -544,6 +544,30 @@ const GAME_FILES: &[(&str, &str)] = &[
     ),
 ];
 
+/// The game's own word on host ray tracing (`ray-tracing.txt` in the data folder, written at
+/// the first ask of a run: line one `on` or `off`, line two the reason). Nothing is shown before
+/// the first run, or while it is on.
+pub(crate) fn check_ray_tracing(data_dir: &Path) -> Option<Check> {
+    let text = fs::read_to_string(data_dir.join("ray-tracing.txt")).ok()?;
+    let mut lines = text.lines();
+    if lines.next()?.trim() != "off" {
+        return None;
+    }
+    let reason = lines
+        .next()
+        .map(str::trim)
+        .filter(|l| !l.is_empty())
+        .unwrap_or("Host ray tracing is off.");
+    Some(Check::new(
+        "raytracing",
+        "Ray tracing",
+        Status::Bad,
+        format!(
+            "Off in the last run: {reason} Nothing was installed or changed. The game log (play.log) has the details."
+        ),
+    ))
+}
+
 pub(crate) fn check_game_files(game_dir: &Path) -> Check {
     use crate::config::GAME_EXE;
 
@@ -1181,5 +1205,41 @@ mod shared_tests {
         let missing = check_game_files(temp.path());
         assert_eq!(missing.status, Status::Bad);
         assert!(missing.detail.contains(GAME_FILES[0].1));
+    }
+}
+
+#[cfg(test)]
+mod ray_tracing_tests {
+    use super::*;
+
+    fn dir(name: &str, content: Option<&str>) -> std::path::PathBuf {
+        let d = std::env::temp_dir().join(format!("flint-rt-{name}-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d);
+        fs::create_dir_all(&d).unwrap();
+        if let Some(c) = content {
+            fs::write(d.join("ray-tracing.txt"), c).unwrap();
+        }
+        d
+    }
+
+    #[test]
+    fn ray_tracing_off_is_a_visible_bad_row_with_the_reason() {
+        let d = dir("off", Some("off\nA ray tracing shader (copy) does not compile.\n"));
+        let check = check_ray_tracing(&d).expect("a row");
+        assert_eq!(check.id, "raytracing");
+        assert_eq!(check.status, Status::Bad);
+        assert!(check.detail.contains("does not compile"), "{}", check.detail);
+        assert!(check.detail.contains("Nothing was installed"));
+        let _ = fs::remove_dir_all(d);
+    }
+
+    #[test]
+    fn ray_tracing_on_or_not_yet_run_shows_no_row() {
+        let on = dir("on", Some("on\n"));
+        assert!(check_ray_tracing(&on).is_none());
+        let none = dir("none", None);
+        assert!(check_ray_tracing(&none).is_none());
+        let _ = fs::remove_dir_all(on);
+        let _ = fs::remove_dir_all(none);
     }
 }

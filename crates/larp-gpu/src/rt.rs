@@ -225,6 +225,38 @@ fn off() -> bool {
 const OFF_SIZE: u64 = D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BYTE_ALIGNMENT as u64;
 static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 
+/// Why host ray tracing is off, the first reason only (what the player is told: the F10 line
+/// and the launcher's System page read it from [`STATUS_FILE`]).
+static WHY_OFF: Mutex<Option<String>> = Mutex::new(None);
+
+/// A file in `LARP_DATA_DIR` that says whether host ray tracing is on: the first line is `on`
+/// or `off`, the second (when off) the reason in a sentence.
+pub const STATUS_FILE: &str = "ray-tracing.txt";
+
+fn why_off(reason: impl Into<String>) {
+    let mut slot = WHY_OFF.lock().unwrap_or_else(std::sync::PoisonError::into_inner);
+    slot.get_or_insert_with(|| reason.into());
+}
+
+/// The text of [`STATUS_FILE`].
+fn status_text(on: bool, reason: Option<&str>) -> String {
+    match (on, reason) {
+        (true, _) => "on\n".to_string(),
+        (false, Some(reason)) => format!("off\n{}\n", reason.lines().next().unwrap_or_default().trim()),
+        (false, None) => "off\nHost ray tracing is off.\n".to_string(),
+    }
+}
+
+/// Writes [`STATUS_FILE`] (a failure to write is only logged: it is a courtesy to the player).
+fn write_status(on: bool) {
+    let Some(dir) = std::env::var_os("LARP_DATA_DIR") else { return };
+    let reason = WHY_OFF.lock().unwrap_or_else(std::sync::PoisonError::into_inner).clone();
+    let text = status_text(on, reason.as_deref());
+    if let Err(error) = std::fs::write(std::path::Path::new(&dir).join(STATUS_FILE), text) {
+        tracing::debug!(%error, "host ray tracing: the status file could not be written");
+    }
+}
+
 /// [`Ready`], made at the first ask (from a builder hook, the prebuild's or the structure
 /// memory's detour: no lock of the layer is held there, and making it runs a list of ours);
 /// `None` without the builder's hooks or below ray-tracing tier 1.1.
@@ -235,6 +267,7 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
+            write_status(r.is_some() && !off());
             if r.is_none() {
                 tracing::warn!(
                     "host ray tracing: off, the title's build, rehydrate and copy calls make no structures, and the \
@@ -294,6 +327,7 @@ fn make_ready() -> Option<Ready> {
     tracing::info!(tier = format_args!("{}.{}", tier / 10, tier % 10), "host ray tracing: the device's ray-tracing tier");
     if !supported {
         tracing::warn!("host ray tracing: needs tier 1.1 (inline ray queries, the tier-1.1 vertex formats)");
+        why_off("The graphics driver does not offer ray tracing tier 1.1.");
         return None;
     }
     let device = host.device.cast::<ID3D12Device5>().ok()?;
@@ -305,6 +339,7 @@ fn make_ready() -> Option<Ready> {
             mb = size >> 20,
             "host ray tracing: the positions' pool or passes could not be made (its size: LARP_RT_POSITIONS_MB)"
         );
+        why_off("The ray tracing pool or its shaders could not be made (see play.log).");
         return None;
     };
     if !off() {
@@ -6975,6 +7010,10 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
             String::from_utf8_lossy(b).into_owned()
         });
         tracing::warn!(what, errors = text.unwrap_or_default(), "host ray tracing: a pass of ours does not compile");
+        why_off(format!(
+            "A ray tracing shader ({what}) does not compile with this system's d3dcompiler. Ray traced lighting is off \
+             (dark cutscenes are likely)."
+        ));
         return None;
     }
     let code = code?;
@@ -6995,6 +7034,7 @@ fn pass(device: &ID3D12Device, what: &str, source: &str, shape: &RootShape) -> O
         Ok(pso) => Some(Pass { root, pso }),
         Err(e) => {
             tracing::warn!(what, error = %e, "host ray tracing: a pass of ours has no pipeline");
+            why_off(format!("A ray tracing shader ({what}) has no pipeline on this graphics driver."));
             None
         }
     }
@@ -8812,6 +8852,14 @@ mod pass_compile_tests {
         // `InterlockedAdd` on `RWByteAddressBuffer` is not in Wine's builtin compiler either.
         assert!(INSTANCES.contains("RWStructuredBuffer<uint> misses"));
         assert!(!INSTANCES.contains(".InterlockedAdd("));
+    }
+
+    #[test]
+    fn the_status_file_tells_the_player_why_it_is_off() {
+        assert_eq!(status_text(true, Some("ignored")), "on\n");
+        let off = status_text(false, Some("A ray tracing shader (copy) does not compile.\nsecond line"));
+        assert_eq!(off, "off\nA ray tracing shader (copy) does not compile.\n");
+        assert!(status_text(false, None).starts_with("off\n"));
     }
 
     #[test]
