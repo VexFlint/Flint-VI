@@ -42,8 +42,12 @@ Steps, in order (each one has its check):
       before rc4). Tested on `feat/v0.5.2-redstone` (2026-12-20): clean merge, `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
       clean (54.90s), `cargo xwin build --example redstone_smoke -p larp-gpu --release --target x86_64-pc-windows-msvc`
       compiled (1m 35s). Execution under Proton not run in Step 0 (already verified on `1f44e159`).
-- [ ] Step 1b: one minimal **dispatch** in the same harness. Check: returns OK and the log shows the pipeline
-      being built under vkd3d-proton (this is what proves FP8/WMMA works).
+- [x] Step 1b: one minimal **dispatch** in the same harness. Tested on `feat/v0.5.2-redstone` (2026-12-20,
+      `GE-Proton11-17`, `RX 9070 XT` / `RADV GFX1201`, `vkd3d-proton v3.2-GE-Proton`): synthetic `1280x720`
+      indirect-specular `ffxDispatch` returned `0`, GPU fence completed (`exit 0`), `vkd3d-proton` parsed
+      140 DXBC shaders (`Pipeline cache marked dirty. Flush is scheduled.`) with 0 shader compile errors
+      (known warning `vkd3d_supports_minimum_coopmat_caps: 8-bit Accumulator type not exposed, but assuming
+      it works anyway` appeared). Output pixel values were not read back; in-game signals not tested.
 - [ ] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
       Answer: which buffer is each signal, format, resolution, and whether they exist separately before the
       title sums them. No feature code before this is answered.
