@@ -94,6 +94,9 @@ fn native_dry_check_finds_the_flint_core_and_rejects_foreign_ones() {
         c.linux
             .pins
             .insert("upscaler_mode".into(), "quality".into());
+        // Linux pins nothing by default now; pin frame generation here so the
+        // test still proves a pin reaches run.sh as LARP_FRAME_GENERATION.
+        c.linux.pins.insert("frame_generation".into(), "off".into());
         // setup.sh --check prints its own header (the old vodka wording was
         // "Files and launcher found"); run.sh --print-env reports the core.
         let checked = dry_check(c.clone()).unwrap();
@@ -164,6 +167,9 @@ fn native_argv_environment_checks_and_fallback() {
         c.linux
             .pins
             .insert("upscaler_mode".into(), "quality".into());
+        // Linux pins nothing by default now; pin frame generation here so the
+        // test still proves a pin reaches run.sh as LARP_FRAME_GENERATION.
+        c.linux.pins.insert("frame_generation".into(), "off".into());
         // setup.sh --check prints its own header (the old vodka wording was
         // "Files and launcher found"); run.sh --print-env reports the core.
         let checked = dry_check(c.clone()).unwrap();
