@@ -190,6 +190,14 @@ impl LaunchContext {
             env.0.insert(key.into(), value.into());
         }
         env.resolve_state(&mut c.paths)?;
+        // Cache files must never end up among the saves: a cleanup of the cache would eat them,
+        // and a save backup would carry the cache along.
+        ensure!(
+            !c.paths.cache_dir.starts_with(&c.paths.data_dir),
+            "The cache folder ({}) cannot be inside the data folder ({}). Choose a cache folder outside it.",
+            c.paths.cache_dir.display(),
+            c.paths.data_dir.display()
+        );
         env.0
             .insert("LARP_LINUX_DATA".into(), c.paths.data_dir.clone().into());
         env.0

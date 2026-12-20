@@ -54,8 +54,9 @@ fn fake_package(command: &mut Command, root: &Path) {
     ] {
         fs::write(&runner,r#"#!/bin/bash
 printf '%s\n' "$@" > "$RECORD"
-printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" > "$RECORD.env"
-if [[ $2 == prepare-shaders && -f $RECORD.legacy ]]; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
+if [[ $1 == cmd && $2 == /c ]]; then batch=${3#Z:}; cp "${batch//\\//}" "$RECORD.cmd"; fi
+printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" "$LARP_LINUX_DATA" > "$RECORD.env"
+if [[ -f $RECORD.legacy ]] && grep -q -e '--prepare-shaders' "$RECORD.cmd"; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
 echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
 "#).unwrap();
         fs::set_permissions(runner, fs::Permissions::from_mode(0o755)).unwrap();
@@ -122,15 +123,35 @@ fn native_dry_check_finds_the_flint_core_and_rejects_foreign_ones() {
     });
 }
 
-// Ignored on purpose (v0.5): this test encodes the vodka script protocol
-// (`umu-run <exe> run|prepare-shaders|translate ...` with the argv recorded
-// by the fake runner, and a rejected cache inside the data dir). Flint's own
-// linux/run.sh starts the game through a `cmd /c` batch file and has no
-// prepare-shaders step, so it cannot pass until the Linux launch path is
-// ported to Flint's scripts. The part that still holds is covered by
-// `native_dry_check_finds_the_flint_core_and_rejects_foreign_ones`.
+/// The game's command line inside the `.cmd` file that linux/run.sh hands to `umu-run cmd /c`
+/// (the fake runner keeps a copy), split into arguments; quoted ones may hold spaces. The
+/// `> play.log` redirection is dropped.
+fn batch(root: &Path) -> Vec<String> {
+    let text = fs::read_to_string(root.join("record.cmd")).unwrap();
+    let line = text.lines().nth(1).unwrap().split(" > ").next().unwrap();
+    let (mut args, mut word, mut quoted) = (vec![], String::new(), false);
+    for ch in line.chars() {
+        match ch {
+            '"' => quoted = !quoted,
+            ' ' if !quoted => {
+                if !word.is_empty() {
+                    args.push(std::mem::take(&mut word));
+                }
+            }
+            _ => word.push(ch),
+        }
+    }
+    if !word.is_empty() {
+        args.push(word);
+    }
+    args
+}
+
+// Flint starts the game through linux/run.sh, which writes a `cmd /c` batch file for umu-run
+// (the old vodka scripts ran `umu-run <exe> run|prepare-shaders|translate` directly). The
+// assertions follow that: argv of the runner, then the game's command line from the batch, the
+// environment it records, the legacy-preparation fallback, and the rejected cache inside data.
 #[test]
-#[ignore = "vodka script protocol; Flint run.sh launches through cmd /c"]
 fn native_argv_environment_checks_and_fallback() {
     isolated(fake_package, |root| {
         let base = root.join(".config/flint");
@@ -198,16 +219,27 @@ fn native_argv_environment_checks_and_fallback() {
                         .collect::<Vec<_>>()
                 };
                 let a = args();
-                assert_eq!(a[0], mapped(&c.paths.larp_exe));
+                // Flint's run.sh starts the game through `umu-run cmd /c <batch>`: the runner sees the
+                // batch file, and the game's own arguments are the command line inside it.
+                assert_eq!((a[0].as_str(), a[1].as_str()), ("cmd", "/c"));
+                assert!(a[2].ends_with(".cmd"), "{a:?}");
+                let t = batch(&root);
+                assert_eq!(t[0], mapped(&c.paths.larp_exe));
                 if kind == Kind::Shaders {
-                    assert_eq!(a[1], "prepare-shaders");
-                    assert_eq!(a[2], mapped(&c.paths.game_dir));
-                    assert_eq!(&a[3..5], ["--console", "series-s"]);
-                    assert_eq!(a[5..], *prepare_args(mode));
+                    assert_eq!(t[1], "run");
+                    assert_eq!(t[2], mapped(&ctx.game));
+                    assert_eq!(
+                        &t[3..7],
+                        ["--execute", "--prepare-shaders", "--console", "series-s"]
+                    );
+                    assert_eq!(t[7..], *prepare_args(mode));
                     let report = RunReport {
                         exit: out.status,
-                        unknown_prepare: unsupported_preparation(&String::from_utf8_lossy(
-                            &out.stderr,
+                        // run.sh pipes the runner's stderr into its own stdout.
+                        unknown_prepare: unsupported_preparation(&format!(
+                            "{}{}",
+                            String::from_utf8_lossy(&out.stdout),
+                            String::from_utf8_lossy(&out.stderr)
                         )),
                         compatibility_mode: false,
                         pid: 0,
@@ -227,22 +259,26 @@ fn native_argv_environment_checks_and_fallback() {
                                 .status
                                 .success()
                         );
-                        assert_eq!(args()[1], "translate");
+                        let t = batch(&root);
+                        assert!(t.contains(&"--translate".to_owned()), "{t:?}");
+                        assert!(!t.contains(&"--console".to_owned()), "{t:?}");
                     }
                     fs::remove_file(legacy).unwrap();
                     assert!(cmd.output().unwrap().status.success());
                 } else {
                     assert!(out.status.success());
-                    assert_eq!(a[1], "run");
-                    assert_eq!(a[2], mapped(&ctx.game));
+                    assert_eq!(t[1], "run");
+                    assert_eq!(t[2], mapped(&ctx.game));
                     assert_eq!(
-                        &a[3..],
+                        &t[3..],
                         ["--execute", "--console", "series-s", "--", "-skipToIIS"]
                     );
                 }
                 let env = fs::read_to_string(root.join("record.env")).unwrap();
                 let lines: Vec<_> = env.lines().collect();
-                assert_eq!(lines[0], c.paths.data_dir.to_str().unwrap());
+                // run.sh works from the install's linux folder and is told the data folder.
+                assert_eq!(lines[0], root.join("install/linux").to_str().unwrap());
+                assert_eq!(lines[9], c.paths.data_dir.to_str().unwrap());
                 assert_eq!(
                     lines[1],
                     root.join(if runner == platform::Runner::Wine {
@@ -256,7 +292,8 @@ fn native_argv_environment_checks_and_fallback() {
                 assert_eq!(
                     &lines[2..8],
                     [
-                        r"Z:\run\media\test\fsr",
+                        // run.sh hands the runner the Linux path; the batch maps it.
+                        "/run/media/test/fsr",
                         "40",
                         "0.6666666666666666",
                         "off",
@@ -264,7 +301,7 @@ fn native_argv_environment_checks_and_fallback() {
                         "7"
                     ]
                 );
-                assert_eq!(lines[8], mapped(&c.paths.game_dir));
+                assert_eq!(lines[8], c.paths.game_dir.to_str().unwrap());
             }
         }
         assert!(!root.join("hook-ran").exists());
