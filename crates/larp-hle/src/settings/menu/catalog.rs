@@ -203,11 +203,13 @@ options! {
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
         "antilag2" => row("AMD Anti-Lag 2",
-            "Makes the game react faster to your input on AMD GPUs. It turns itself off while frame generation \
-             is on."),
+            "Makes the game react faster to your input on AMD GPUs. Hidden while frame generation is on, because \
+             it turns itself off then.")
+            .when(|v| v("frame_generation") == 0.0),
         "frame_warp" => row("Reflex Frame Warp",
-            "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Works with DLSS \
-             frame generation or with frame generation off."),
+            "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Hidden with FSR \
+             or XeSS frame generation. Works with DLSS frame generation or with it off.")
+            .when(|v| frame_warp_allowed(v)),
     }
     DETAIL("Detail") {
         "texture_detail" => row("Texture quality",
@@ -299,7 +301,7 @@ options! {
             .when(|v| v("motion_blur") > 0.0),
         "frame_warp_reach" => row("Frame Warp reach",
             "The most Frame Warp can turn the view in one frame. Above 1.9° the screen edges can blur.")
-            .when(|v| v("frame_warp") > 0.0),
+            .when(|v| v("frame_warp") > 0.0 && frame_warp_allowed(v)),
         "sync_interval" => row("Sync interval",
             "How many display refreshes each frame lasts. Only sets the frame rate when the game's limit is zero."),
     }
@@ -521,6 +523,13 @@ pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
     entry(key).is_none_or(|e| (e.visible)(value))
 }
 
+/// Frame Warp runs alone or with DLSS frame generation, never with FSR or
+/// XeSS frame generation (the layer pauses it there, `framewarp::WarpState`).
+/// The generator is read only while frames are generated.
+fn frame_warp_allowed(value: &dyn Fn(&str) -> f64) -> bool {
+    value("frame_generation") == 0.0 || value("frame_generator") < 2.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -617,7 +626,6 @@ mod tests {
             ("first_person_fov", "first_person", true),
             ("motion_blur_limit", "motion_blur", true),
             ("motion_blur_scale", "motion_blur", true),
-            ("frame_warp_reach", "frame_warp", true),
         ] {
             for value in [0.0, 1.0] {
                 let shown = relevant(key, &|read| {
@@ -636,6 +644,58 @@ mod tests {
                 });
                 assert_eq!(shown, upscaler > 0.0 && strength > 0.0);
             }
+        }
+    }
+
+    /// `generated`: the frame generation row (0 off); `generator`: 1 DLSS, 2 FSR, 3 XeSS.
+    fn with_fg(generated: f64, generator: f64, warp: f64) -> impl Fn(&str) -> f64 {
+        move |key| match key {
+            "frame_generation" => generated,
+            "frame_generator" => generator,
+            "frame_warp" => warp,
+            _ => panic!("unexpected dependency {key}"),
+        }
+    }
+
+    #[test]
+    fn anti_lag_is_hidden_while_frames_are_generated() {
+        for generator in [1.0, 2.0, 3.0] {
+            assert!(relevant("antilag2", &with_fg(0.0, generator, 0.0)), "FG off, generator {generator}");
+            for generated in [1.0, 2.0, 3.0] {
+                assert!(!relevant("antilag2", &with_fg(generated, generator, 0.0)),
+                    "FG {generated}x, generator {generator}");
+            }
+        }
+    }
+
+    #[test]
+    fn frame_warp_is_hidden_only_with_fsr_or_xess_frame_generation() {
+        for key in ["frame_warp", "frame_warp_reach"] {
+            let warp = if key == "frame_warp" { 0.0 } else { 1.0 };
+            // Frame generation off: always allowed, whatever generator is picked.
+            for generator in [1.0, 2.0, 3.0] {
+                assert!(relevant(key, &with_fg(0.0, generator, warp)), "{key}, FG off, generator {generator}");
+            }
+            // On with DLSS: allowed; on with FSR or XeSS: hidden.
+            for generated in [1.0, 2.0, 3.0] {
+                assert!(relevant(key, &with_fg(generated, 1.0, warp)), "{key}, DLSS FG {generated}x");
+                for generator in [2.0, 3.0] {
+                    assert!(!relevant(key, &with_fg(generated, generator, warp)),
+                        "{key}, FG {generated}x, generator {generator}");
+                }
+            }
+        }
+        // The reach row still follows the Frame Warp switch itself.
+        assert!(!relevant("frame_warp_reach", &with_fg(0.0, 1.0, 0.0)));
+        assert!(relevant("frame_warp_reach", &with_fg(0.0, 1.0, 1.0)));
+    }
+
+    #[test]
+    fn rows_of_the_other_make_stay_visible() {
+        // A feature of one card can be tried on another: Reflex is never
+        // hidden by the frame generation rules.
+        for generated in [0.0, 1.0] {
+            assert!(relevant("reflex", &|key| panic!("reflex reads no option, asked for {key} ({generated})")));
         }
     }
 }
