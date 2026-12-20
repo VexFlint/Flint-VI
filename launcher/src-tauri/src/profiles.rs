@@ -133,7 +133,11 @@ fn setting_choices(key: &str) -> Option<String> {
         .iter()
         .find(|s| !s.ini_only() && s.key == key)?;
     let mut available = vec![settings::DEFAULT];
-    available.extend(setting.choices.iter().map(|choice| choice.text));
+    if key == "resolution" {
+        available.extend(settings::resolution_sizes());
+    } else {
+        available.extend(setting.choices.iter().map(|choice| choice.text));
+    }
     Some(choices(&available))
 }
 
@@ -228,7 +232,7 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
         let path = format!("settings.{key}");
         let Some(def) = settings::SETTINGS
             .iter()
-            .find(|s| !s.ini_only() && !s.at_launch() && s.key == key)
+            .find(|s| !s.ini_only() && !settings::launch_only(s) && s.key == key)
         else {
             bail!(field_error("unknown", &path, raw, ""));
         };
@@ -470,6 +474,20 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
 mod tests {
     use super::*;
 
+    // Linux fills the effective data and cache folders when a config loads
+    // (`platform::for_storage` removes them again when it is saved). The tests
+    // compare what was saved, so the same step is applied to the loaded value.
+    fn persisted(config: Config) -> Config {
+        #[cfg(target_os = "linux")]
+        {
+            crate::platform::for_storage(&config)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            config
+        }
+    }
+
     #[test]
     fn switches_and_saves_profiles_without_touching_unmanaged_settings() {
         let root = tempfile::tempdir().unwrap();
@@ -599,7 +617,7 @@ mod tests {
         assert!(loaded.launch.vsync);
         assert_eq!(values["frame_rate"], "60");
         assert!(loaded.profiles.contains_key("Quality"));
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(persisted(Config::load(base).unwrap()), loaded);
 
         let renamed = base.join("Performance.json");
         export(loaded.clone(), &renamed).unwrap();
@@ -613,7 +631,7 @@ mod tests {
         )
         .unwrap();
         assert!(edit(base, loaded.clone(), Action::Import(invalid)).is_err());
-        assert_eq!(Config::load(base).unwrap(), loaded);
+        assert_eq!(persisted(Config::load(base).unwrap()), loaded);
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
@@ -721,7 +739,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Create("Fast".into())).unwrap();
         assert!(edit(base, config.clone(), Action::Rename("éCO".into())).is_err());
         assert!(edit(base, config.clone(), Action::Select("Missing".into())).is_err());
-        assert_eq!(Config::load(base).unwrap(), config);
+        assert_eq!(persisted(Config::load(base).unwrap()), config);
         assert!(export(config, &base.join("launcher-config.json")).is_err());
     }
 

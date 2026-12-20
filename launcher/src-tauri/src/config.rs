@@ -7,7 +7,7 @@ use std::{
 use anyhow::{Context, Result, ensure};
 use serde::{Deserialize, Serialize};
 
-use crate::settings::{self, DEFAULT, SETTINGS};
+use crate::settings::{self, DEFAULT};
 
 pub const GAME_EXE: &str = "game_scarlett_master.exe";
 pub const THEME_TOKENS: &[&str] = &[
@@ -380,13 +380,7 @@ impl Config {
         );
         ensure!(
             options.resolution == DEFAULT
-                || SETTINGS.iter().any(|def| {
-                    def.key == "resolution"
-                        && def
-                            .choices
-                            .iter()
-                            .any(|choice| choice.text == options.resolution)
-                }),
+                || settings::resolution_sizes().any(|size| size == options.resolution),
             "Choose a supported resolution"
         );
         ensure!(

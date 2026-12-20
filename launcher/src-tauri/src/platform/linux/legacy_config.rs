@@ -38,10 +38,7 @@ fn parse_legacy_settings(bytes: &[u8], mut config: Config) -> Result<Config> {
     }
     if let Some(r) = read("resolution")? {
         ensure!(
-            r == "Inherit"
-                || crate::settings::SETTINGS
-                    .iter()
-                    .any(|d| d.key == "resolution" && d.choices.iter().any(|v| v.text == r)),
+            r == "Inherit" || crate::settings::resolution_sizes().any(|size| size == r),
             "Invalid setting for resolution"
         );
         if r != "Inherit" {

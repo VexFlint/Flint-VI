@@ -31,16 +31,34 @@ fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
     SETTINGS.iter().filter(|def| !def.ini_only())
 }
 
+/// Output sizes the launcher offers and accepts. The game's own list (F10 and
+/// `settings.ini`) is only its 5 built-in 16:9 sizes; `LARP_RESOLUTION` also takes
+/// 3440x1440 and the 16:10 presets, so the launcher uses the full launch list.
+pub(crate) fn resolution_sizes() -> impl Iterator<Item = &'static str> {
+    title::LAUNCH_SIZES.iter().map(|&(name, _)| name)
+}
+
+/// Settings the launcher gives at launch (`LARP_RESOLUTION`) instead of writing
+/// to `settings.ini`. The game now also reads `resolution` from `settings.ini`
+/// (F10, next start), so the launcher leaves that line as the player has it.
+pub(crate) fn launch_only(def: &title::Setting) -> bool {
+    def.at_launch() || def.key == "resolution"
+}
+
 pub fn definitions() -> Vec<Definition> {
     launcher_settings()
         .map(|def| Definition {
             key: def.key,
             label: def.label,
             description: def.about,
-            choices: def.choices.iter().map(|choice| choice.text).collect(),
+            choices: if def.key == "resolution" {
+                resolution_sizes().collect()
+            } else {
+                def.choices.iter().map(|choice| choice.text).collect()
+            },
             default_detail: def.target.layer_default(),
             advanced: def.page == Page::Untested,
-            launch_only: def.at_launch(),
+            launch_only: launch_only(def),
         })
         .collect()
 }
@@ -77,7 +95,7 @@ pub(crate) fn parse(text: &str) -> Values {
         .lines()
         .filter_map(entry)
     {
-        if let Some(def) = launcher_settings().find(|def| !def.at_launch() && def.key == key)
+        if let Some(def) = launcher_settings().find(|def| !launch_only(def) && def.key == key)
             && let Some(value) = parse_value(def, value)
         {
             if value == DEFAULT {
@@ -241,7 +259,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
         let def = defs
             .get(key.as_str())
             .with_context(|| format!("Unknown setting {key}"))?;
-        ensure!(!def.at_launch(), "{key} is a launch setting");
+        ensure!(!launch_only(def), "{key} is a launch setting");
         ensure!(valid_choice(def, value), "Invalid value for {}", def.label);
     }
 
@@ -277,7 +295,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
             out.push(line.to_owned());
             continue;
         };
-        let Some(def) = defs.get(key) else {
+        let Some(def) = defs.get(key).filter(|def| def.key != "resolution") else {
             out.push(line.to_owned());
             continue;
         };
@@ -355,7 +373,7 @@ fn rewrite(text: &str, changes: &Values) -> Result<String> {
 
 pub(crate) fn apply_profile(text: &str, values: &Values) -> Result<String> {
     let mut changes: Values = launcher_settings()
-        .filter(|def| !def.at_launch())
+        .filter(|def| !launch_only(def))
         .map(|def| (def.key.to_owned(), DEFAULT.to_owned()))
         .collect();
     changes.extend(values.clone());
@@ -658,7 +676,10 @@ mod tests {
         assert_eq!(loaded["water_quality"], "high");
         assert_eq!(loaded["frame_rate"], "30");
         assert_eq!(loaded, load(temp.path()).unwrap());
-        assert!(!updated.contains("resolution ="));
+        // Changed on purpose: the game now reads `resolution` from settings.ini
+        // (F10, next start), so the launcher keeps that line as the player has it
+        // instead of turning it into a comment. Still never written or edited here.
+        assert!(updated.contains("resolution = 1280x720 ; launch only\r\n"));
         assert!(!updated.contains(" = default"));
         assert_eq!(rewrite(&updated, &edits).unwrap(), updated);
     }
@@ -685,5 +706,19 @@ mod tests {
             assert_eq!(loaded.get(key).map(String::as_str), Some("off"), "{key}");
         }
         assert!(rewrite("", &Values::from([("resolution".into(), "1920x1080".into())])).is_err());
+    }
+
+    #[test]
+    fn resolution_is_a_launch_setting_with_the_full_launch_list() {
+        let def = definitions().into_iter().find(|d| d.key == "resolution").unwrap();
+        assert!(def.launch_only);
+        assert_eq!(def.choices, title::LAUNCH_SIZES.iter().map(|s| s.0).collect::<Vec<_>>());
+        assert!(def.choices.contains(&"3440x1440") && def.choices.contains(&"1920x1200"));
+        // The launcher never reads or edits it as an ini value, only keeps the line.
+        let text = "[picture]\r\nresolution = 2560x1440\r\nframe_rate = 40\r\n";
+        assert!(parse(text).get("resolution").is_none());
+        let changes = Values::from([("frame_rate".into(), "30".into())]);
+        assert_eq!(rewrite(text, &changes).unwrap(), "[picture]\r\nresolution = 2560x1440\r\nframe_rate = 30\r\n");
+        assert_eq!(apply_profile(text, &Values::new()).unwrap(), "[picture]\r\nresolution = 2560x1440\r\n");
     }
 }

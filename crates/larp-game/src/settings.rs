@@ -260,7 +260,7 @@ pub fn ui_plane(width: u32, height: u32) -> (u32, u32) {
 /// All output sizes accepted from `LARP_RESOLUTION` at startup: the title's
 /// 5 built-in 16:9 modes ([`TITLE_SIZES`]), plus 3440x1440 and the 16:10
 /// presets handled by `apps/larp`'s any-resolution patches before settings load.
-const LAUNCH_SIZES: &[(&str, (u32, u32))] = &[
+pub const LAUNCH_SIZES: &[(&str, (u32, u32))] = &[
     ("3840x2400", (3840, 2400)),
     ("3840x2160", (3840, 2160)),
     ("3440x1440", (3440, 1440)),

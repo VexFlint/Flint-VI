@@ -56,17 +56,12 @@ pub(crate) fn default_resolution(console: &str, display: Option<(u32, u32)>) -> 
         return if x { "3840x2160" } else { "1920x1080" };
     };
     let cap = if x { 3840 * 2400 } else { 2560 * 1440 };
-    crate::settings::SETTINGS
-        .iter()
-        .find(|def| def.key == "resolution")
-        .unwrap()
-        .choices
-        .iter()
-        .filter_map(|choice| {
-            let (w, h) = choice.text.split_once('x')?;
+    crate::settings::resolution_sizes()
+        .filter_map(|text| {
+            let (w, h) = text.split_once('x')?;
             let (w, h) = (w.parse::<u32>().ok()?, h.parse::<u32>().ok()?);
             let same_aspect = u64::from(w) * u64::from(height) == u64::from(h) * u64::from(width);
-            (w <= width && h <= height && w * h <= cap).then_some(((same_aspect, w * h), choice.text))
+            (w <= width && h <= height && w * h <= cap).then_some(((same_aspect, w * h), text))
         })
         .max_by_key(|&(rank, _)| rank)
         .map_or("1280x720", |(_, size)| size)
