@@ -772,7 +772,7 @@ fn ensure_runtime() -> Result<(), &'static str> {
         return Err("disabled");
     }
     let res = RUNTIME_READY.get_or_init(|| {
-        if crate::vendor::policy().family != crate::vendor::GpuFamily::Rdna4 {
+        if !crate::vendor::rdna4() {
             return Err("requires AMD RDNA 4 GPU".to_owned());
         }
         ffx::prepare().map_err(|e| format!("FidelityFX loader unavailable: {e}"))?;

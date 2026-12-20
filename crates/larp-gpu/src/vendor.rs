@@ -441,6 +441,12 @@ pub fn host_rdna4() -> bool {
     selected() && policy().family == GpuFamily::Rdna4
 }
 
+/// The host policy is for an AMD RDNA 4 GPU: gate for AMD FSR Ray
+/// Regeneration (the denoiser only runs on RDNA 4).
+pub(crate) fn rdna4() -> bool {
+    policy().family == GpuFamily::Rdna4
+}
+
 /// For wording only: the host device is on an NVIDIA GPU.
 pub(crate) fn nvidia() -> bool {
     policy().vendor == Vendor::Nvidia
