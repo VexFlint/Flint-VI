@@ -368,7 +368,11 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
 })
 
 test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on', () => {
-  const dim = (hardware, saved = {}) => launcher(hardware, saved).getFieldDimState('ray_regeneration')
+  const dim = (hardware, saved = {}) => {
+    const app = launcher(hardware, saved)
+    app.config = { launch: {} }
+    return app.getFieldDimState('ray_regeneration')
+  }
   const rdna4 = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
   const rdna3 = { vendorId: 0x1002, arch: 'rdna3', gpu: 'AMD Radeon RX 7900 XTX' }
   assert.equal(dim(rdna4).disabled, false)
