@@ -77,7 +77,7 @@ test('every editable launcher, title, path and binding setting belongs to one se
     ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
   ].sort())
 
-  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NIS|NVIDIA Reflex|Flint|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|vodka\.exe)$/
+  const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NIS|NVIDIA Reflex|Flint|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|flint-vi\.exe)$/
   const required = new Set([
     'About Flint',
     'Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.',

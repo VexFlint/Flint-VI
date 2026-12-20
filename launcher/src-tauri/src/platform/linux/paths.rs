@@ -55,7 +55,7 @@ impl Environment {
             .unwrap_or_else(|| home.join(default)))
     }
     pub(super) fn data(&self) -> Result<PathBuf> {
-        Ok(self.xdg("XDG_DATA_HOME", ".local/share")?.join("vodka"))
+        Ok(self.xdg("XDG_DATA_HOME", ".local/share")?.join("flint"))
     }
     pub(super) fn expand(&self, p: &Path) -> Result<PathBuf> {
         let p = if let Ok(rel) = p.strip_prefix("~") {
@@ -147,7 +147,7 @@ impl Environment {
             p.cache_dir = self
                 .path("LARP_LINUX_CACHE")
                 .or_else(|| self.path("LARP_CACHE_DIR"))
-                .unwrap_or(self.xdg("XDG_CACHE_HOME", ".cache")?.join("vodka"));
+                .unwrap_or(self.xdg("XDG_CACHE_HOME", ".cache")?.join("flint"));
         }
         p.data_dir = self.resolved(&p.data_dir)?;
         p.cache_dir = self.resolved(&p.cache_dir)?;
@@ -158,7 +158,7 @@ impl Environment {
 pub(crate) fn base_dir(launcher: &Path, _: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
     let default = Environment::capture()
         .xdg("XDG_CONFIG_HOME", ".config")?
-        .join("vodka");
+        .join("flint");
     Ok(launcher
         .parent()
         .filter(|dir| crate::portable_directory(dir))
@@ -170,7 +170,8 @@ pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
 }
 /// Where an earlier install kept its saves: this launcher's own data folder, the `vodka`
 /// folder of the 0.5 release candidates, the `larp` folder of 0.4.x and the old config-folder
-/// install. The one the launcher uses now is dropped later, by identity, when saves are listed.
+/// install. The one the launcher uses now (`flint`) is dropped later, by identity, when saves
+/// are listed.
 pub(crate) fn save_candidates_for(env: &Environment) -> Vec<(PathBuf, String)> {
     let share = || env.xdg("XDG_DATA_HOME", ".local/share");
     [
@@ -334,6 +335,7 @@ mod tests {
         let found: Vec<_> = save_candidates_for(&env).into_iter().map(|(d, _)| d).collect();
         for expected in [
             "/home/p/.local/share/vodka/data",
+            "/home/p/.local/share/flint/data",
             "/home/p/.local/share/larp/data",
             "/home/p/.config/app.skuza.vodka/data",
         ] {

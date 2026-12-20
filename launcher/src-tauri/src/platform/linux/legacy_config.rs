@@ -104,7 +104,13 @@ pub(crate) fn candidate(base: &Path) -> Result<Option<PathBuf>> {
         return Ok(None);
     }
     let dir = Environment::capture().xdg("XDG_CONFIG_HOME", ".config")?;
+    old_config_in(&dir)
+}
+/// The settings of an earlier install, newest layout first: the `vodka` folder of the 0.5
+/// release candidates (the name Flint used before it was renamed), then the 0.4 and older ones.
+fn old_config_in(dir: &Path) -> Result<Option<PathBuf>> {
     for path in [
+        dir.join("vodka/launcher-config.json"),
         dir.join("vodka/launcher.json"),
         dir.join("app.skuza.vodka/launcher-config.json"),
     ] {
@@ -168,6 +174,17 @@ pub(crate) fn ready(base: &Path) -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn the_settings_of_the_release_candidates_are_found_under_the_old_vodka_folder() {
+        let dir = tempfile::tempdir().unwrap();
+        assert_eq!(old_config_in(dir.path()).unwrap(), None);
+        fs::create_dir_all(dir.path().join("vodka")).unwrap();
+        fs::write(dir.path().join("vodka/launcher-config.json"), "{}").unwrap();
+        assert_eq!(
+            old_config_in(dir.path()).unwrap(),
+            Some(dir.path().join("vodka/launcher-config.json"))
+        );
+    }
     #[test]
     fn schema_and_exact_scale() {
         let c = parse_legacy_settings(

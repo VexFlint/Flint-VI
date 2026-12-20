@@ -99,7 +99,7 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             if crate::platform::WRAPPED {
                 "Missing shader-replace folder. Extract the complete Linux archive or select a shader folder."
             } else {
-                "Missing shader-replace folder next to vodka.exe. Extract the full vodka-win64.zip archive (including shader-replace) into one folder."
+                "Missing shader-replace folder next to flint-vi.exe. Extract the full Flint Windows zip (including shader-replace) into one folder."
             },
         );
     };
@@ -155,8 +155,8 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
             title,
             Status::Warn,
             format!(
-                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected vodka.exe: \
-                 restore it from the matching Flint release, or select the vodka.exe of the new release in Settings → Launcher → Folders → Flint core. Missing files: {names}",
+                "Incomplete bundled shader pack ({missing} missing) in {}. This is the shader-replace folder next to the selected flint-vi.exe: \
+                 restore it from the matching Flint release, or select the flint-vi.exe of the new release in Settings → Launcher → Folders → Flint core. Missing files: {names}",
                 dir.display()
             ),
         );

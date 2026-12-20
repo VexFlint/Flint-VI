@@ -388,7 +388,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
     let console = "error: unexpected argument '--console' found";
     for mode in ["fast", "balanced", "full"] {
         let message = decide(Kind::Shaders, mode, 2, console).unwrap_err().to_string();
-        assert!(message.contains("older release") && message.contains("bundled vodka.exe"));
+        assert!(message.contains("older release") && message.contains("bundled flint-vi.exe"));
         assert!(message.contains("Settings → Launcher → Folders → Flint core"));
         assert!(decide(Kind::Shaders, mode, 2, &format!("prepare-shaders: {console}")).is_err());
     }

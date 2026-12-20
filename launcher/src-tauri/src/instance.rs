@@ -378,7 +378,7 @@ mod tests {
             return;
         }
         let install = tempfile::tempdir().unwrap();
-        let path = install.path().join(".vodka-install.lock");
+        let path = install.path().join(".flint-install.lock");
         fs::write(&path, []).unwrap();
         let initial = path.metadata().unwrap().permissions();
         let mut permissions = initial.clone();

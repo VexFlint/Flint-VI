@@ -319,7 +319,7 @@ fn main() -> Result<()> {
     tracing::info!(
         version = env!("CARGO_PKG_VERSION"),
         build = std::hint::black_box(BUILD_ID),
-        "vodka build"
+        "flint build"
     );
     larp_tracy::thread_name("larp-main");
     larp_tracy::wait_for_profiler();

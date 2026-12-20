@@ -83,11 +83,11 @@ echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped
 #[test]
 fn native_dry_check_finds_the_flint_core_and_rejects_foreign_ones() {
     isolated(fake_package, |root| {
-        let base = root.join(".config/vodka");
+        let base = root.join(".config/flint");
         let mut c = Config::initial(&base);
         assert_eq!(c.paths.larp_exe, root.join("install/bin/flint-vi.exe"));
-        assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
-        assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
+        assert_eq!(c.paths.data_dir, root.join(".local/share/flint/data"));
+        assert_eq!(c.paths.cache_dir, root.join(".cache/flint"));
         c.paths.game_dir = root.join("日本 '$ test");
         c.linux.wine_prefix = root.join("wine");
         c.linux
@@ -133,11 +133,11 @@ fn native_dry_check_finds_the_flint_core_and_rejects_foreign_ones() {
 #[ignore = "vodka script protocol; Flint run.sh launches through cmd /c"]
 fn native_argv_environment_checks_and_fallback() {
     isolated(fake_package, |root| {
-        let base = root.join(".config/vodka");
+        let base = root.join(".config/flint");
         let mut c = Config::initial(&base);
         assert_eq!(c.paths.larp_exe, root.join("install/bin/flint-vi.exe"));
-        assert_eq!(c.paths.data_dir, root.join(".local/share/vodka/data"));
-        assert_eq!(c.paths.cache_dir, root.join(".cache/vodka"));
+        assert_eq!(c.paths.data_dir, root.join(".local/share/flint/data"));
+        assert_eq!(c.paths.cache_dir, root.join(".cache/flint"));
         c.paths.game_dir = root.join("日本 '$ test");
         c.linux.wine_prefix = root.join("wine");
         c.linux
@@ -274,9 +274,12 @@ fn native_argv_environment_checks_and_fallback() {
 #[test]
 fn migration_is_explicit_once_and_preserves_the_source() {
     isolated(fake_package, |root| {
-        let base = root.join(".config/vodka");
+        let base = root.join(".config/flint");
         fs::create_dir_all(&base).unwrap();
-        let legacy = base.join("launcher.json");
+        // The old settings live in the folder the release candidates called vodka.
+        let old_folder = root.join(".config/vodka");
+        fs::create_dir_all(&old_folder).unwrap();
+        let legacy = old_folder.join("launcher.json");
         fs::write(&legacy, "bad").unwrap();
         assert!(platform::prior(&base).is_err());
         assert!(Config::load(&base).is_err());

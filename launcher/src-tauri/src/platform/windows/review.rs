@@ -64,7 +64,7 @@ pub(crate) fn vodka_runner(exe: &Path) -> bool {
 
 fn runner(config: &Config) -> Result<&Path> {
     let exe = crate::pcsetup::setup_runner(&config.paths.larp_exe)?;
-    anyhow::ensure!(vodka_runner(exe), "Select a Flint core (vodka.exe) from a Flint release first.");
+    anyhow::ensure!(vodka_runner(exe), "Select a Flint core (flint-vi.exe) from a Flint release first.");
     Ok(exe)
 }
 
@@ -73,7 +73,7 @@ fn runner_text(exe: &Path) -> Result<&str> {
 }
 
 fn app_name(exe: &Path) -> String {
-    exe.file_name().map_or_else(|| "vodka.exe".into(), |n| n.to_string_lossy().into_owned())
+    exe.file_name().map_or_else(|| "flint-vi.exe".into(), |n| n.to_string_lossy().into_owned())
 }
 
 /// Shown for a restore point that cannot be read (translated in the UI).

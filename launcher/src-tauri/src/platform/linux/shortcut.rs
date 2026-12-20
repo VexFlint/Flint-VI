@@ -9,7 +9,7 @@ use {
 };
 
 #[cfg(target_os = "linux")]
-pub(crate) const NAME: &str = "VODKA.desktop";
+pub(crate) const NAME: &str = "Flint.desktop";
 #[cfg(target_os = "linux")]
 pub(crate) const ALTERNATE: Option<&str> = None;
 
@@ -43,7 +43,7 @@ fn desktop_entry(exe: &Path) -> Result<String> {
     }
     let dir = dir.replace('\\', r"\\").replace(' ', r"\s");
     Ok(format!(
-        "[Desktop Entry]\nType=Application\nName=Flint\nExec=\"{quoted}\" {ARG}\nPath={dir}\nTerminal=false\nX-VODKA-QuickPlay=true\n"
+        "[Desktop Entry]\nType=Application\nName=Flint\nExec=\"{quoted}\" {ARG}\nPath={dir}\nTerminal=false\nX-Flint-QuickPlay=true\n"
     ))
 }
 
@@ -78,7 +78,7 @@ pub(crate) fn remove(
     let parent = path.parent().context("Missing desktop folder")?;
     let desktop = File::open(parent)?;
     let dir = tempfile::Builder::new()
-        .prefix(".vodka-")
+        .prefix(".flint-")
         .permissions(fs::Permissions::from_mode(0o700))
         .tempdir_in(parent)?;
     let private = File::open(dir.path())?;

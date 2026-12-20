@@ -1076,8 +1076,42 @@ fn release_only_reuses_an_existing_legacy_configuration() {
     assert!(use_legacy_directory(&old, false));
 }
 
+/// The release candidates kept their settings in a folder named after the old app identifier.
+/// Copy that file into the new settings folder once, so the rename does not reset the launcher.
+/// The old folder is never touched, and a settings file already there always wins.
+#[cfg_attr(not(windows), allow(dead_code))]
+fn adopt_previous_config(base: &Path) {
+    let Some(previous) = base.parent().map(|parent| parent.join("app.skuza.vodka")) else {
+        return;
+    };
+    let (old, new) = (previous.join("launcher-config.json"), base.join("launcher-config.json"));
+    if previous != base && old.is_file() && !new.exists() {
+        let _ = fs::create_dir_all(base).and_then(|()| fs::copy(&old, &new));
+    }
+}
+
+#[test]
+fn the_settings_of_the_old_identifier_folder_are_copied_once() {
+    let tmp = tempfile::tempdir().unwrap();
+    let (old, new) = (tmp.path().join("app.skuza.vodka"), tmp.path().join("app.flint.launcher"));
+    adopt_previous_config(&new);
+    assert!(!new.exists(), "nothing to adopt, nothing created");
+    fs::create_dir(&old).unwrap();
+    fs::write(old.join("launcher-config.json"), b"old").unwrap();
+    adopt_previous_config(&new);
+    assert_eq!(fs::read(new.join("launcher-config.json")).unwrap(), b"old");
+    assert_eq!(fs::read(old.join("launcher-config.json")).unwrap(), b"old");
+    fs::write(new.join("launcher-config.json"), b"new").unwrap();
+    adopt_previous_config(&new);
+    assert_eq!(fs::read(new.join("launcher-config.json")).unwrap(), b"new");
+}
+
 fn portable_directory(dir: &Path) -> bool {
-    dir.join("launcher-config.json").is_file() || dir.join("vodka-portable.txt").is_file()
+    // `vodka-portable.txt` is the marker the release candidates asked for; it still counts.
+    dir.join("launcher-config.json").is_file()
+        || ["flint-portable.txt", "vodka-portable.txt"]
+            .iter()
+            .any(|name| dir.join(name).is_file())
 }
 
 #[test]
@@ -1085,9 +1119,16 @@ fn portable_mode_accepts_a_marker_or_an_existing_configuration() {
     let temp = tempfile::tempdir().unwrap();
     let dir = temp.path();
     assert!(!portable_directory(dir));
-    let marker = dir.join("vodka-portable.txt");
+    let marker = dir.join("flint-portable.txt");
     fs::write(&marker, b"").unwrap();
     assert!(portable_directory(dir));
+    let old_marker = dir.join("vodka-portable.txt");
+    fs::write(&old_marker, b"").unwrap();
+    fs::remove_file(&marker).unwrap();
+    assert!(portable_directory(dir));
+    fs::remove_file(&old_marker).unwrap();
+    assert!(!portable_directory(dir));
+    fs::write(&marker, b"").unwrap();
     assert!(!dir.join("launcher-config.json").exists());
     fs::remove_file(&marker).unwrap();
     fs::create_dir(&marker).unwrap();
