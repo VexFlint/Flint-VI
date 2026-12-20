@@ -8,7 +8,7 @@ import { LAUNCHER_LANGUAGES, t } from '../../i18n'
 import {
   PALETTE_PRESETS, detectActivePreset, getPreset, hasCustomTokenOverrides, resolveEffectiveTokens,
 } from '../../palette'
-import { isNvidiaGpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
+import { isNvidiaGpu, isRdna4Gpu, renderFieldByKey, renderLaunchFieldRow, renderPathSettingRow, tx } from '../../render'
 import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
@@ -100,6 +100,7 @@ function fields(keys: string[], filtering = false): string {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
       if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
+      if (key === 'ray_regeneration' && !state.hardwarePending && !isRdna4Gpu() && settingValue('ray_regeneration') !== 'on') return ''
     }
     switch (key) {
       case 'preset': return renderPresetRow()

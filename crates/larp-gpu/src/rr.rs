@@ -7,6 +7,7 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 mod convert;
+pub(crate) mod fsr;
 pub(crate) mod gbuffer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -30,7 +31,7 @@ fn guide_age_limit(value: &str) -> u64 {
     value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
 }
 
-fn fresh_frames() -> u64 {
+pub(super) fn fresh_frames() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
 }
@@ -83,6 +84,77 @@ pub fn asked() -> bool {
 
 pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
+}
+
+/// Override from `settings.rs` for AMD Ray Regeneration: 0 = unset (use env), 1 = off, 2 = on.
+static ASKED_FSR_OVERRIDE: AtomicU8 = AtomicU8::new(0);
+
+/// Sets or clears the runtime override for AMD Ray Regeneration (`ray_regeneration`).
+pub fn ask_fsr(on: Option<bool>) {
+    let code = match on {
+        None => 0,
+        Some(false) => 1,
+        Some(true) => 2,
+    };
+    ASKED_FSR_OVERRIDE.store(code, Relaxed);
+}
+
+fn fsr_rr_env() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| env_flag("LARP_FSR_RR").unwrap_or(false))
+}
+
+/// True when `ray_regeneration = on` or `LARP_FSR_RR=1` enables AMD Ray Regeneration.
+pub fn fsr_rr_active() -> bool {
+    match ASKED_FSR_OVERRIDE.load(Relaxed) {
+        1 => false,
+        2 => true,
+        _ => fsr_rr_env(),
+    }
+}
+
+/// True only when `LARP_FSR_RR=1` is set in the environment (Step 2 diagnostic log).
+pub(crate) fn fsr_rr_map_only() -> bool {
+    fsr_rr_env()
+}
+
+/// Live status line for the F10 menu's Ray Regeneration (AMD) option.
+pub fn fsr_status() -> String {
+    fsr::status()
+}
+
+const FSR_RR_STATIC_CANDIDATES: &[&str] = &[
+    "63381c3250b287fa", // SpatialFilter_Std
+    "ff6fdf23ce0b9048", // SpatialFilter
+    "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics
+    "34992f2b65a789a5", // TemporalResolve1_Alpha
+    "2cc4c197ee29e291", // Reflections candidate
+    "2dc364df5d3278b8", // FinalGather_0_1_1_0
+    "940c2635dc1312f4", // FinalGather_1_1_1_0
+    "34fb51b8a0312e82", // Temporal GI reprojection & accumulation (0x845c3237)
+    "afeea48bbb9913ad", // CS_RTDistantShadowTraceLeakPlugTemporalUpsample4X32_Tiled (0x3a87e43f)
+];
+
+static FSR_RR_DYNAMIC_CANDIDATES: std::sync::LazyLock<Mutex<std::collections::HashSet<String>>> =
+    std::sync::LazyLock::new(|| Mutex::new(std::collections::HashSet::new()));
+
+pub(crate) fn is_fsr_rr_static_candidate(hash: &str) -> bool {
+    FSR_RR_STATIC_CANDIDATES.contains(&hash)
+}
+
+pub(crate) fn note_fsr_rr_candidate(hash: &str) {
+    FSR_RR_DYNAMIC_CANDIDATES
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .insert(hash.to_owned());
+}
+
+pub(crate) fn is_fsr_rr_candidate(hash: &str) -> bool {
+    is_fsr_rr_static_candidate(hash)
+        || FSR_RR_DYNAMIC_CANDIDATES
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .contains(hash)
 }
 
 pub fn status() -> String {
@@ -275,7 +347,7 @@ impl Map {
     }
 }
 
-fn map() -> Option<Result<&'static Map, &'static str>> {
+pub(super) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
@@ -738,5 +810,16 @@ mod tests {
         for (actual, expected) in transformed.iter().zip([0.0f32, 0.0, 0.0, 1.0]) {
             assert!((actual - expected).abs() < 1e-5, "got {transformed:?}");
         }
+    }
+
+    #[test]
+    fn ask_fsr_overrides_active_state_and_status() {
+        ask_fsr(Some(false));
+        assert!(!fsr_rr_active());
+        assert!(fsr_status().starts_with("Off"));
+        ask_fsr(Some(true));
+        assert!(fsr_rr_active());
+        assert!(fsr_status().starts_with("On"));
+        ask_fsr(None);
     }
 }

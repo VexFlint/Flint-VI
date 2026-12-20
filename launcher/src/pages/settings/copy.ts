@@ -122,6 +122,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Neural Rendering resolution',
     description: 'Lower values raise the frame rate, with softer lighting detail.',
   },
+  ray_regeneration: {
+    label: 'Ray Regeneration (AMD)',
+    description: 'Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.',
+    impact: { GPU: 1 },
+    tag: 'Redstone',
+  },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {

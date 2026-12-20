@@ -20,7 +20,8 @@ Details in item 2b below, kept for the record.
 
 ### 2. AMD Ray Regeneration (FSR Redstone denoiser)
 
-Status: **planned for v0.5.2.** Research is done; the steps below are the plan.
+Status: **v0.5.2 ships reflections only (step 3A) behind the "Ray Regeneration (AMD)" option.** GI and distant
+shadows (step 4) move to v0.5.3. Image quality of the A/B was not judged; turning the option off live was not tested.
 
 What is already known:
 
@@ -38,20 +39,63 @@ What is already known:
 
 Steps, in order (each one has its check):
 
-- [ ] Bring the smoke harness onto the v0.5.2 work branch (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
-      before rc4). Check: `cargo xwin check` clean, harness still runs.
-- [ ] Step 1b: one minimal **dispatch** in the same harness. Check: returns OK and the log shows the pipeline
-      being built under vkd3d-proton (this is what proves FP8/WMMA works).
-- [ ] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
+- [x] Bring the smoke harness onto the v0.5.2 work branch (merge `feat/v0.5.1-redstone-smoke`; it was cut from `10cae598`,
+      before rc4). Tested on `feat/v0.5.2-redstone` (2026-12-20): clean merge, `cargo xwin check --workspace --target x86_64-pc-windows-msvc`
+      clean (54.90s), `cargo xwin build --example redstone_smoke -p larp-gpu --release --target x86_64-pc-windows-msvc`
+      compiled (1m 35s). Execution under Proton not run in Step 0 (already verified on `1f44e159`).
+- [x] Step 1b: one minimal **dispatch** in the same harness. Tested on `feat/v0.5.2-redstone` (2026-12-20,
+      `GE-Proton11-17`, `RX 9070 XT` / `RADV GFX1201`, `vkd3d-proton v3.2-GE-Proton`): synthetic `1280x720`
+      indirect-specular `ffxDispatch` returned `0`, GPU fence completed (`exit 0`), `vkd3d-proton` parsed
+      140 DXBC shaders (`Pipeline cache marked dirty. Flush is scheduled.`) with 0 shader compile errors
+      (known warning `vkd3d_supports_minimum_coopmat_caps: 8-bit Accumulator type not exposed, but assuming
+      it works anyway` appeared). Output pixel values were not read back; in-game signals not tested.
+- [x] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
       Answer: which buffer is each signal, format, resolution, and whether they exist separately before the
-      title sums them. No feature code before this is answered.
-- [ ] Gate `LARP_FSR_RR=1` inside the game: run the denoiser on the mapped signals, skip the title's own
-      denoise pass, feed the result to the FSR upscaler afterwards (Ray Regeneration does no TAA).
-- [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested.
+      title sums them. No feature code before this is answered. Tested on `feat/v0.5.2-redstone` (`305a9c6b`,
+      2026-12-20, `RX 9070 XT` / `GE-Proton11-17`, `LARP_FSR_RR=1` read-only `map-only` log on a fixed interior save
+      with wet wood floor and glass door, RT on, `2560x1440` -> `3840x2160`, `maponly-play.log` frames `2235-2237`):
+      all three signals exist separately before the deferred sum — opaque reflections in `63381c3250b287fa` /
+      `ff6fdf23ce0b9048` (`T1[8]` noisy radiance `R11G11B10_FLOAT` `26`, `T1[2]` hit dist `R16G16_FLOAT` `34`,
+      `T1[7]` linear depth `R32_FLOAT` `41`, `T1[4]` ray word `R32_UINT` `42`, all `1280x720` with `uav=true`,
+      `T0[66]` MV `R16G16_FLOAT` `2560x1440`, `T1[1]`/`T1[11]` projection & view CBVs -> `T1[9..10]` `2560x1440` ->
+      `71883e40620a567a`, plus alpha reflections in `34992f2b65a789a5` `T1[14]` `1280x720`); diffuse GI in
+      `2dc364df5d3278b8` / `940c2635dc1312f4` -> `34fb51b8a0312e82` (`T1[15]` `RGB9E5` in `R32_UINT` `tf=42` /
+      placed SRV `vf=67`, `2560x1440`, `uav=true`, separate from specular `T1[11]` and translucent `T1[3]`); distant
+      shadows in `afeea48bbb9913ad` (`T1[10]` `R16_UINT` `57`, `1280x720`, `uav=true`, with `T1[7]` `R32F` and
+      `T1[9]` `RG16F` at `2560x1440`). Direct AMD runtime log of `OMSetRenderTargets` G-buffer match (`gbuffer::active`)
+      was still gated on `rr::ready()` and will be enabled in Step 3.
+- [x] Gate `LARP_FSR_RR=1` inside the game (Step 3A reflections):
+      `gbuffer::active()` enabled under `LARP_FSR_RR=1`; `crates/larp-gpu/src/rr/fsr.rs` intercepts
+      `63381c3250b287fa` / `ff6fdf23ce0b9048` once per `(frame, T1[8])` before title bind (`draw.rs`), runs
+      `prepare` (`cs_5_1`) -> `ffxDispatch(INDIRECT_SPECULAR)` at `T1[8].GetDesc()` size -> `compose` (`cs_5_1`)
+      in-place into `T1[8]` (keeping `SpatialFilter*` + title history intact in mode 3A, silent fallback on
+      missing inputs/non-RDNA4/missing DLL, 5s coverage log). Checked: `cargo xwin check --workspace`, `clippy`
+      clean on touched files, Wine `rr::` (`33/33`, 1 ignored) and `draw::` (`125/125`, 2 ignored). Live on RX 9070 XT
+      (2026-12-20, GE-Proton11-17): runtime 1.2.1 loaded, context at `1280x720`, denoiser applied on 1,712 of 1,713
+      and later 1,929 of 1,929 candidate frames, no fallback, no error. Image quality **not judged** (camera and FSR
+      differed between shots); cost estimate ~1-2 real FPS from a few screenshots, not a measurement.
+- [ ] Step 4 (GI and distant shadows): **moved to v0.5.3.**
+- [x] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default (`ray_regeneration` in
+      `settings.ini`, F10 Experimental, launcher Graphics → Experimental). Checked: Wine `settings::` and `rr::`, launcher
+      Rust 389 OK, launcher JS `pnpm test` 327 OK, `pnpm build` and Linux `flint-launcher` release build OK. On Linux the
+      AMD GPU label is `cardN PCI 1002:XXXX`, so RDNA 4 is also read from PCI IDs 7550/7551/7590 (`a178eac0`), and
+      from the libdrm model name (`RX 9xxx`, `AI PRO R9xxx`) that PR #40 shows instead (`5f57d893`). Seen live
+      (2026-12-20): launcher shows it and saves `ray_regeneration = on`, F10 shows it on. **Not tested:** switching it
+      off live in F10, other languages than pt-BR/English.
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
-      in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits.
-- [ ] Licence: the denoiser DLL is in the SDK's binary-only list; confirm the heading it sits under in
-      `docs/license.md` of the SDK before shipping it in a zip.
+      in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits. **Not done for v0.5.2** (only single screenshots
+      with different camera/FSR).
+- [x] Licence: in the SDK's `docs/license.md` (commit `7539ae8b`, the one `get-runtimes.ps1` pins), the denoiser DLL
+      is listed (line 627) under **"These source files … are subject to the following license:"**, the MIT-style
+      block, next to the loader, upscaler and frame generation DLLs we already fetch. Redistribution is allowed with
+      the copyright and permission notice. It is still **not** in the repo and is **not** in the release zip. The
+      launcher downloads it (see next item); without it the option falls back silently.
+- [x] Fetch `amd_fidelityfx_denoiser_dx12.dll` with a pinned SHA-256 (`4ca5182d…0f853c`, 8,993,552 bytes, AMD
+      Authenticode certificate present, same SDK commit `7539ae8b`). Launcher: new runtime package `fsr-rr`
+      ("AMD FSR Ray Regeneration 2.4.0", folder `fsr`), listed in Runtimes like the others, recommended with `fsr`
+      when Ray Regeneration is on (AMD), and an "Install Ray Regeneration (AMD)" button under the option when it is
+      missing. Also in `scripts/get-runtimes.ps1` (FSR set) and `linux/setup.sh` (`FSR_DLLS`). Hash matches the DLL
+      tested in game. **Not tested:** the download button clicked in the launcher, Windows signature check.
 
 ### 2b. Frame generation must start on "Inherit" (details)
 

@@ -9,7 +9,7 @@ import { vendor } from '../src/runtimePlan.ts'
 
 // Evaluate the real launcher handlers without booting Tauri (same pattern as rollback.test.mjs).
 const names = [
-  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'neuralRenderingGpu',
+  'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'isRdna4Gpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
   'saveSegmentedSetting', 'setLaunchOptionValue',
@@ -365,6 +365,32 @@ test('Neural Rendering is opt-in on eligible native RTX GPUs with an upscaler an
   app.saveTitleSetting('neural_rendering_scale', '25%')
   assert.deepEqual(app.batch, { neural_rendering_scale: '25%' })
   assert.equal(app.settingValue('neural_rendering'), 'on')
+})
+
+test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on', () => {
+  const dim = (hardware, saved = {}) => {
+    const app = launcher(hardware, saved)
+    app.config = { launch: {} }
+    return app.getFieldDimState('ray_regeneration')
+  }
+  const rdna4 = { vendorId: 0x1002, arch: 'rdna4', gpu: 'AMD Radeon RX 9070 XT' }
+  const rdna3 = { vendorId: 0x1002, arch: 'rdna3', gpu: 'AMD Radeon RX 7900 XTX' }
+  const linuxRdna4 = { vendorId: 0x1002, arch: 'unknown', gpu: 'card1 PCI 1002:7550' }
+  const linuxRdna3 = { vendorId: 0x1002, arch: 'unknown', gpu: 'card1 PCI 1002:744C' }
+  assert.equal(dim(rdna4).disabled, false)
+  assert.equal(dim(linuxRdna4).disabled, false)
+  assert.equal(dim(linuxRdna3).disabled, true)
+  // Linux with the libdrm model name instead of the PCI form (PR #40).
+  for (const gpu of ['card1 AMD Radeon RX 9070 XT', 'card1 AMD Radeon RX 9060', 'card1 AMD Radeon AI PRO R9700']) {
+    assert.equal(dim({ vendorId: 0x1002, arch: 'unknown', gpu }).disabled, false, gpu)
+  }
+  for (const gpu of ['card1 AMD Radeon RX 7900 XTX', 'card1 AMD Radeon RX 6800', 'card1 AMD Radeon 890M']) {
+    assert.equal(dim({ vendorId: 0x1002, arch: 'unknown', gpu }).disabled, true, gpu)
+  }
+  assert.equal(dim(rdna3).disabled, true)
+  assert.equal(dim(nvidia).disabled, true)
+  assert.equal(dim(rdna3, { ray_regeneration: 'on' }).disabled, false)
+  assert.equal(titleSwitchOff.ray_regeneration, 'off')
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

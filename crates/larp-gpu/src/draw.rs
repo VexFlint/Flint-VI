@@ -8655,6 +8655,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.maybe_denoise_fsr_rr(list, p);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -9618,7 +9619,38 @@ impl State {
         }
     }
 
+    fn maybe_denoise_fsr_rr(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::fsr_rr_active()
+            || !p.stages.iter().any(|s| crate::rr::fsr::is_reflection_filter_hash(&s.shader.hash))
+        {
+            return;
+        }
+        let Some(radiance) = self.resolve_table_resource(true, 1, 8 * 8) else {
+            return;
+        };
+        let proj_words = self.probe_view_words(true, 1, 8, 0, 19);
+        let view_words = self.probe_view_words(true, 1, 11 * 8, 0, 51);
+        let recorded = crate::rr::fsr::try_denoise_reflections(
+            list,
+            crate::rr::fsr::Slots {
+                radiance,
+                hit: self.resolve_table_resource(true, 1, 2 * 8),
+                depth: self.resolve_table_resource(true, 1, 7 * 8),
+                rays: self.resolve_table_resource(true, 1, 4 * 8),
+                motion: self.resolve_table_resource(true, 0, 66 * 8),
+            },
+            &proj_words,
+            &view_words,
+        );
+        if recorded {
+            self.after_foreign(list);
+        }
+    }
+
     fn observe_rr_dispatch(&self, p: &HostPipeline) {
+        if crate::rr::fsr_rr_map_only() {
+            self.observe_fsr_rr_map(p);
+        }
         if !crate::rr::ready() {
             return;
         }
@@ -9634,6 +9666,137 @@ impl State {
             crate::rr::note_hit_distance(resource);
         }
     }
+    fn observe_fsr_rr_map(&self, p: &HostPipeline) {
+        let frame = crate::queue::presented();
+        if frame < 30 {
+            return;
+        }
+        let Some(hash) = p
+            .stages
+            .iter()
+            .map(|s| s.shader.hash.as_str())
+            .find(|h| crate::rr::is_fsr_rr_candidate(h))
+        else {
+            return;
+        };
+        static LOGGED: std::sync::LazyLock<std::sync::Mutex<std::collections::HashSet<String>>> =
+            std::sync::LazyLock::new(|| std::sync::Mutex::new(std::collections::HashSet::new()));
+        {
+            let mut logged = LOGGED.lock().unwrap_or_else(|e| e.into_inner());
+            if !logged.insert(hash.to_owned()) {
+                return;
+            }
+        }
+        const T0_SLOTS: [u32; 5] = [56, 58, 65, 66, 86];
+        const CBV_SLOTS: [u32; 8] = [0, 1, 4, 11, 12, 19, 27, 28];
+        let mut entries = Vec::new();
+        for slot in 0u32..32 {
+            if let Some(desc) = self.describe_fsr_rr_slot(1, slot) {
+                entries.push(desc);
+            }
+        }
+        for slot in T0_SLOTS {
+            if let Some(desc) = self.describe_fsr_rr_slot(0, slot) {
+                entries.push(desc);
+            }
+        }
+        tracing::info!(
+            hash = %hash,
+            frame,
+            slots = %entries.join(" | "),
+            "LARP_FSR_RR map-only: dispatch slots"
+        );
+        for slot in CBV_SLOTS {
+            let Some(&Root::Table(table)) = self.roots_ref(true).get(1) else {
+                continue;
+            };
+            let Some(view) = crate::descriptor::view(table + u64::from(slot * 8) * 4) else {
+                continue;
+            };
+            let count = match view {
+                View::Constant(_, size) => usize::try_from(size / 4).unwrap_or(64).min(64),
+                View::Placed(_, res, _) if res[0] == 1 => {
+                    let sz = u64::from(res[4]) | (u64::from(res[5]) << 32);
+                    usize::try_from(sz / 4).unwrap_or(64).min(64)
+                }
+                _ => continue,
+            };
+            if count == 0 {
+                continue;
+            }
+            let words = self.probe_view_words(true, 1, slot * 8, 0, count);
+            if !words.is_empty() {
+                let formatted: Vec<String> = words
+                    .iter()
+                    .enumerate()
+                    .map(|(i, &w)| {
+                        let f = f32::from_bits(w);
+                        if f.is_finite() && (f == 0.0 || (f.abs() >= 1e-4 && f.abs() <= 1e6)) && w >= 0x3800_0000 {
+                            format!("[{i}]={w:#x}({f:.4})")
+                        } else {
+                            format!("[{i}]={w}({w:#x})")
+                        }
+                    })
+                    .collect();
+                tracing::info!(
+                    hash = %hash,
+                    slot,
+                    dwords = %formatted.join(" "),
+                    "LARP_FSR_RR map-only: cbv words"
+                );
+            }
+        }
+    }
+
+    fn describe_fsr_rr_slot(&self, table_idx: usize, slot: u32) -> Option<String> {
+        let &Root::Table(table) = self.roots_ref(true).get(table_idx)? else {
+            return None;
+        };
+        let raw_view = crate::descriptor::view(table + u64::from(slot * 8) * 4)?;
+        let was_placed = matches!(raw_view, View::Placed(..));
+        let view = crate::descriptor::host::placed_texture(&raw_view).unwrap_or(raw_view);
+        let tex_info = |res: usize, kind: &str, view_fmt: u32| -> String {
+            if let Some(copy) = crate::resource::host_copy_made(res as This) {
+                // SAFETY: `copy` holds an `Arc<HostTexture>` keeping `texture` alive.
+                let d = unsafe { copy.texture.GetDesc() };
+                let uav = d.Flags.contains(windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS);
+                format!(
+                    "T{table_idx}[{slot}]={kind}(vf={},tf={},{}x{},uav={uav})",
+                    view_fmt, d.Format.0, d.Width, d.Height
+                )
+            } else if let Some((_, bytes)) = crate::resource::buffer_bytes(res as This) {
+                format!("T{table_idx}[{slot}]={kind}(buf,{bytes}B,vf={view_fmt})")
+            } else {
+                format!("T{table_idx}[{slot}]={kind}(res={res:#x},vf={view_fmt})")
+            }
+        };
+        Some(match view {
+            View::Shader(r, desc) => {
+                let vf = desc.map_or(0, |d| d[0]);
+                tex_info(r, if was_placed { "SRV(placed)" } else { "SRV" }, vf)
+            }
+            View::Unordered(r, _, desc) => {
+                let vf = desc.map_or(0, |d| d[0]);
+                tex_info(r, if was_placed { "UAV(placed)" } else { "UAV" }, vf)
+            }
+            View::Constant(_, size) => format!("T{table_idx}[{slot}]=CBV({size}B)"),
+            View::Placed(uav, res, desc) => {
+                let kind = if uav { "PlacedUAV" } else { "PlacedSRV" };
+                if res[0] == 1 {
+                    let bytes = u64::from(res[4]) | (u64::from(res[5]) << 32);
+                    format!("T{table_idx}[{slot}]={kind}(buf,{bytes}B,vf={})", desc[0])
+                } else {
+                    let uav_flag = (res[10] & 0x4) != 0;
+                    format!(
+                        "T{table_idx}[{slot}]={kind}(vf={},tf={},{}x{},flags={:#x},uav_bit={uav_flag})",
+                        desc[0], res[8], res[4], res[6], res[10]
+                    )
+                }
+            }
+            View::Sampler(_) | View::ConsoleSampler(_) => return None,
+        })
+    }
+
     /// The host slot of the title's slot that the table entry `u` names,
     /// made from the title's record, and the memory of its view made
     /// readable for the draw.
@@ -13716,7 +13879,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                self.maybe_denoise_fsr_rr(list, p);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

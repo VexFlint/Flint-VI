@@ -31,6 +31,7 @@ function renderDlssRuntimeCallouts(): string {
     { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
+    { enabled: !isNvidiaGpu() && settingValue('ray_regeneration') === 'on', id: 'fsr-rr', label: t('Ray Regeneration (AMD)') },
     // The frame generator row already offers a single install for its entire stack.
     { enabled: dlssAvailable && state.config.launch.dlssInt8 !== 'off' && selectedFrameGenProvider() !== 'int8',
       id: 'dlss-int8', label: t('DLSS INT8 Accelerator') },

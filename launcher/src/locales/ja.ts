@@ -1988,4 +1988,6 @@ export default {
   "Mods are off": "MOD はオフです",
   "Add a mod": "MOD を追加",
   "Open mods folder": "MOD フォルダーを開く",
+  "Ray Regeneration (AMD)": "Ray Regeneration (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "RDNA 4 GPU 向けの実験的 FSR Redstone デノイザー。現在はレイトレーシング反射のノイズを除去します。",
 } satisfies Record<string, string>

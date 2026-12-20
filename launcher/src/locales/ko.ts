@@ -2036,4 +2036,6 @@ export default {
   "Mods are off": "모드가 꺼져 있습니다",
   "Add a mod": "모드 추가",
   "Open mods folder": "모드 폴더 열기",
+  "Ray Regeneration (AMD)": "레이 리제너레이션 (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "RDNA 4 GPU용 실험적 FSR Redstone 디노이저입니다. 현재 레이 트레이싱 반사의 노이즈를 제거합니다.",
 } satisfies Record<string, string>

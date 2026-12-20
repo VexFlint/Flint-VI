@@ -109,6 +109,18 @@ function isNvidiaGpu(): boolean {
   return vendor(state.hardware) === 'nvidia'
 }
 
+// On Linux the AMD arch stays unknown: the label is either the PCI form
+// ("cardN PCI 1002:XXXX") or the libdrm model name ("cardN AMD Radeon RX 9070
+// XT"). Navi 48 (7550, 7551) and Navi 44 (7590) are RDNA 4; by name that is
+// "RX 9xxx" (as in hardware.rs) or the "AI PRO R9xxx" workstation cards.
+function isRdna4Gpu(): boolean {
+  if (vendor(state.hardware) !== 'amd') return false
+  const gpu = state.hardware?.gpu ?? ''
+  return state.hardware?.arch === 'rdna4'
+    || /\bPCI 1002:(7550|7551|7590)\b/i.test(gpu)
+    || /\b(?:RX ?|AI PRO R)9\d{3}\b/i.test(gpu)
+}
+
 // Keep workstation models and suffixes in sync with dlss/nr/runtime.rs.
 function neuralRenderingGpu(gpu: string): boolean {
   const name = gpu.replace(/\0+$/, '').replace(/[ \t\n\r\f]+/g, ' ').replace(/^ | $/g, '')
@@ -134,7 +146,7 @@ function selectedRuntimes() {
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
     customUnlocker: !!state.config.launch.mfgUnlocker, neuralRendering: settingValue('neural_rendering') === 'on',
-    frameWarp: settingValue('frame_warp'),
+    frameWarp: settingValue('frame_warp'), rayRegeneration: settingValue('ray_regeneration'),
   }, state.boot?.platform?.agility)
 }
 
@@ -318,6 +330,13 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
       return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
     }
     if (key === 'neural_rendering_scale' && !enabled) return { disabled: true, offHint: t('Turn on {0} first.', t('Neural Rendering')) }
+  }
+  if (key === 'ray_regeneration') {
+    const enabled = settingValue('ray_regeneration') === 'on'
+    if (enabled) return { disabled: false }
+    if (!isRdna4Gpu()) {
+      return { disabled: true, offHint: t(friendlyDescriptions.ray_regeneration) }
+    }
   }
   if (!isNvidiaGpu() && ['dlssPreset', 'dlssInt8', 'ray_reconstruction', 'reflex', 'mfgUnlocker', 'useMfgUnlocker'].includes(key)) {
     return { disabled: true, offHint: t('DLSS needs an RTX card. FSR works on most GPUs.') }
@@ -790,6 +809,7 @@ export {
   isFieldModified,
   isIntelGpu,
   isNvidiaGpu,
+  isRdna4Gpu,
   isLaunchModified,
   isTitleModified,
   larpRootDir,

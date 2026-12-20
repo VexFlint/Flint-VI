@@ -1832,4 +1832,6 @@ export default {
   "Mods are off": "Os mods estão desativados",
   "Add a mod": "Adicionar um mod",
   "Open mods folder": "Abrir pasta de mods",
+  "Ray Regeneration (AMD)": "Ray Regeneration (AMD)",
+  "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.": "Denoiser experimental FSR Redstone para GPUs RDNA 4. Atualmente remove ruído dos reflexos com ray tracing.",
 } satisfies Record<string, string>

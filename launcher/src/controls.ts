@@ -526,6 +526,7 @@ export const upscalingTabFields: string[] = [
   'ray_reconstruction',
   'neural_rendering',
   'neural_rendering_scale',
+  'ray_regeneration',
   'upscaler_sharpening',
   'frame_generation',
   'frame_generator',
@@ -584,6 +585,7 @@ export const friendlyDescriptions: Record<string, string> = {
   ray_reconstruction: 'Uses AI to make ray-traced reflections and shadows cleaner.',
   neural_rendering: 'Experimental AI lighting boost for RTX GPUs. Heavy on FPS and VRAM.',
   neural_rendering_scale: 'Lower values boost FPS with softer AI lighting.',
+  ray_regeneration: 'Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.',
   upscaler_sharpening: '',
   upscaler_sharpener: 'RCAS looks natural, CAS (DLSS) boosts detail, NIS sharpens edges.',
   frame_generation: 'Adds extra frames for smoother motion.',
@@ -641,6 +643,7 @@ export const titleSwitchOff: Partial<Record<string, string>> = {
   first_person: 'off',
   ray_reconstruction: 'off',
   neural_rendering: 'off',
+  ray_regeneration: 'off',
   frame_warp: 'off',
 }
 
@@ -759,6 +762,7 @@ export const runtimeHighlights: Record<string, string> = {
   'dlss-latewarp': 'RTX Reflex 2 Frame Warp',
   'dlss-int8': 'RTX 20/30 INT8 Acceleration',
   fsr: 'Universal FSR',
+  'fsr-rr': 'Ray Regeneration (AMD)',
   xess: 'Intel XeSS SR + FG',
   streamline: 'DLSS Frame Gen + Reflex',
   mfg: 'RTX 20/30/40 DLSS FG Unlocker',
@@ -835,6 +839,7 @@ export function fitBadges(key: string, launch: LaunchOptions, display?: Display)
   switch (key) {
     case 'ray_reconstruction':
     case 'neural_rendering': return ['Experimental', 'Heavy VRAM']
+    case 'ray_regeneration':
     case 'frame_warp': return ['Experimental']
     case 'dlssPreset': return ['M', 'L'].includes(launch.dlssPreset) ? ['Experimental'] : []
     case 'frame_generation': return ['Heavy VRAM']

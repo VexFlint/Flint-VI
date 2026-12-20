@@ -233,6 +233,21 @@ const PACKAGES: &[Package] = &[
         ],
     },
     Package {
+        id: "fsr-rr",
+        title: "AMD FSR Ray Regeneration 2.4.0",
+        detail: "Experimental FSR Redstone denoiser for RDNA 4 GPUs. Currently denoises ray-traced reflections.",
+        folder: "fsr",
+        source: Source::Files {
+            base: "https://github.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/raw/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX/signedbin",
+        },
+        // Same SDK commit and signer as the fsr package; the denoiser loads through its loader.
+        members: &[Member::new(
+            "amd_fidelityfx_denoiser_dx12.dll",
+            "",
+            "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
+        )],
+    },
+    Package {
         id: "xess",
         title: "Intel XeSS 3.0.2",
         detail: "XeSS upscaling and frame generation.",

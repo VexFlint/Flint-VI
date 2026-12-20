@@ -369,6 +369,9 @@ impl Shader {
     #[cold]
     #[inline(never)]
     fn translated_slow(&self) -> &Option<Translated> {
+        if self.stage == "compute" && crate::rr::fsr_rr_map_only() {
+            probe_fsr_rr_compute(&self.hash, &self.container);
+        }
         timed_result(
             &self.translated,
             || {
@@ -871,6 +874,48 @@ fn translate(
         crate::shader_cache::host_shader(container)?
     };
     Ok(native_half(host, programs))
+}
+
+fn fnv1a_32(bytes: &[u8]) -> u32 {
+    let mut hash = 0x811c_9dc5u32;
+    for &b in bytes {
+        hash ^= u32::from(b);
+        hash = hash.wrapping_mul(0x0100_0193);
+    }
+    hash
+}
+
+fn probe_fsr_rr_compute(hash: &str, container: &[u8]) {
+    use larp_shader::{Container, FourCC};
+    const FNV_TARGETS: [u32; 4] = [0xffe0_c0cb, 0x845c_3237, 0x20bf_e5a6, 0x3a87_e43f];
+    let Ok(c) = Container::parse(container) else {
+        return;
+    };
+    let Some(part) = c.part(FourCC::DXIL) else {
+        return;
+    };
+    let Ok(programs) = larp_shader::native_programs(part.data) else {
+        return;
+    };
+    let static_match = crate::rr::is_fsr_rr_static_candidate(hash);
+    for program in &programs {
+        let fnv = fnv1a_32(&program.code);
+        let fnv_match = FNV_TARGETS.contains(&fnv);
+        if fnv_match {
+            crate::rr::note_fsr_rr_candidate(hash);
+        }
+        if fnv_match || static_match {
+            tracing::info!(
+                hash = %hash,
+                fnv32 = format_args!("{fnv:#010x}"),
+                code_len = program.code.len(),
+                stage = ?program.stage,
+                fnv_match,
+                static_match,
+                "LARP_FSR_RR map-only: compute shader matched"
+            );
+        }
+    }
 }
 
 /// [`Translated`] of `host` and the console programs of its container.
