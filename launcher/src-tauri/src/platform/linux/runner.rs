@@ -194,8 +194,15 @@ impl LaunchContext {
             .insert("LARP_LINUX_DATA".into(), c.paths.data_dir.clone().into());
         env.0
             .insert("LARP_LINUX_CACHE".into(), c.paths.cache_dir.clone().into());
-        env.0
-            .insert("LARP_SHADER_REPLACE".into(), install.shaders.clone().into());
+        let wine_shaders = if install.shaders.starts_with("/") {
+            std::ffi::OsString::from(format!(
+                "Z:{}",
+                install.shaders.to_string_lossy().replace('/', "\\")
+            ))
+        } else {
+            install.shaders.clone().into()
+        };
+        env.0.insert("LARP_SHADER_REPLACE".into(), wine_shaders);
         Ok(Self { env, install, game })
     }
     pub(crate) fn command(&self, kind: Kind) -> Command {

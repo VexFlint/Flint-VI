@@ -125,11 +125,8 @@ pub(super) fn release(source: Source, tag: Option<&str>) -> Result<UpdateInfo> {
 
 pub(super) fn rollback(tag: &str) -> Result<UpdateInfo> {
     rollback_version(tag)?;
-    release(Source::GitHub, Some(tag)).or_else(|github| {
-        release(Source::Mirror, Some(tag)).map_err(|mirror| {
-            anyhow!("Could not verify {tag}. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    release(Source::GitHub, Some(tag))
+        .map_err(|github| anyhow!("Could not verify {tag} on GitHub: {github:#}"))
 }
 
 fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
@@ -147,17 +144,13 @@ fn eligible(source: Source, releases: Vec<GitHubRelease>) -> Vec<UpdateInfo> {
 fn list(source: Source) -> Result<Vec<UpdateInfo>> {
     let suffix = match source {
         Source::GitHub => "?per_page=100",
-        Source::Mirror => "?limit=100",
     };
     Ok(eligible(source, fetch(source, suffix)?))
 }
 
 pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
-    list(Source::GitHub).or_else(|github| {
-        list(Source::Mirror).map_err(|mirror| {
-            anyhow!("Could not list releases. GitHub: {github:#}. Mirror: {mirror:#}")
-        })
-    })
+    list(Source::GitHub)
+        .map_err(|github| anyhow!("Could not list releases on GitHub: {github:#}"))
 }
 
 // The checksum authenticates the ZIP against the release metadata. Check the
@@ -265,7 +258,7 @@ mod tests {
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
         let mut input: Vec<_> = [
-            "v0.4.15", "v0.5.0", "v0.4.15", "v0.4.10", "v0.5.1", "v0.5.2", "v0.5.3", "v0.5.4",
+            "v0.4.15", "v0.4.16", "v0.4.15", "v0.4.10", "v0.4.17", "v0.4.18", "v0.4.19", "v0.4.20",
         ]
         .map(|tag| fixture(source, tag))
         .into();
@@ -278,25 +271,24 @@ mod tests {
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
-            ["0.5.0", "0.4.15"]
+            ["0.4.16", "0.4.15"]
         );
     }
 
     #[test]
-    fn mirror_must_match_requested_tag_and_all_urls() {
-        let mirror = Source::Mirror;
-        let tag = "v0.5.0";
-        assert!(info(mirror, fixture(mirror, tag), Some(tag)).is_ok());
-        assert!(info(mirror, fixture(mirror, tag), Some("v0.5.1")).is_err());
-        let mut bad = fixture(mirror, tag);
-        bad.assets[1].browser_download_url = fixture(Source::GitHub, tag)
-            .assets
-            .remove(1)
-            .browser_download_url;
-        assert!(info(mirror, bad, Some(tag)).is_err());
-        let mut dup = fixture(mirror, tag);
-        dup.assets.push(fixture(mirror, tag).assets.remove(0));
-        assert!(info(mirror, dup, Some(tag)).is_err());
+    fn github_must_match_requested_tag_and_all_urls() {
+        let source = Source::GitHub;
+        let tag = "v0.4.15";
+        assert!(info(source, fixture(source, tag), Some(tag)).is_ok());
+        assert!(info(source, fixture(source, tag), Some("v0.4.16")).is_err());
+        let mut bad = fixture(source, tag);
+        bad.assets[1].browser_download_url =
+            "https://evil.example.com/VexFlint/Flint-VI/releases/download/v0.4.15/SHA256SUMS.txt"
+                .into();
+        assert!(info(source, bad, Some(tag)).is_err());
+        let mut dup = fixture(source, tag);
+        dup.assets.push(fixture(source, tag).assets.remove(0));
+        assert!(info(source, dup, Some(tag)).is_err());
     }
 
     #[test]
@@ -306,13 +298,13 @@ mod tests {
         for c in "VS_VERSION_INFO\0\0".encode_utf16() {
             exe.extend(c.to_le_bytes());
         }
-        for word in [0xfeef04bdu32, 0x10000, 5, 0, 5, 0] {
+        for word in [0xfeef04bdu32, 0x10000, 4, 15 << 16, 4, 15 << 16] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.5.0", core, &exe).unwrap();
-        assert!(verify_pair("v0.5.1", core, &exe).is_err());
+        verify_pair("v0.4.15", core, &exe).unwrap();
+        assert!(verify_pair("v0.4.16", core, &exe).is_err());
         exe[20] = b'f';
-        assert!(verify_pair("v0.5.0", core, &exe).is_err());
+        assert!(verify_pair("v0.4.15", core, &exe).is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
     }
 
@@ -321,7 +313,7 @@ mod tests {
         for nullable in [false, true] {
             let mut json = serde_json::json!({
                 "tag_name":"v0.5.0", "draft":false, "prerelease":false,
-                "html_url":"https://github.com/skuza-oss/vodka/releases/tag/v0.5.0"
+                "html_url":"https://github.com/VexFlint/Flint-VI/releases/tag/v0.5.0"
             });
             if nullable {
                 json["name"] = serde_json::Value::Null;
@@ -336,17 +328,16 @@ mod tests {
     }
 
     #[test]
-    #[ignore = "Live read-only request to both release hosts"]
-    fn official_history_and_mirror_tags_are_usable() {
-        for source in [Source::GitHub, Source::Mirror] {
-            let history = list(source).unwrap();
-            let first = history.first().expect("no eligible versions");
-            let tag = format!("v{}", first.latest_version);
-            let exact = release(source, Some(&tag)).unwrap();
-            assert_eq!(first.asset_url, exact.asset_url);
-            assert_eq!(first.checksums_url, exact.checksums_url);
-            assert_eq!(first.asset_size, exact.asset_size);
-            println!("{source:?}: {} releases through {tag}", history.len());
-        }
+    #[ignore = "Live read-only request to GitHub release host"]
+    fn official_history_tags_are_usable() {
+        let source = Source::GitHub;
+        let history = list(source).unwrap();
+        let first = history.first().expect("no eligible versions");
+        let tag = format!("v{}", first.latest_version);
+        let exact = release(source, Some(&tag)).unwrap();
+        assert_eq!(first.asset_url, exact.asset_url);
+        assert_eq!(first.checksums_url, exact.checksums_url);
+        assert_eq!(first.asset_size, exact.asset_size);
+        println!("{source:?}: {} releases through {tag}", history.len());
     }
 }

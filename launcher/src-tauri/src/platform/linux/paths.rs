@@ -239,41 +239,45 @@ impl Install {
                 file.display()
             );
         }
-        ensure!(
-            dev || root.join("vodka.exe").is_file(),
-            "Extract the complete Linux package beside the launcher"
-        );
-        let mut install = Self {
-            scripts,
-            core: PathBuf::new(),
-            shaders: PathBuf::new(),
+        let mut core_candidates = vec![
+            root.join("bin").join("flint-vi.exe"),
+            root.join("flint-vi.exe"),
+        ];
+        if dev {
+            core_candidates.push(root.join("target/x86_64-pc-windows-msvc/release/flint-vi.exe"));
+        }
+        core_candidates.extend([
+            root.join("bin").join("vodka.exe"),
+            root.join("vodka.exe"),
+            root.join("bin").join("larp.exe"),
+            root.join("larp.exe"),
+        ]);
+        let core = core_candidates
+            .into_iter()
+            .find(|file| file.is_file() && file.canonicalize().ok().as_ref() == Some(file))
+            .context("Extract the complete Linux package (including bin/flint-vi.exe) beside the launcher")?;
+        let shaders = if !pack.as_os_str().is_empty() {
+            env.expand(pack)?
+        } else if let Some(env_pack) = env.path("LARP_SHADER_REPLACE") {
+            env.expand(&env_pack)?
+        } else {
+            let mut shader_candidates = vec![
+                root.join("bin").join("shader-replace"),
+                root.join("shader-replace"),
+            ];
+            if dev {
+                shader_candidates.push(root.join("target").join("shader-replace"));
+            }
+            shader_candidates
+                .into_iter()
+                .find(|dir| dir.is_dir() && dir.canonicalize().ok().as_ref() == Some(dir))
+                .unwrap_or_else(|| root.join("bin").join("shader-replace"))
         };
-        let mut cmd = install.script(env, "setup.sh");
-        if !pack.as_os_str().is_empty() {
-            cmd.env("LARP_SHADER_REPLACE", env.expand(pack)?);
-        }
-        let output = cmd.arg("--print-layout").output()?;
-        ensure!(
-            output.status.success(),
-            "{}",
-            String::from_utf8_lossy(&output.stderr)
-        );
-        let mut paths = std::str::from_utf8(&output.stdout)?.split_terminator('\0');
-        install.core = env.expand(Path::new(paths.next().context("Missing runtime path")?))?;
-        install.shaders = env.expand(Path::new(paths.next().context("Missing shader path")?))?;
-        ensure!(
-            paths.next().is_none()
-                && install.core.canonicalize()? == install.core
-                && (dev || install.core == root.join("vodka.exe")),
-            "The runtime is outside this installation"
-        );
-        if !dev && pack.as_os_str().is_empty() && env.value("LARP_SHADER_REPLACE").is_none() {
-            ensure!(
-                install.shaders == root.join("shader-replace"),
-                "The bundled shader directory escapes this installation"
-            );
-        }
-        Ok(install)
+        Ok(Self {
+            scripts,
+            core,
+            shaders,
+        })
     }
     pub(super) fn script(&self, env: &Environment, name: &str) -> Command {
         let mut cmd = Command::new("/bin/bash");

@@ -48,14 +48,13 @@ pub(crate) fn host_facts(
     mut f: super::Capabilities,
 ) -> super::Capabilities {
     f.update_mode = "manual";
-    f.archive = "vodka-linux-x86_64.tar.gz";
+    f.archive = "Flint-VI-linux-proton.zip";
     f.profile = false;
     f.agility = false;
     f.actions = vec![
         "play",
         "shaders",
         "checkSetup",
-        "installCompiler",
         "releases",
     ];
     f.required_checks = vec!["gamefiles", "shaders", "setup"];

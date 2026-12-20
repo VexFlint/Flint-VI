@@ -515,7 +515,8 @@ fn check_runner_names(path: &Path, resolved: Option<&Path>) -> Result<()> {
                 "Check the Flint core in Settings → Launcher → Folders."
             );
             ensure!(
-                !name.eq_ignore_ascii_case("vodka-launcher.exe")
+                !name.eq_ignore_ascii_case("flint-launcher.exe")
+                    && !name.eq_ignore_ascii_case("vodka-launcher.exe")
                     && !name.eq_ignore_ascii_case("larp-launcher.exe"),
                 LAUNCHER
             );
@@ -602,19 +603,26 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
     if is_legacy_name
         && let Some(parent) = paths.larp_exe.parent()
     {
-        let sibling = parent.join("vodka.exe");
-        if replacement(&sibling) {
-            paths.larp_exe = sibling;
-            return true;
+        for sibling in [parent.join("flint-vi.exe"), parent.join("vodka.exe")] {
+            if replacement(&sibling) {
+                paths.larp_exe = sibling;
+                return true;
+            }
         }
     }
     if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
         && let Some(dir) = beside
     {
-        let beside_vodka = dir.join("vodka.exe");
-        if replacement(&beside_vodka) {
-            paths.larp_exe = beside_vodka;
-            return true;
+        for candidate in [
+            dir.join("bin").join("flint-vi.exe"),
+            dir.join("flint-vi.exe"),
+            dir.join("vodka.exe"),
+            dir.join("bin").join("vodka.exe"),
+        ] {
+            if replacement(&candidate) {
+                paths.larp_exe = candidate;
+                return true;
+            }
         }
     }
     false

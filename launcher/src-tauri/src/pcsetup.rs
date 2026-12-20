@@ -138,7 +138,20 @@ pub(crate) fn core_mismatch(selected: &Path) -> Option<CoreMismatch> {
         return None;
     }
     let launcher = std::env::current_exe().ok()?;
-    compare_cores(selected, &launcher.with_file_name("vodka.exe"), env!("VODKA_BUILD_ID"))
+    let bundled = launcher
+        .parent()
+        .into_iter()
+        .flat_map(|dir| {
+            [
+                dir.join("bin").join("flint-vi.exe"),
+                dir.join("flint-vi.exe"),
+                dir.join("vodka.exe"),
+                dir.join("bin").join("vodka.exe"),
+            ]
+        })
+        .find(|p| p.is_file())
+        .unwrap_or_else(|| launcher.with_file_name("flint-vi.exe"));
+    compare_cores(selected, &bundled, env!("VODKA_BUILD_ID"))
 }
 
 fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) -> Option<CoreMismatch> {
