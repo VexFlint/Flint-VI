@@ -78,7 +78,8 @@ Steps, in order (each one has its check):
 - [x] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default (`ray_regeneration` in
       `settings.ini`, F10 Experimental, launcher Graphics → Experimental). Checked: Wine `settings::` and `rr::`, launcher
       Rust 389 OK, launcher JS `pnpm test` 327 OK, `pnpm build` and Linux `flint-launcher` release build OK. On Linux the
-      AMD GPU label is `cardN PCI 1002:XXXX`, so RDNA 4 is also read from PCI IDs 7550/7551/7590 (`a178eac0`). Seen live
+      AMD GPU label is `cardN PCI 1002:XXXX`, so RDNA 4 is also read from PCI IDs 7550/7551/7590 (`a178eac0`), and
+      from the libdrm model name (`RX 9xxx`, `AI PRO R9xxx`) that PR #40 shows instead (`5f57d893`). Seen live
       (2026-12-20): launcher shows it and saves `ray_regeneration = on`, F10 shows it on. **Not tested:** switching it
       off live in F10, other languages than pt-BR/English.
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
