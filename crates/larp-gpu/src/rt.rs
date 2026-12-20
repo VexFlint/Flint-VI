@@ -229,8 +229,8 @@ static OFF_SLOTS: Mutex<BTreeSet<u64>> = Mutex::new(BTreeSet::new());
 /// and the launcher's System page read it from [`STATUS_FILE`]).
 static WHY_OFF: Mutex<Option<String>> = Mutex::new(None);
 
-/// A file in `LARP_DATA_DIR` that says whether host ray tracing is on: the first line is `on`
-/// or `off`, the second (when off) the reason in a sentence.
+/// A file in `LARP_DATA_DIR` that says whether host ray tracing is on: the first line is `on`,
+/// `off` (a failure, the second line says why) or `disabled` (switched off on purpose).
 pub const STATUS_FILE: &str = "ray-tracing.txt";
 
 fn why_off(reason: impl Into<String>) {
@@ -243,7 +243,8 @@ fn status_text(on: bool, reason: Option<&str>) -> String {
     match (on, reason) {
         (true, _) => "on\n".to_string(),
         (false, Some(reason)) => format!("off\n{}\n", reason.lines().next().unwrap_or_default().trim()),
-        (false, None) => "off\nHost ray tracing is off.\n".to_string(),
+        // Off on purpose (LARP_RT=off): not a failure, so not `off`, which the launcher flags.
+        (false, None) => "disabled\nHost ray tracing is switched off on purpose (LARP_RT=off).\n".to_string(),
     }
 }
 
@@ -267,6 +268,9 @@ fn ready() -> Option<&'static Ready> {
     READY
         .get_or_init(|| {
             let r = make_ready();
+            if r.is_none() {
+                why_off("Host ray tracing could not start (the reason is in play.log).");
+            }
             write_status(r.is_some() && !off());
             if r.is_none() {
                 tracing::warn!(
@@ -8859,7 +8863,8 @@ mod pass_compile_tests {
         assert_eq!(status_text(true, Some("ignored")), "on\n");
         let off = status_text(false, Some("A ray tracing shader (copy) does not compile.\nsecond line"));
         assert_eq!(off, "off\nA ray tracing shader (copy) does not compile.\n");
-        assert!(status_text(false, None).starts_with("off\n"));
+        // Off on purpose is not a failure: the launcher only flags a first line of `off`.
+        assert!(status_text(false, None).starts_with("disabled\n"));
     }
 
     #[test]
