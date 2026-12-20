@@ -20,7 +20,8 @@ Details in item 2b below, kept for the record.
 
 ### 2. AMD Ray Regeneration (FSR Redstone denoiser)
 
-Status: **planned for v0.5.2.** Research is done; the steps below are the plan.
+Status: **v0.5.2 ships reflections only (step 3A) behind the "Ray Regeneration (AMD)" option.** GI and distant
+shadows (step 4) move to v0.5.3. Image quality of the A/B was not judged; turning the option off live was not tested.
 
 What is already known:
 
@@ -63,22 +64,33 @@ Steps, in order (each one has its check):
       shadows in `afeea48bbb9913ad` (`T1[10]` `R16_UINT` `57`, `1280x720`, `uav=true`, with `T1[7]` `R32F` and
       `T1[9]` `RG16F` at `2560x1440`). Direct AMD runtime log of `OMSetRenderTargets` G-buffer match (`gbuffer::active`)
       was still gated on `rr::ready()` and will be enabled in Step 3.
-- [ ] Gate `LARP_FSR_RR=1` inside the game (Step 3A reflections: codigo pronto, aguardando A/B):
+- [x] Gate `LARP_FSR_RR=1` inside the game (Step 3A reflections):
       `gbuffer::active()` enabled under `LARP_FSR_RR=1`; `crates/larp-gpu/src/rr/fsr.rs` intercepts
       `63381c3250b287fa` / `ff6fdf23ce0b9048` once per `(frame, T1[8])` before title bind (`draw.rs`), runs
       `prepare` (`cs_5_1`) -> `ffxDispatch(INDIRECT_SPECULAR)` at `T1[8].GetDesc()` size -> `compose` (`cs_5_1`)
       in-place into `T1[8]` (keeping `SpatialFilter*` + title history intact in mode 3A, silent fallback on
       missing inputs/non-RDNA4/missing DLL, 5s coverage log). Checked: `cargo xwin check --workspace`, `clippy`
-      clean on touched files, Wine `rr::` (`33/33`, 1 ignored) and `draw::` (`125/125`, 2 ignored); not yet
-      tested live on GPU / in-game A/B.
-- [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested (código pronto:
-      `ray_regeneration` em `settings.ini`, menu F10 e UI do launcher; testado em Wine `settings::` 125 OK / `rr::` 34 OK,
-      Rust do launcher 389 OK e `advice-orphans`/`ui`/`mods`/`frameMetrics`/`shaderStats` 29 OK; build release de
-      `flint-launcher` e testes JS com `typescript` aguardam `pnpm install && pnpm build` / CI).
+      clean on touched files, Wine `rr::` (`33/33`, 1 ignored) and `draw::` (`125/125`, 2 ignored). Live on RX 9070 XT
+      (2026-12-20, GE-Proton11-17): runtime 1.2.1 loaded, context at `1280x720`, denoiser applied on 1,712 of 1,713
+      and later 1,929 of 1,929 candidate frames, no fallback, no error. Image quality **not judged** (camera and FSR
+      differed between shots); cost estimate ~1-2 real FPS from a few screenshots, not a measurement.
+- [ ] Step 4 (GI and distant shadows): **moved to v0.5.3.**
+- [x] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default (`ray_regeneration` in
+      `settings.ini`, F10 Experimental, launcher Graphics → Experimental). Checked: Wine `settings::` and `rr::`, launcher
+      Rust 389 OK, launcher JS `pnpm test` 327 OK, `pnpm build` and Linux `flint-launcher` release build OK. On Linux the
+      AMD GPU label is `cardN PCI 1002:XXXX`, so RDNA 4 is also read from PCI IDs 7550/7551/7590 (`a178eac0`). Seen live
+      (2026-12-20): launcher shows it and saves `ray_regeneration = on`, F10 shows it on. **Not tested:** switching it
+      off live in F10, other languages than pt-BR/English.
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
-      in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits.
-- [ ] Licence: the denoiser DLL is in the SDK's binary-only list; confirm the heading it sits under in
-      `docs/license.md` of the SDK before shipping it in a zip.
+      in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits. **Not done for v0.5.2** (only single screenshots
+      with different camera/FSR).
+- [x] Licence: in the SDK's `docs/license.md` (commit `7539ae8b`, the one `get-runtimes.ps1` pins), the denoiser DLL
+      is listed (line 627) under **"These source files … are subject to the following license:"**, the MIT-style
+      block, next to the loader, upscaler and frame generation DLLs we already fetch. Redistribution is allowed with
+      the copyright and permission notice. It is still **not** in the repo and **not** fetched by setup yet: the
+      player supplies it in `bin/fsr` (`LARP_FSR_PATH`). Without it the option falls back silently.
+- [ ] Fetch `amd_fidelityfx_denoiser_dx12.dll` with a pinned SHA-256 in `scripts/get-runtimes.ps1` and
+      `linux/setup.sh`, like the other FSR DLLs, so release players get it.
 
 ### 2b. Frame generation must start on "Inherit" (details)
 
