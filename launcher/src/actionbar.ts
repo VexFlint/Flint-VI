@@ -82,7 +82,7 @@ function updateTopbarLiveChip(): void {
   status.hidden = false
   status.title = detail || title
   el('rail-status-text')!.textContent = title
-  el('rail-status-detail')!.textContent = detail.replace(/\d+×\d+/g, size => '⁦' + size + '⁩')
+  el('rail-status-detail')!.textContent = detail.replace(/\d+×\d+/g, size => '\u2066' + size + '\u2069')
 }
 
 let focusAfterStart = false
