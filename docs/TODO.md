@@ -48,9 +48,21 @@ Steps, in order (each one has its check):
       140 DXBC shaders (`Pipeline cache marked dirty. Flush is scheduled.`) with 0 shader compile errors
       (known warning `vkd3d_supports_minimum_coopmat_caps: 8-bit Accumulator type not exposed, but assuming
       it works anyway` appeared). Output pixel values were not read back; in-game signals not tested.
-- [ ] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
+- [x] Map the title's RT signals: GPU capture of one frame (RenderDoc or the layer's own dump) with a fixed save.
       Answer: which buffer is each signal, format, resolution, and whether they exist separately before the
-      title sums them. No feature code before this is answered.
+      title sums them. No feature code before this is answered. Tested on `feat/v0.5.2-redstone` (`305a9c6b`,
+      2026-12-20, `RX 9070 XT` / `GE-Proton11-17`, `LARP_FSR_RR=1` read-only `map-only` log on a fixed interior save
+      with wet wood floor and glass door, RT on, `2560x1440` -> `3840x2160`, `maponly-play.log` frames `2235-2237`):
+      all three signals exist separately before the deferred sum — opaque reflections in `63381c3250b287fa` /
+      `ff6fdf23ce0b9048` (`T1[8]` noisy radiance `R11G11B10_FLOAT` `26`, `T1[2]` hit dist `R16G16_FLOAT` `34`,
+      `T1[7]` linear depth `R32_FLOAT` `41`, `T1[4]` ray word `R32_UINT` `42`, all `1280x720` with `uav=true`,
+      `T0[66]` MV `R16G16_FLOAT` `2560x1440`, `T1[1]`/`T1[11]` projection & view CBVs -> `T1[9..10]` `2560x1440` ->
+      `71883e40620a567a`, plus alpha reflections in `34992f2b65a789a5` `T1[14]` `1280x720`); diffuse GI in
+      `2dc364df5d3278b8` / `940c2635dc1312f4` -> `34fb51b8a0312e82` (`T1[15]` `RGB9E5` in `R32_UINT` `tf=42` /
+      placed SRV `vf=67`, `2560x1440`, `uav=true`, separate from specular `T1[11]` and translucent `T1[3]`); distant
+      shadows in `afeea48bbb9913ad` (`T1[10]` `R16_UINT` `57`, `1280x720`, `uav=true`, with `T1[7]` `R32F` and
+      `T1[9]` `RG16F` at `2560x1440`). Direct AMD runtime log of `OMSetRenderTargets` G-buffer match (`gbuffer::active`)
+      was still gated on `rr::ready()` and will be enabled in Step 3.
 - [ ] Gate `LARP_FSR_RR=1` inside the game: run the denoiser on the mapped signals, skip the title's own
       denoise pass, feed the result to the FSR upscaler afterwards (Ray Regeneration does no TAA).
 - [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested.
