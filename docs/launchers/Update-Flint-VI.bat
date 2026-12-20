@@ -67,12 +67,24 @@ powershell -NoProfile -ExecutionPolicy Bypass -Command ^
   "  }; " ^
   "  if (-not (Test-Path (Join-Path $pkgRoot 'bin\\flint-vi.exe'))) { throw 'Extracted archive is missing bin\\flint-vi.exe' }; " ^
   "  Write-Host 'Applying update (preserving data\\, cache\\, logs\\, game-dir.txt, and user configs)...'; " ^
-  "  foreach ($dir in @('bin', 'docs')) { " ^
+  "  $keep = Join-Path $root '.runtimes-keep'; " ^
+  "  if (Test-Path $keep) { Remove-Item -Recurse -Force $keep }; " ^
+  "  foreach ($n in @('D3D12', 'dlss', 'dlss-int8', 'dlss-nr-compat', 'streamline', 'mfg')) { " ^
+  "    $p = Join-Path $root ('bin\\' + $n); " ^
+  "    if ((Test-Path $p) -and -not (Test-Path (Join-Path $pkgRoot ('bin\\' + $n)))) { " ^
+  "      New-Item -ItemType Directory -Force -Path $keep | Out-Null; Move-Item -LiteralPath $p -Destination (Join-Path $keep $n) " ^
+  "    } " ^
+  "  }; " ^
+  "  foreach ($dir in @('bin', 'docs', 'licenses', 'scripts')) { " ^
   "    $src = Join-Path $pkgRoot $dir; $dst = Join-Path $root $dir; " ^
   "    if (Test-Path $src) { " ^
   "      if (Test-Path $dst) { Remove-Item -Recurse -Force $dst }; " ^
   "      Copy-Item -Recurse -Force $src $dst " ^
   "    } " ^
+  "  }; " ^
+  "  if (Test-Path $keep) { " ^
+  "    foreach ($n in Get-ChildItem -LiteralPath $keep -Directory) { Move-Item -LiteralPath $n.FullName -Destination (Join-Path (Join-Path $root 'bin') $n.Name) }; " ^
+  "    Remove-Item -Recurse -Force $keep " ^
   "  }; " ^
   "  Get-ChildItem -LiteralPath $pkgRoot -File | Where-Object { $_.Name -ne 'game-dir.txt' } | ForEach-Object { " ^
   "    $name = $_.Name; if ($name -eq 'Update-Flint-VI.bat') { $name = 'Update-Flint-VI.bat.new' }; " ^

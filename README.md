@@ -6,7 +6,7 @@
 **Flint-VI** is a fork of [larpcity/larp](https://github.com/larpcity/larp), an open-source compatibility layer that runs an Xbox Series title from files the user supplies. It is built and tested on an AMD Radeon RX 9070 XT, both on **Windows** (native D3D12) and on **Linux** (Proton / vkd3d-proton, RADV). The same `flint-vi.exe` runs on both.
 
 > [!IMPORTANT]
-> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries (the Windows release zip adds only the publishers' own redistributable runtimes, listed below). You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
+> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries (the Windows release zip adds only the publishers' own unmodified AMD FSR, Intel XeSS and SDL3 binaries, with their licences, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); NVIDIA and Microsoft files are downloaded from their publishers on your say-so). You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
 ## Download
 
@@ -47,19 +47,23 @@ What the Windows package holds:
 
 | Path | What it is |
 |---|---|
-| `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
+| `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, offers the optional downloads, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
+| `Get-Optional-Runtimes.bat` | Shows what is not in the zip (NVIDIA DLSS + Streamline, Microsoft DirectX 12 Agility SDK), where it comes from and its licence, and downloads it only if you answer Y (pinned SHA-256, nothing is run). Asked once by `Play-Flint-VI.bat`; run it again any time |
 | `Play-Flint-VI.bat` | Starts the game in **Normal** mode; writes a log to `logs\` |
 | `Play-Flint-VI-Light.bat` | Starts the game in **Light** mode (Series S + 1080p + editable F10 light defaults) |
 | `Play-Flint-VI-4GB.bat` | Starts the game in **4 GB** mode (Series S + 720p + `LARP_CARD_HEAP_MB=32`) |
 | `Update-Flint-VI.bat` | Downloads and verifies the latest release in place while preserving saves, cache, and `game-dir.txt` |
 | `bin\flint-vi.exe` | Flint-VI itself |
 | `bin\shader-replace\` | Compiled replacement shaders |
-| `bin\D3D12\` | Microsoft DirectX 12 Agility SDK 1.620.2 (unmodified, signed) |
 | `bin\fsr\` | AMD FidelityFX SDK 2.4.0 / FSR 4 (unmodified, signed) |
-| `bin\dlss\` | NVIDIA DLSS 310.9.16, upscaler and frame generation (unmodified, signed) |
-| `bin\msvcp140.dll`, `bin\vcruntime140*.dll` | Microsoft Visual C++ runtime |
+| `bin\xess\` | Intel XeSS SDK 3.0.2 (unmodified, signed) |
+| `bin\SDL3.dll` | SDL3 3.4.20 (zlib licence, unmodified) |
+| `licenses\`, `THIRD-PARTY-NOTICES.md` | Licence texts and notices for everything above, and the terms that apply to the third-party binaries |
+| `bin\D3D12\`, `bin\dlss\`, `bin\streamline\` | **Not in the zip.** Optional downloads from Microsoft and NVIDIA via `Get-Optional-Runtimes.bat` (see the licence review in `docs/development/runtime-licence-review.md`) |
 
-`cache\`, `data\` (settings and saves) and `logs\` are created next to the launchers on the first start. The release workflow fetches each runtime from its publisher and checks it by SHA-256 and Authenticode; the repository itself holds none of them.
+The Microsoft Visual C++ runtime is not in the zip either: install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) from Microsoft (the installer tells you if it is missing).
+
+`cache\`, `data\` (settings and saves) and `logs\` are created next to the launchers on the first start. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository itself holds none of them. This is a maintainer's reading of the licences, not legal advice.
 
 ### In game
 
@@ -146,15 +150,15 @@ To run it where it was built, give it each runtime piece:
 | Runtime piece | Where `flint-vi.exe` looks |
 |---|---|
 | Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside the exe, else `target\shader-replace` |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (from the package's `bin\D3D12\`, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
+| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (optional download into `bin\D3D12\` by `Get-Optional-Runtimes.bat`, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
 | FSR | `LARP_FSR_PATH`, else `fsr\` beside the exe |
-| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (from the package's `bin\dlss\`) |
-| Streamline (DLSS frame generation, Reflex) | `streamline\` beside the exe (from the package's `bin\streamline\`) |
+| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (optional download into `bin\dlss\` by `Get-Optional-Runtimes.bat`) |
+| Streamline (DLSS frame generation, Reflex) | `streamline\` beside the exe (optional download into `bin\streamline\` by `Get-Optional-Runtimes.bat`) |
 | XeSS | `LARP_XESS_PATH`, else `xess\` beside the exe (from the package's `bin\xess\`) |
 | SDL3 (optional: Switch Pro, 8BitDo, generic pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside the exe (from the package's `bin\`) |
-| DLSS INT8, MFG Unlocker, Frame Warp, Neural Rendering | not redistributable: `scripts\get-runtimes.ps1 -Destination bin -Components All` downloads them from their publishers with pinned SHA-256 (Neural Rendering only when named: `DLSSNR` or `DLSSNRCOMPAT`) |
+| DLSS INT8, MFG Unlocker, Frame Warp, Neural Rendering | never in the zip: `scripts\get-runtimes.ps1 -Destination bin -Components All` downloads them from their publishers with pinned SHA-256 (Neural Rendering only when named: `DLSSNR` or `DLSSNRCOMPAT`) |
 
-`flint-vi.exe` links the Visual C++ runtime dynamically, so a PC without the package's `bin\*.dll` needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
+`flint-vi.exe` links the Visual C++ runtime dynamically, so a PC needs the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe).
 
 ```powershell
 & .\target\release\flint-vi.exe run "C:\path\to\game_scarlett_master.exe" --execute

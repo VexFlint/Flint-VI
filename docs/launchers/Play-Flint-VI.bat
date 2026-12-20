@@ -41,13 +41,27 @@ if not exist "%LARP_GAME_EXE%" (
     exit /b 1
 )
 
+rem First start only: some runtimes are not in the zip (licences). Offer the
+rem download once. The answer is remembered in runtimes-asked.txt at the package
+rem root (not in bin\, which Update-Flint-VI.bat replaces). Nothing downloads
+rem unless the player says yes in Get-Optional-Runtimes.bat.
+if exist "%LARP_ROOT%\runtimes-asked.txt" goto :larp_runtimes_done
+if not exist "%LARP_ROOT%\Get-Optional-Runtimes.bat" goto :larp_runtimes_done
+if exist "%LARP_ROOT%\bin\D3D12\D3D12Core.dll" if exist "%LARP_ROOT%\bin\dlss\nvngx_dlss.dll" goto :larp_runtimes_done
+echo Some optional files are not in the Flint-VI zip (NVIDIA DLSS, Microsoft DirectX 12 Agility SDK).
+echo You can download them from their publishers now. This question is asked once.
+echo.
+call "%LARP_ROOT%\Get-Optional-Runtimes.bat" nopause
+:larp_runtimes_done
+
 if not exist "%LARP_ROOT%\cache" mkdir "%LARP_ROOT%\cache"
 if not exist "%LARP_ROOT%\data" mkdir "%LARP_ROOT%\data"
 if not exist "%LARP_ROOT%\logs" mkdir "%LARP_ROOT%\logs"
 
 rem Input, console and upscaler are left to larp (auto input; F10 menu and
 rem settings.ini decide the rest). FSR and the D3D12 runtime are found in
-rem bin\fsr and bin\D3D12 beside flint-vi.exe when they are there.
+rem bin\fsr and bin\D3D12 beside flint-vi.exe when they are there (the D3D12
+rem runtime is an optional download, see Get-Optional-Runtimes.bat).
 set "LARP_CACHE_DIR=%LARP_ROOT%\cache"
 set "LARP_DATA_DIR=%LARP_ROOT%\data"
 set "LARP_SHADER_REPLACE=%LARP_ROOT%\bin\shader-replace"

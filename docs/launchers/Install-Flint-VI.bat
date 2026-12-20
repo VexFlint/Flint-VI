@@ -42,8 +42,8 @@ if errorlevel 1 (
 echo.
 
 echo [3/4] Checking what Windows needs...
-rem The release zip ships the VC++ runtime beside flint-vi.exe; a system-wide
-rem install works too.
+rem The zip does not carry Microsoft's VC++ runtime (its licence is not ours to
+rem hand out): it must be installed on Windows, from Microsoft.
 set "FALTA=0"
 if not exist "%LARP_ROOT%\bin\vcruntime140_1.dll" if not exist "%SystemRoot%\System32\vcruntime140_1.dll" set "FALTA=1"
 if not exist "%LARP_ROOT%\bin\msvcp140.dll" if not exist "%SystemRoot%\System32\msvcp140.dll" set "FALTA=1"
@@ -59,8 +59,7 @@ if "%FALTA%"=="1" (
 if exist "%LARP_ROOT%\bin\D3D12\D3D12Core.dll" (
     echo   OK: bin\D3D12 ^(DirectX 12 Agility SDK^).
 ) else (
-    echo   WARNING: bin\D3D12\D3D12Core.dll is not here. The game uses Windows' own
-    echo   DirectX, and some images may come out wrong.
+    echo   NOT INSTALLED: bin\D3D12 ^(Microsoft DirectX 12 Agility SDK, optional download^).
 )
 if exist "%LARP_ROOT%\bin\fsr\amd_fidelityfx_loader_dx12.dll" (
     echo   OK: bin\fsr ^(AMD FSR^).
@@ -69,7 +68,17 @@ if exist "%LARP_ROOT%\bin\fsr\amd_fidelityfx_loader_dx12.dll" (
 )
 if exist "%LARP_ROOT%\bin\dlss\nvngx_dlss.dll" (
     echo   OK: bin\dlss ^(NVIDIA DLSS, used on GeForce RTX cards^).
+) else (
+    echo   NOT INSTALLED: bin\dlss ^(NVIDIA DLSS, optional download for GeForce RTX cards^).
 )
+echo.
+echo   Some files are not in the zip because of their licences: NVIDIA DLSS and
+echo   Streamline, and the Microsoft DirectX 12 Agility SDK. They download from the
+echo   publishers, only if you say yes, and are checked before use.
+choice /c YN /m "Look at the optional downloads now"
+if errorlevel 2 goto :larp_no_runtimes
+call "%LARP_ROOT%\Get-Optional-Runtimes.bat" nopause
+:larp_no_runtimes
 echo.
 
 echo [4/4] Creating the "Flint-VI" desktop shortcut...
