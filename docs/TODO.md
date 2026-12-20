@@ -111,3 +111,18 @@ To do:
 - [ ] Mark 4 GB cards as experimental in the README and the launcher.
 - [ ] Still to test there: loading a save made on v0.5.0, autosave, phone screen blank, Jason's room,
       light and shadow flicker.
+
+### 7. Dual-VRAM pieces not in v0.5 (evaluate later)
+
+Almost all of the dual-VRAM stack (closed PRs #26 to #34, built on v0.4.5.1) is already in v0.5, because vodka
+v0.8.1 shipped the same features with its own code. Two pieces are not:
+
+- [ ] Wave 2B, `LARP_KEEP_SRV_LAYOUT` (opt-in; keeps the title's SHADER_RESOURCE layout on the host so RDNA 4 keeps
+      DCC/HTILE). Branch `feat/wave2b-keep-srv-layout`, commits `11b51bb7`, `a724d86a`, `0d861c5d`. Deferred on
+      purpose on 2026-12-19. Check before porting: A/B on the RX 9070 XT (FPS, frametime, no visual regressions).
+- [ ] Wave 2A, TLAS lifecycle in `rt.rs` (defer the heap-slot swap, keep the previous build alive: `SwapShown`,
+      `prev_holds`, `prev_span`, plus AMD-safe UAV barriers). Branch `feat/wave2a-rt-and-heap-direct`, commit
+      `6dd6efd0`. v0.5's `rt.rs` has its own scoped UAV barriers; not proven to cover the same bug. Check first:
+      whether the RT flicker or crash it fixed still happens on v0.5. Port only if it does.
+
+Code presence was checked by feature on `main` (`9ccd4ddb`); nothing here was measured in game.
