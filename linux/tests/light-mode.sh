@@ -41,7 +41,7 @@ assert_value "$normal" LARP_LIGHT_MODE ''
 assert_value "$normal" LARP_RESOLUTION ''
 assert_value "$normal" LARP_CARD_HEAP_MB ''
 assert_value "$normal" "4 GB mode" 0
-assert_value "$normal" LARP_FRAME_RATE 60
+assert_value "$normal" LARP_FRAME_RATE ''
 assert_value "$normal" "larp args" ''
 
 for flag in --light --leve; do

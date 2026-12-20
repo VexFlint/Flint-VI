@@ -327,9 +327,8 @@ if [[ -d "$SHADER_REPLACE_DIR" && -z "${LARP_SHADER_REPLACE:-}" ]]; then
   LARP_SHADER_REPLACE="$(larp_to_wine_path "$SHADER_REPLACE_DIR")"
 fi
 
-if [[ "$LIGHT" -eq 0 ]]; then
-  export LARP_FRAME_RATE="${LARP_FRAME_RATE:-60}"
-fi
+# No frame-rate pin: larp starts the cap at its highest F10 step (120), light
+# mode at 30, and settings.ini or F10 change it. Set LARP_FRAME_RATE to force one.
 # Leave LARP_PRELOAD_THREADS unset unless the user chose one so larp's
 # RAM- and UMA-aware worker cap protects 16 GB systems and handhelds (#456, #755).
 # LARP_SUBRENDER_WORKERS left unset: larp then records with 8 threads and the

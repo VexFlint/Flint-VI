@@ -599,6 +599,11 @@ pub fn load(path: PathBuf) {
                 applied.join(", ")
             );
         }
+    } else {
+        let applied = apply_defaults(&mut opts, NORMAL_DEFAULTS);
+        if !applied.is_empty() {
+            println!("defaults       {} (editable in F10): {}", applied.len(), applied.join(", "));
+        }
     }
     for o in &opts {
         ours(o.def, o.written());
@@ -634,12 +639,22 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
 /// chooses it freely in F10.
 const LIGHT_DEFAULTS: &[(&str, &str)] = &[("texture_detail", "1 level down"), ("frame_rate", "30")];
 
+/// Defaults of a normal run, for options left at `default` in `settings.ini`
+/// and not pinned by an environment variable. The frame-rate limit starts at
+/// the highest step F10 offers instead of the title's own 60 FPS, so nothing
+/// holds the game back until the player chooses a limit.
+const NORMAL_DEFAULTS: &[(&str, &str)] = &[("frame_rate", "120")];
+
 /// Fills the options that are still at the title's own value with
 /// [`LIGHT_DEFAULTS`] and returns what it set, as `key=value`. A value from
 /// `settings.ini` or from an environment variable is never replaced.
 fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
+    apply_defaults(opts, LIGHT_DEFAULTS)
+}
+
+fn apply_defaults(opts: &mut [Opt], table: &[(&str, &str)]) -> Vec<String> {
     let mut applied = Vec::new();
-    for &(key, value) in LIGHT_DEFAULTS {
+    for &(key, value) in table {
         let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
             continue;
         };
@@ -2375,6 +2390,47 @@ mod light_mode_tests {
             assert!(!def.at_launch(), "`{key}` is read from the file, not given at the launch");
             assert!(matches!(parse(def, value), Some(Some(_))), "invalid LIGHT_DEFAULTS value `{value}` for `{key}`");
         }
+    }
+
+    #[test]
+    fn normal_defaults_leave_the_frame_rate_uncapped_at_the_highest_step() {
+        let highest = SETTINGS.iter().find(|s| s.key == "frame_rate").unwrap().choices.iter().map(|c| c.value)
+            .fold(0.0, f64::max);
+        assert_eq!(highest, 120.0);
+        for &(key, value) in NORMAL_DEFAULTS {
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap_or_else(|| panic!("unknown key `{key}`"));
+            assert_eq!(def.page, Page::Picture, "`{key}`");
+            assert!(!def.at_launch(), "`{key}` is read from the file");
+            assert!(matches!(parse(def, value), Some(Some(_))), "invalid value `{value}` for `{key}`");
+        }
+        let mut opts = blank_opts();
+        let applied = apply_defaults(&mut opts, NORMAL_DEFAULTS);
+        assert_eq!(applied, vec!["frame_rate=120"]);
+        let fps = opt(&opts, "frame_rate");
+        assert_eq!(fps.written(), Some(120.0));
+        assert!(fps.env.is_none(), "an F10 row stays free");
+    }
+
+    #[test]
+    fn normal_defaults_keep_what_the_player_chose_or_pinned() {
+        let mut opts = blank_opts();
+        let fps = opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap();
+        fps.wanted = parse(fps.def, "60").unwrap();
+        fps.running = fps.wanted;
+        assert!(apply_defaults(&mut opts, NORMAL_DEFAULTS).is_empty());
+        assert_eq!(opt(&opts, "frame_rate").written(), Some(60.0));
+
+        let mut opts = blank_opts();
+        opts.iter_mut().find(|o| o.def.key == "frame_rate").unwrap().env = Some(("45".into(), 45.0));
+        assert!(apply_defaults(&mut opts, NORMAL_DEFAULTS).is_empty());
+        assert_eq!(opt(&opts, "frame_rate").written(), Some(45.0));
+    }
+
+    #[test]
+    fn light_mode_keeps_its_30_fps_and_normal_defaults_do_not_touch_it() {
+        let mut opts = blank_opts();
+        apply_light_defaults(&mut opts);
+        assert_eq!(opt(&opts, "frame_rate").written(), Some(30.0));
     }
 
     #[test]
