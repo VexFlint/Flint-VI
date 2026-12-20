@@ -1,5 +1,5 @@
 /* ============================================================================
- * VODKA Launcher Design Tokens
+ * Flint Launcher Design Tokens
  * ----------------------------------------------------------------------------
  * Edit any block below (or use the in-app Palette Studio) to re-skin the
  * entire desktop launcher. Every surface, border, ink, control, and status
@@ -23,6 +23,24 @@
  * ============================================================================ */
 
 :root,
+:root[data-theme="flint"] {
+  color-scheme: dark;
+  --bg: #0c0a12;
+  --bg-elevated: #13101d;
+  --surface: #1b1629;
+  --surface-hover: #251e38;
+  --border: #2f2647;
+  --border-strong: #52417a;
+  --fg: #f5f2fc;
+  --fg-muted: #b5a9cf;
+  --fg-subtle: #7c7096;
+  --accent: #b066ff;
+  --accent-fg: #110521;
+  --ok: #4ade80;
+  --warn: #fbbf24;
+  --danger: #f87171;
+}
+
 :root[data-theme="ember"] {
   color-scheme: dark;
   --bg: #0c0b0a;
