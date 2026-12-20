@@ -380,6 +380,13 @@ test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on',
   assert.equal(dim(rdna4).disabled, false)
   assert.equal(dim(linuxRdna4).disabled, false)
   assert.equal(dim(linuxRdna3).disabled, true)
+  // Linux with the libdrm model name instead of the PCI form (PR #40).
+  for (const gpu of ['card1 AMD Radeon RX 9070 XT', 'card1 AMD Radeon RX 9060', 'card1 AMD Radeon AI PRO R9700']) {
+    assert.equal(dim({ vendorId: 0x1002, arch: 'unknown', gpu }).disabled, false, gpu)
+  }
+  for (const gpu of ['card1 AMD Radeon RX 7900 XTX', 'card1 AMD Radeon RX 6800', 'card1 AMD Radeon 890M']) {
+    assert.equal(dim({ vendorId: 0x1002, arch: 'unknown', gpu }).disabled, true, gpu)
+  }
   assert.equal(dim(rdna3).disabled, true)
   assert.equal(dim(nvidia).disabled, true)
   assert.equal(dim(rdna3, { ray_regeneration: 'on' }).disabled, false)
