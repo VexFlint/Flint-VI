@@ -156,7 +156,7 @@ pub(super) fn default_text() -> String {
 ; console build has no menu for, and the layer's own options.
 ;
 ; `default` leaves the title's own value (the layer's, for one of the layer's options): with every key at
-; default this file changes nothing, except the frame-rate cap, which starts at 120 (30 in light mode). The menu over the game (F10) shows the same options and writes
+; default this file changes nothing, except the frame-rate cap, which starts at 120 (light mode: 30, and textures one level down). The menu over the game (F10) shows the same options and writes
 ; each change here at once, keeping these comments. An environment variable that sets the same thing
 ; (each option's comment names it) wins over this file. Unknown keys and values not listed are
 ; reported in the log and ignored.
