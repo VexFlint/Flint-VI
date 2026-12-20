@@ -63,7 +63,7 @@ own licence, which is saved beside the files.**
 
 | Component | Version | Origin | Licence |
 |---|---|---|---|
-| NVIDIA DLSS (`nvngx_dlss.dll`, `nvngx_dlssd.dll`, `nvngx_dlssg.dll`) | 310.9.16 | https://github.com/NVIDIA/DLSS | NVIDIA RTX SDKs LICENSE + RTX Supplement (`LICENSE.txt` in `bin\dlss\`) |
+| NVIDIA DLSS (`nvngx_dlss.dll`, `nvngx_dlssd.dll`) | 310.9.16 | https://github.com/NVIDIA/DLSS | NVIDIA RTX SDKs LICENSE + RTX Supplement (`LICENSE.txt` in `bin\dlss\`) |
 | NVIDIA Streamline (`sl.*.dll`, `nvngx_dlssg.dll`) | 2.14.16 | https://github.com/NVIDIA-RTX/Streamline | MIT for Streamline itself; NVIDIA RTX SDKs LICENSE for `nvngx_dlssg.dll`; NVIDIA Reflex SDK licence (files in `bin\streamline\`) |
 | Microsoft DirectX 12 Agility SDK (`D3D12Core.dll`) | 1.620.2 | https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2 | Microsoft DirectX software licence terms (`LICENSE.txt` in `bin\D3D12\`) |
 | Microsoft Visual C++ Redistributable 2015-2022 x64 | current | https://aka.ms/vs/17/release/vc_redist.x64.exe | Microsoft's own installer terms; you install it yourself |
