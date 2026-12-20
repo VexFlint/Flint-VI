@@ -526,10 +526,10 @@ pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
     entry(key).is_none_or(|e| (e.visible)(value))
 }
 
-/// Rows that only one make of GPU can use: Reflex, Frame Warp, Ray
-/// Reconstruction and Neural Rendering need an NVIDIA card (the layer refuses
-/// them elsewhere), Anti-Lag 2 needs an AMD card. Nothing is hidden while the
-/// host is not chosen yet.
+/// Rows that only one make of GPU can use: Reflex, Frame Warp (NVIDIA's
+/// Reflex 2 through NGX), Ray Reconstruction (a DLSS feature) and Neural
+/// Rendering work only on an NVIDIA card; Anti-Lag 2 needs an AMD card. Nothing
+/// is hidden while the host is not chosen yet.
 pub(super) fn make_allows(key: &str, make: Option<HostMake>) -> bool {
     let Some(make) = make else { return true };
     match key {
