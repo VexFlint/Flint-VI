@@ -349,7 +349,7 @@ fn env(s: &Setting) -> Option<(String, f64)> {
         None if var == "LARP_FRAME_RATE" => {
             tracing::warn!(
                 "settings: ignoring {var}={text}. Use an integer from 1 to 1000 FPS. \
-                 Zero does not remove the cap. To raise it above 60 FPS, set LARP_FRAME_RATE=120."
+                 Zero does not remove the cap. Example: LARP_FRAME_RATE=120."
             );
             None
         }
