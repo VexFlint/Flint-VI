@@ -915,7 +915,6 @@ export default {
   "Error": "Hata",
   "Exit": "Çıkış",
   "Experimental": "Deneysel",
-  "Experimental DLSS 5 lighting and detail, off by default. Requires native Windows, a current driver and an active upscaler. Get Runtimes under System. RTX 50 uses NVIDIA-signed dlss/nvngx_dlssnr.dll. RTX 20/30/40 uses unsigned openNR dlss-nr-compat/nvngx_dlssnr.dll, verified by SHA-256. Reduces FPS and uses more VRAM.": "Deneysel DLSS 5 aydınlatması ve ayrıntıları varsayılan olarak kapalıdır. Yerel Windows, güncel sürücü ve etkin çözünürlük yükseltme gerekir. Sistem → Bileşenler bölümünden yükleyin. RTX 50, NVIDIA imzalı dlss/nvngx_dlssnr.dll dosyasını kullanır. RTX 20/30/40, SHA-256 ile doğrulanan imzasız openNR dosyası dlss-nr-compat/nvngx_dlssnr.dll kullanır. FPS düşer ve VRAM kullanımı artar.",
   "Experimental graphics": "Deneysel grafik ayarları",
   "Extra mods folder": "Ek mod klasörü",
   "FPS cap": "FPS sınırı",
