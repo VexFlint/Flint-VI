@@ -21,7 +21,7 @@ const offerKey = (dataDir: string) => 'earlier-saves-offer:' + dataDir
 
 /**
  * The source to offer when the current folder holds no story saves yet and another install's
- * folder does (sources come newest first, and never include the current folder).
+ * folder does (the fullest one, newest as tie-break; never the current folder).
  */
 export function earlierSavesOffer(
   current: { slots: number } | undefined,
@@ -29,7 +29,13 @@ export function earlierSavesOffer(
   dataDir: string,
 ): SaveSource | undefined {
   if (!current || current.slots > 0) return undefined
-  return sources?.find(src => src.dataDir !== dataDir)
+  // Most story slots first, newest as the tie-break: a fresh game started after the move
+  // (one slot, saved last) must not hide the real progress sitting in the older folder.
+  const others = (sources ?? []).filter(src => src.dataDir !== dataDir)
+  return others.reduce<SaveSource | undefined>(
+    (best, src) => !best || src.slots > best.slots || (src.slots === best.slots && src.newest > best.newest) ? src : best,
+    undefined,
+  )
 }
 
 let offered: SaveSource | undefined

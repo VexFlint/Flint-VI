@@ -147,7 +147,9 @@ function savesStep(): string {
       : tx('Skipped. Import later from Saves.')
     return step(3, 'done', title, `<small role="status">${summary}</small>`)
   }
-  const sources = state.saveSources?.filter(src => src.dataDir !== dataDir) ?? []
+  // Fullest first (newest as tie-break), so the default is the real progress, not a fresh game.
+  const sources = (state.saveSources?.filter(src => src.dataDir !== dataDir) ?? [])
+    .sort((a, b) => b.slots - a.slots || b.newest - a.newest)
   const disabled = setupBlocked('import') ? ' disabled' : ''
   const skip = `<button type="button" class="btn sm ghost" id="setup-skip" data-onboard="skip"${setupBlocked('skip') ? ' disabled' : ''}>${tx('Skip')}</button>`
   const importing = state.setupBusy === 'saves-preview' || state.setupBusy === 'saves-import'

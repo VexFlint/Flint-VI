@@ -174,13 +174,19 @@ test('PC fixes wait for automatic install cleanup only when taking the installat
   assert.deepEqual(calls, ['pc_setup_preview pagefile', 'pc_setup_apply pagefile'])
 })
 
-test('an install with no story saves is offered the newest saves found elsewhere, once they exist', () => {
+test('an install with no story saves is offered the fullest saves found elsewhere, once they exist', () => {
   const s = fixture()
   const older = { dataDir: '/old/data', label: 'Previous Linux install', slots: 3, newest: 9, chosen: false }
   const other = { ...older, dataDir: '/other/data', newest: 5 }
-  // The sources come newest first: the first one that is not the current folder is offered.
+  // Same slot count: the newest one that is not the current folder is offered.
   assert.equal(s.earlierSavesOffer({ slots: 0 }, [older, other], '/new/data'), older)
   assert.equal(s.earlierSavesOffer({ slots: 0 }, [{ ...older, dataDir: '/new/data' }, other], '/new/data'), other)
+  // Vex's real case: an old install with the real progress (2 slots, older) and a fresh game
+  // started later in another folder (1 slot, newer). The progress is offered, not the fresh game.
+  const progress = { ...older, dataDir: '/old/larp/data', slots: 2, newest: 100 }
+  const fresh = { ...older, dataDir: '/old/vodka/data', slots: 1, newest: 900 }
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, [fresh, progress], '/new/data'), progress)
+  assert.equal(s.earlierSavesOffer({ slots: 0 }, [progress, fresh], '/new/data'), progress)
   // Saves already here, nothing found, still looking, or the current saves unknown: no offer.
   assert.equal(s.earlierSavesOffer({ slots: 2 }, [older], '/new/data'), undefined)
   assert.equal(s.earlierSavesOffer({ slots: 0 }, [], '/new/data'), undefined)
