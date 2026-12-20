@@ -601,6 +601,31 @@ fn dependent_rows_follow_the_preview_and_environment_pins_block_edits() {
 }
 
 #[test]
+fn anti_lag_2_is_greyed_out_with_a_note_while_frame_generation_is_on() {
+    let mut s = menu_with_options();
+    let anti_lag = Item::Option("antilag2");
+    select(&mut s, Tab::Graphics, anti_lag);
+    let row = |s: &mut State| {
+        let v = view::build(s);
+        let Row::Setting(row) = &v.rows[v.selected] else { panic!() };
+        row.clone()
+    };
+    assert_ne!(row(&mut s).tag, Some("Locked".into()));
+    s.opts.iter_mut().find(|o| o.def.key == "frame_generation").unwrap().env = Some(("2x".into(), 1.0));
+    select(&mut s, Tab::Graphics, anti_lag);
+    let locked = row(&mut s);
+    assert_eq!(locked.tag, Some("Locked".into()));
+    assert_eq!(locked.control, Control::Fixed("Off while frame generation is on".into()));
+    for key in [CONFIRM, RIGHT, LEFT, RESET] {
+        press(&mut s, key);
+        assert_eq!(option(&s, "antilag2").unwrap().wanted, None);
+        assert!(s.menu.pending.is_none());
+    }
+    s.opts.iter_mut().find(|o| o.def.key == "frame_generation").unwrap().env = None;
+    assert_ne!(row(&mut s).tag, Some("Locked".into()));
+}
+
+#[test]
 fn repeat_pause_selection_tab_close_and_reset_commit_the_last_step() {
     let mut s = menu_with_options();
     let key = "reflection_quality";

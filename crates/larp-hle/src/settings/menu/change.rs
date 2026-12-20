@@ -28,6 +28,11 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
     }
 }
 
+/// Why a row shows but cannot change now, from the other rows' effective values.
+pub(super) fn lock_reason(s: &State, key: &str) -> Option<&'static str> {
+    catalog::locked(key, &|k| option(s, k).and_then(|opt| effective(s, opt)).unwrap_or_default())
+}
+
 fn hidden(def: &Setting, index: usize) -> bool {
     def.target == Target::UpscalerScale && def.choices[index].value == 1.0 && !larp_gpu::dlss::native_available()
 }
@@ -93,7 +98,7 @@ pub(super) fn edit(s: &mut State, item: Item, action: Action, now: Instant) -> b
         Item::Option(key) => {
             let Some(opt) = option(s, key) else { return false };
             let kind = catalog::kind(opt.def);
-            if opt.env.is_some() || kind == catalog::Kind::Fixed {
+            if opt.env.is_some() || kind == catalog::Kind::Fixed || lock_reason(s, key).is_some() {
                 return false;
             }
             (Steps::option(s, opt), kind == catalog::Kind::Switch)

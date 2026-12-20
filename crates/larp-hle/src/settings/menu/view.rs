@@ -122,7 +122,10 @@ fn setting(s: &State, item: Item) -> Setting {
             let opt = option(s, key).unwrap();
             let def = opt.def;
             let current = effective(s, opt);
-            let control = if matches!(def.target, OptionTarget::OutputSize { .. }) && opt.env.is_some() {
+            let lock = change::lock_reason(s, key);
+            let control = if let Some(why) = lock {
+                Control::Fixed(why.into())
+            } else if matches!(def.target, OptionTarget::OutputSize { .. }) && opt.env.is_some() {
                 let (w, h) = output();
                 Control::Fixed(if w == 0 { value(opt, current) } else { format!("{w}×{h}") })
             } else if opt.env.is_some() {
@@ -144,6 +147,8 @@ fn setting(s: &State, item: Item) -> Setting {
             let saved = pending.or(opt.wanted);
             let tag = if let Some(text) = framegen::report(s, key).tag {
                 Some(Tag { text, warn: true })
+            } else if lock.is_some() {
+                Some("Locked".into())
             } else if opt.env.is_some() && !def.at_launch() {
                 Some("Environment".into())
             } else if matches!(opt.when(s.live), When::Start(_)) && saved != opt.running {

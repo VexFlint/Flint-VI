@@ -198,7 +198,7 @@ options! {
     SMOOTHNESS("Smoothness and response") {
         "frame_generation" => row("Frame generation",
             "Adds frames for smoother motion. Needs DLSS, FSR or XeSS upscaling. It adds input delay, so turn it on \
-             when the game already runs at 40 FPS or more."),
+             when the game already runs at 40 FPS or more. Anti-Lag 2 turns off while this is on."),
         "frame_generator" => row("Frame generation type",
             "DLSS works on RTX 40 and 50. On RTX 20 and 30 it needs Unlock frame generation or DLSS INT8 in the \
              launcher. FSR and XeSS give 2x on NVIDIA and AMD GPUs. XeSS applies after a restart.")
@@ -206,9 +206,8 @@ options! {
         "reflex" => row("NVIDIA Reflex",
             "Makes the game react faster to your input. Boost also keeps the GPU clock high, which uses more power."),
         "antilag2" => row("AMD Anti-Lag 2",
-            "Makes the game react faster to your input on AMD GPUs. Hidden while frame generation is on, because \
-             it turns itself off then.")
-            .when(|v| v("frame_generation") == 0.0),
+            "Makes the game react faster to your input on AMD GPUs. Greyed out and Off while frame generation is on, \
+             because it turns itself off then."),
         "frame_warp" => row("Reflex Frame Warp",
             "Experimental. Shifts each frame to your latest aim. Needs an RTX GPU and an upscaler. Hidden with FSR \
              or XeSS frame generation. Works with DLSS frame generation or with it off.")
@@ -526,6 +525,13 @@ pub(super) fn relevant(key: &str, value: &dyn Fn(&str) -> f64) -> bool {
     entry(key).is_none_or(|e| (e.visible)(value))
 }
 
+/// A row that shows but cannot be changed now, with the reason: Anti-Lag 2
+/// turns itself off while frame generation runs (`antilag::should_run`), so
+/// its switch would only look active.
+pub(super) fn locked(key: &str, value: &dyn Fn(&str) -> f64) -> Option<&'static str> {
+    (key == "antilag2" && value("frame_generation") != 0.0).then_some("Off while frame generation is on")
+}
+
 /// Rows that only one make of GPU can use: Reflex, Frame Warp (NVIDIA's
 /// Reflex 2 through NGX), Ray Reconstruction (a DLSS feature) and Neural
 /// Rendering work only on an NVIDIA card; Anti-Lag 2 needs an AMD card. Nothing
@@ -675,13 +681,18 @@ mod tests {
     }
 
     #[test]
-    fn anti_lag_is_hidden_while_frames_are_generated() {
+    fn anti_lag_is_locked_while_frames_are_generated_and_free_otherwise() {
         for generator in [1.0, 2.0, 3.0] {
-            assert!(relevant("antilag2", &with_fg(0.0, generator, 0.0)), "FG off, generator {generator}");
+            assert_eq!(locked("antilag2", &with_fg(0.0, generator, 0.0)), None, "FG off, generator {generator}");
             for generated in [1.0, 2.0, 3.0] {
-                assert!(!relevant("antilag2", &with_fg(generated, generator, 0.0)),
+                assert!(locked("antilag2", &with_fg(generated, generator, 0.0)).is_some(),
                     "FG {generated}x, generator {generator}");
+                // Locked, not hidden: the row stays and says why.
+                assert!(relevant("antilag2", &with_fg(generated, generator, 0.0)));
             }
+        }
+        for key in ["reflex", "frame_warp", "upscaler", "frame_generation"] {
+            assert_eq!(locked(key, &with_fg(3.0, 1.0, 1.0)), None, "{key}");
         }
     }
 
