@@ -598,6 +598,7 @@ fn import_with_staging_hook(
         .map(str::to_owned)
         .unwrap_or_else(|| source.display().to_string());
     let backup = backup::install(&staged, &title, Reason::Import(name))?;
+    let settings = copy_settings(source, &title)?;
     let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
             " Your previous Flint saves were kept in {}.",
@@ -608,8 +609,28 @@ fn import_with_staging_hook(
         slots: incoming.slots.len(),
         files,
         backup_id: backup.map(|b| b.id),
-        message: format!("Imported {files} save files.{note}"),
+        message: format!("Imported {files} save files.{settings}{note}"),
     })
+}
+
+/// The game's `settings.ini` sits beside `saves` in the title folder. It is copied with the
+/// saves (never moved); one already in the destination is kept next to it as
+/// `settings.ini.before-import` first, so nothing is lost.
+fn copy_settings(source_data: &Path, title: &Path) -> Result<String> {
+    let from = source_data.join(TITLE).join("settings.ini");
+    if !data_file(&from) {
+        return Ok(String::new());
+    }
+    let to = title.join("settings.ini");
+    if to.try_exists()? {
+        if fs::read(&from)? == fs::read(&to)? {
+            return Ok(String::new());
+        }
+        fs::rename(&to, title.join("settings.ini.before-import"))
+            .context("Keeping the current settings.ini")?;
+    }
+    fs::copy(&from, &to).context("Copying settings.ini")?;
+    Ok(" settings.ini was copied too.".to_owned())
 }
 
 fn import(
@@ -1089,6 +1110,36 @@ mod tests {
             .collect();
         backups.sort();
         assert_eq!(backups, [b"first".to_vec(), b"other".to_vec()]);
+    }
+
+    #[test]
+    fn import_copies_settings_ini_and_keeps_the_source_and_an_old_one() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("old/data");
+        let current = temp.path().join("new/data");
+        write(&source.join(TITLE).join(LEGACY), b"story");
+        write(&source.join(TITLE).join("settings.ini"), b"fps=60\n");
+        // A first run: the destination has no settings.ini.
+        let message = import_saves(&source, &current).unwrap();
+        assert!(message.contains("settings.ini was copied"), "{message}");
+        let settings = current.join(TITLE).join("settings.ini");
+        assert_eq!(fs::read(&settings).unwrap(), b"fps=60\n");
+        // Copied, never moved.
+        assert_eq!(fs::read(source.join(TITLE).join("settings.ini")).unwrap(), b"fps=60\n");
+        assert_eq!(fs::read(source.join(TITLE).join(LEGACY)).unwrap(), b"story");
+        // A different one already there is kept beside the new one.
+        fs::write(&settings, b"fps=30\n").unwrap();
+        import_saves(&source, &current).unwrap();
+        assert_eq!(fs::read(&settings).unwrap(), b"fps=60\n");
+        assert_eq!(
+            fs::read(current.join(TITLE).join("settings.ini.before-import")).unwrap(),
+            b"fps=30\n"
+        );
+        // No settings.ini in the source: the destination's is left alone.
+        fs::remove_file(source.join(TITLE).join("settings.ini")).unwrap();
+        fs::write(&settings, b"mine\n").unwrap();
+        assert!(!import_saves(&source, &current).unwrap().contains("settings.ini"));
+        assert_eq!(fs::read(&settings).unwrap(), b"mine\n");
     }
 
     #[test]

@@ -166,13 +166,19 @@ pub(crate) fn base_dir(launcher: &Path, _: impl FnOnce() -> Result<PathBuf>) -> 
         .unwrap_or(default))
 }
 pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
-    let env = Environment::capture();
+    save_candidates_for(&Environment::capture())
+}
+/// Where an earlier install kept its saves: this launcher's own data folder, the `vodka`
+/// folder of the 0.5 release candidates, the `larp` folder of 0.4.x and the old config-folder
+/// install. The one the launcher uses now is dropped later, by identity, when saves are listed.
+pub(crate) fn save_candidates_for(env: &Environment) -> Vec<(PathBuf, String)> {
+    let share = || env.xdg("XDG_DATA_HOME", ".local/share");
     [
         env.data().map(|d| d.join("data")),
         env.xdg("XDG_CONFIG_HOME", ".config")
             .map(|d| d.join("app.skuza.vodka/data")),
-        env.xdg("XDG_DATA_HOME", ".local/share")
-            .map(|d| d.join("larp/data")),
+        share().map(|d| d.join("vodka/data")),
+        share().map(|d| d.join("larp/data")),
     ]
     .into_iter()
     .flatten()
@@ -318,6 +324,22 @@ fn locale(vars: impl Iterator<Item = String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn earlier_installs_are_offered_as_save_sources() {
+        let env = Environment(
+            [("HOME", "/home/p"), ("XDG_DATA_HOME", ""), ("XDG_CONFIG_HOME", "")]
+                .map(|(k, v)| (k.into(), v.into()))
+                .into(),
+        );
+        let found: Vec<_> = save_candidates_for(&env).into_iter().map(|(d, _)| d).collect();
+        for expected in [
+            "/home/p/.local/share/vodka/data",
+            "/home/p/.local/share/larp/data",
+            "/home/p/.config/app.skuza.vodka/data",
+        ] {
+            assert!(found.contains(&PathBuf::from(expected)), "{expected} in {found:?}");
+        }
+    }
     #[test]
     fn locale_stops_at_the_first_nonempty_category() {
         assert_eq!(

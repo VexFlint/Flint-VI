@@ -94,6 +94,8 @@ pub(crate) fn save_candidates() -> Vec<(PathBuf, String)> {
     let mut candidates: Vec<(PathBuf, String)> = Vec::new();
     if let Some(local) = std::env::var_os("LOCALAPPDATA").map(PathBuf::from) {
         candidates.push((local.join("larp").join("data"), "LarpCity (AppData)".into()));
+        // The release candidates of 0.5 were called vodka.
+        candidates.push((local.join("vodka").join("data"), "Previous Windows install".into()));
         for entry in fs::read_dir(&local).into_iter().flatten().flatten() {
             let name = entry.file_name().to_string_lossy().to_ascii_lowercase();
             if !(name.contains("larp") || name.contains("americas") || name.contains("gta")) {
