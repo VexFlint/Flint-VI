@@ -260,12 +260,68 @@ fn cached_label(bytes: &[u8], fallback: &'static std::ffi::CStr) -> *const std::
     ptr
 }
 
-/// The Exit Game pause-menu label, following the active layer language.
+/// The Exit Game label in each language the layer ships (`locales/*.json`,
+/// key `pause.exit_game`; a test keeps the two in step).
+const EXIT_LABELS: [(&str, &str); 11] = [
+    ("de", "Spiel beenden"),
+    ("en", "Exit Game"),
+    ("es", "Salir del juego"),
+    ("fr", "Quitter le jeu"),
+    ("it", "Esci dal gioco"),
+    ("pl", "Wyjdź z gry"),
+    ("pt-BR", "Sair do jogo"),
+    ("ru", "Выйти из игры"),
+    ("tr", "Oyundan çık"),
+    ("zh-CN", "退出游戏"),
+    ("zh-TW", "結束遊戲"),
+];
+
+/// The Exit Game label for a Windows locale name such as `pt-BR` or
+/// `zh-Hant-TW`; English where the language has no entry.
+fn exit_text(locale: &str) -> &'static str {
+    let lower = locale.trim().replace('_', "-").to_ascii_lowercase();
+    let mut parts = lower.split('-');
+    let tag = match parts.next().unwrap_or_default() {
+        "pt" => "pt-BR",
+        "zh" => {
+            let region: Vec<&str> = parts.collect();
+            if region
+                .iter()
+                .any(|p| matches!(*p, "tw" | "hk" | "mo" | "hant"))
+            {
+                "zh-TW"
+            } else {
+                "zh-CN"
+            }
+        }
+        other => other,
+    };
+    EXIT_LABELS
+        .iter()
+        .find(|(known, _)| known.eq_ignore_ascii_case(tag))
+        .map_or("Exit Game", |&(_, label)| label)
+}
+
+/// The locale the title itself reads for its own text language
+/// (`LARP_GAME_LANGUAGE`, else the host's user locale).
+fn title_locale() -> String {
+    let mut buffer = [0u16; 85];
+    let written =
+        crate::modules::kernel::GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32);
+    match usize::try_from(written) {
+        Ok(len) if len > 1 => String::from_utf16_lossy(&buffer[..len - 1]),
+        _ => String::new(),
+    }
+}
+
+/// The Exit Game pause-menu label for `locale`, as a stable C string.
+fn exit_label_for(locale: &str) -> *const std::ffi::c_char {
+    cached_label(exit_text(locale).as_bytes(), c"Exit Game")
+}
+
+/// The Exit Game pause-menu label, in the language the title is set to.
 fn exit_label() -> *const std::ffi::c_char {
-    cached_label(
-        larp_core::i18n::text("pause.exit_game").as_bytes(),
-        c"Exit Game",
-    )
+    exit_label_for(&title_locale())
 }
 
 /// The title's own word for settings, in whatever language it is set to.
@@ -339,15 +395,73 @@ mod tests {
 
     #[test]
     fn exit_label_is_cached_and_non_empty() {
-        let a = exit_label();
-        let b = exit_label();
+        let a = exit_label_for("pt-BR");
+        let b = exit_label_for("pt-PT");
         assert_eq!(a, b);
-        assert!(!unsafe { CStr::from_ptr(a) }.to_bytes().is_empty());
+        assert_eq!(unsafe { CStr::from_ptr(a) }, c"Sair do jogo");
+        assert!(
+            !unsafe { CStr::from_ptr(exit_label_for("")) }
+                .to_bytes()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn exit_text_follows_the_title_locale() {
+        for (locale, expected) in [
+            ("en-US", "Exit Game"),
+            ("EN", "Exit Game"),
+            ("de-DE", "Spiel beenden"),
+            ("es-MX", "Salir del juego"),
+            ("fr_CA", "Quitter le jeu"),
+            ("it-IT", "Esci dal gioco"),
+            ("pl-PL", "Wyjdź z gry"),
+            ("pt-BR", "Sair do jogo"),
+            ("pt-PT", "Sair do jogo"),
+            ("ru-RU", "Выйти из игры"),
+            ("tr-TR", "Oyundan çık"),
+            ("zh-CN", "退出游戏"),
+            ("zh-Hans-CN", "退出游戏"),
+            ("zh", "退出游戏"),
+            ("zh-TW", "結束遊戲"),
+            ("zh-Hant-HK", "結束遊戲"),
+            ("ja-JP", "Exit Game"),
+            ("", "Exit Game"),
+        ] {
+            assert_eq!(exit_text(locale), expected, "{locale}");
+        }
+    }
+
+    #[test]
+    fn exit_labels_match_the_locale_files() {
+        let files = [
+            ("de", include_str!("../../../../locales/de.json")),
+            ("en", include_str!("../../../../locales/en.json")),
+            ("es", include_str!("../../../../locales/es.json")),
+            ("fr", include_str!("../../../../locales/fr.json")),
+            ("it", include_str!("../../../../locales/it.json")),
+            ("pl", include_str!("../../../../locales/pl.json")),
+            ("pt-BR", include_str!("../../../../locales/pt-BR.json")),
+            ("ru", include_str!("../../../../locales/ru.json")),
+            ("tr", include_str!("../../../../locales/tr.json")),
+            ("zh-CN", include_str!("../../../../locales/zh-CN.json")),
+            ("zh-TW", include_str!("../../../../locales/zh-TW.json")),
+        ];
+        assert_eq!(files.len(), EXIT_LABELS.len());
+        for (tag, text) in files {
+            let value = text
+                .split("\"pause.exit_game\"")
+                .nth(1)
+                .and_then(|rest| rest.split('"').nth(1))
+                .unwrap_or_else(|| panic!("{tag}: no pause.exit_game key"));
+            let (_, label) = EXIT_LABELS.iter().find(|(known, _)| *known == tag).unwrap();
+            assert_eq!(value, *label, "{tag}");
+        }
     }
 
     #[test]
     fn the_shadow_stream_outlives_the_original_destructor() {
-        let mut shadow = Box::new([0u64; 6]);
+        let shadow = Box::new([0u64; 6]);
         let stream = shadow.as_ptr() as u64;
         let buffer = vec![0u8; 16];
         STREAMS.lock().unwrap().push((shadow, buffer));

@@ -100,9 +100,7 @@
 // - The order of the wave sums: the console adds by DPP rows, here each host wave adds its 32 lanes and
 //   then the two are added (the translation's order).
 
-#include "view_heap_layout.hlsli"
-
-#define P precise
+#define P
 
 cbuffer UserData : register(b0, space0) { uint4 ud[2]; };
 
@@ -116,6 +114,9 @@ SamplerState samp_d : register(s3, space0);              // 0x1b6, 0x00c00000, 0
 SamplerComparisonState samp_f : register(s4, space0);    // 0x3092, 0x00c00000, 0x18500000, 0
 SamplerState samp_c : register(s5, space0);              // 0x92, 0x00c00000, 0x18500000, 0
 
+static const uint NULL_SLOT = 999999u;
+static const uint HEAP_VIEW_SLOT = 606783u;
+static const uint TITLE_LIMIT = 606782u;
 static const uint MAX_BYTE = 2147483584u;
 static const uint MAX_ELEMENT = 134217727u;
 
@@ -182,13 +183,26 @@ float ubyte(uint w, uint n) { return float((w >> (8u * n)) & 0xffu); }
 uint mad_u24(uint a, uint b, uint c) { return (a & 0xffffffu) * (b & 0xffffffu) + c; }
 uint mulhi_u32(uint a, uint b) { return uint((uint64_t(a) * uint64_t(b)) >> 32u); }
 
-// v_cvt_f16_f32 (round to nearest even), the bits. The bits are a min/max key below, so a NaN keeps its sign and
-// the top of its payload as the console's does: float16_t() alone gives one NaN, 0x7fff, for every NaN.
+// v_cvt_f16_f32 (round to nearest even), the bits.
 uint f16_bits(float f)
 {
     uint x = asuint(f);
-    if ((x & 0x7fffffffu) > 0x7f800000u) return ((x >> 16u) & 0x8000u) | 0x7e00u | ((x >> 13u) & 0x3ffu);
-    return uint(asuint16(float16_t(f)));
+    uint s = (x >> 16u) & 0x8000u;
+    uint a = x & 0x7fffffffu;
+    if (a > 0x7f800000u) return s | 0x7e00u | ((a >> 13u) & 0x3ffu);
+    if (a >= 0x477ff000u) return s | 0x7c00u;
+    if (a < 0x38800000u) {
+        uint e = a >> 23u;
+        uint sh = min(126u - e, 31u);
+        uint m = e == 0u ? 0u : ((a & 0x7fffffu) | 0x800000u);
+        uint r = m >> sh;
+        uint rem = m & ((1u << sh) - 1u);
+        uint half_ = 1u << (sh - 1u);
+        r += (rem > half_ || (rem == half_ && (r & 1u) != 0u)) ? 1u : 0u;
+        return s | r;
+    }
+    uint b = a - 0x38000000u;
+    return s | ((b + 0xfffu + ((b >> 13u) & 1u)) >> 13u);
 }
 
 // The console's unsigned division sequence (0x20c0-0x218c: v_rcp_iflag_f32 of the divisor, two corrections).
@@ -387,7 +401,7 @@ struct Setup
     float g750;                      // v40
     float wave_k;                    // v52
     float j49, j50, j51, j53;        // v49, v50, v51, v53
-    uint fx, fy;                     // v31, v35
+    uint2 cellBegin, cellEnd;
     bool below;                      // v128 18/19: -cbB1c0[0xc8] >= level
     // uniform values
     float sun_r, sun_g, sun_b;       // s74, s75, s82
@@ -880,8 +894,13 @@ Setup setup(uint lx, uint ly, uint3 gid)
     k.casc3 = casc == 3;                                          // 0x11f4
     k.f3c3 = s36 == 3.0f;                                         // 0x136c
     k.f778 = k.s778 > 0.0f;                                       // 0x1380
-    k.fx = uint(lmul(c1d0.x, k.u));                               // 0x1360, 0x1394 v31
-    k.fy = uint(lmul(c1d0.y, k.v));                               // 0x1364, 0x1388 v35
+    // Adapted from larp-more-better (GPL-3.0-or-later), #90. Adjacent groups
+    // round the same boundary, independent of which pixel wins the depth vote.
+    precise float2 groupUV = float2(cbv_f(b1e0, 0x28u), cbv_f(b1e0, 0x2cu)) * 8.0f;
+    precise float2 begin = saturate(float2(gid.xy) * groupUV) * c1d0 + 0.5f;
+    precise float2 end = saturate(float2(gid.xy + 1u) * groupUV) * c1d0 + 0.5f;
+    k.cellBegin = uint2(floor(begin));
+    k.cellEnd = uint2(floor(end));
     k.wave_k = sat(lmul(k.c760.x, wk));                           // 0x138c v52
     k.ph_da = mad(asfloat(0x3e0e9a52u), k.s72c, -p48);            // 0x1398 v54
     return k;
@@ -1688,7 +1707,7 @@ int slice_of(float t)
 }
 
 // The chosen lane's stores of the averages into slices lo..min(hi + 1, 67) (0x41ec-0x4270 and the two after).
-void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx, uint fy)
+void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count)
 {
     int top = min(hi1 + 1, 67);
     if (lo > top) return;
@@ -1697,12 +1716,13 @@ void store_slices(int lo, int hi1, float3 sumS, float3 sumT, uint count, uint fx
     P float3 aT = float3(lmul(sumT.x, r), lmul(sumT.y, r), lmul(sumT.z, r));
     RWTexture3D<float4> v120 = ResourceDescriptorHeap[sB_120];
     RWTexture3D<float4> v140 = ResourceDescriptorHeap[sB_140];
-    int z = lo;
-    for (;;) {                                                    // at most 68 slices
-        v120[uint3(fx, fy, uint(z))] = float4(aS, 0.0f);
-        v140[uint3(fx, fy, uint(z))] = float4(aT, 0.0f);
-        if (z >= top) break;
-        z++;
+    for (uint y = K.cellBegin.y; y < K.cellEnd.y; ++y) {
+        for (uint x = K.cellBegin.x; x < K.cellEnd.x; ++x) {
+            for (int z = lo; z <= top; ++z) {
+                v120[uint3(x, y, uint(z))] = float4(aS, 0.0f);
+                v140[uint3(x, y, uint(z))] = float4(aT, 0.0f);
+            }
+        }
     }
 }
 
@@ -2213,14 +2233,14 @@ void run_copy(bool inc, uint lx, uint ly)
 
         // 0x3eac-0x415c: the sums over the samples that took the step; 0x4160-0x4270: the chosen lane's slices.
         Sums m = meet_sums(alive, Sn, Tn);
-        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n, K.fx, K.fy);
+        if (alive && chosen) store_slices(slice_of(a0), slice_of(a1), m.S, m.T, m.n);
         if (alive) { S = Sn; T = Tn; }
     }
 
     // 0x42ac-0x4698: the samples that left the march: their sums, and the chosen lane's slices from its last pass.
     if (meet_any(exited)) {
         Sums m = meet_sums(exited, S, T);
-        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n, K.fx, K.fy);
+        if (exited && chosen) store_slices(slice_of(a0x), slice_of(lmul(asfloat(0x3e7851ebu), e1x)), m.S, m.T, m.n);
     }
 
     // 0x46bc-0x4af4: what lies past the march, over all the copy's lanes, and the chosen lane's slices.
@@ -2237,7 +2257,7 @@ void run_copy(bool inc, uint lx, uint ly)
         Sums m = meet_sums(inc, S, T);
         if (chosen) {
             P float far = asfloat(0x437a0000u) + K.dist;          // 0x49f0
-            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n, K.fx, K.fy);
+            store_slices(slice_of(K.dist), slice_of(far), m.S, m.T, m.n);
         }
     }
 
@@ -2259,9 +2279,6 @@ void run_copy(bool inc, uint lx, uint ly)
     }
 }
 
-// [WaveSize(32)]: host waves of 32 lanes on every card, as on NVIDIA, where this was made and tested
-// (an AMD card would otherwise be free to run it in waves of 64).
-[WaveSize(32)]
 [numthreads(64, 1, 1)]
 void main(uint3 gid : SV_GroupID, uint idx : SV_GroupIndex)
 {

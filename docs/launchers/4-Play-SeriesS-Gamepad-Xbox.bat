@@ -70,9 +70,8 @@ set "RC=%ERRORLEVEL%"
 popd
 if not "%RC%"=="0" (
     echo.
-    echo Larp ended with code %RC%. Bundling the logs for a bug report:
-    "%LARP_ROOT%\bin\flint-vi.exe" zip-logs
-    echo Attach the zip named above to your report. Review it for personal information first.
+    echo Larp ended with code %RC%.
+    echo Attach the latest log file in "%LARP_ROOT%\logs\" to your report. Review it for personal information first.
     pause
 )
 exit /b %RC%

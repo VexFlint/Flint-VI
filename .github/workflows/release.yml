@@ -16,56 +16,382 @@ on:
         default: true
         type: boolean
 
+# One release run per ref at a time; a running release is never cancelled.
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+# Read-only by default. Only the final publish job may write (create the release).
 permissions:
-  contents: write
+  contents: read
 
 jobs:
-  build-and-release:
-    name: Build & Publish Release
-    runs-on: windows-latest
+  build-linux-launcher:
+    name: Build & test Linux Tauri launcher
+    runs-on: ubuntu-22.04
+    timeout-minutes: 45
+    outputs:
+      tag: ${{ steps.meta.outputs.tag }}
+      build_id: ${{ steps.meta.outputs.build_id }}
+      sha256: ${{ steps.native.outputs.sha256 }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Determine release tag and shared build ID
+        id: meta
+        shell: bash
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          INPUT_TAG: ${{ inputs.tag }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "workflow_dispatch" ]; then
+            TAG="$INPUT_TAG"
+          else
+            TAG="$GITHUB_REF_NAME"
+          fi
+          if [[ ! "$TAG" =~ ^v[0-9]+\.[0-9]+(\.[0-9]+)*(-[A-Za-z0-9._-]+)?$ ]]; then
+            echo "::error::The release tag must look like v1.2.3 or v1.2.3-rc1."
+            exit 1
+          fi
+          BUILD_ID="$(git rev-parse --short=12 HEAD)-$(date -u +%Y%m%d%H%M%S)"
+          echo "tag=$TAG" >> "$GITHUB_OUTPUT"
+          echo "build_id=$BUILD_ID" >> "$GITHUB_OUTPUT"
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Install Linux Tauri system packages and pnpm
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            build-essential pkg-config libgtk-3-dev libwebkit2gtk-4.1-dev \
+            libxdo-dev libssl-dev libayatana-appindicator3-dev librsvg2-dev
+          npm install --global pnpm@11.21.0
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Linux launcher Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+        with:
+          workspaces: "launcher/src-tauri -> target/linux-launcher"
+          shared-key: "linux-launcher"
+
+      - name: Test and build shared launcher UI
+        run: |
+          pnpm --dir launcher install --frozen-lockfile
+          pnpm --dir launcher test
+          pnpm --dir launcher build
+
+      - name: Test and build native Linux Tauri launcher
+        id: native
+        env:
+          CARGO_TARGET_DIR: target/linux-launcher
+          VODKA_BUILD_ID: ${{ steps.meta.outputs.build_id }}
+          VODKA_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml
+          cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml
+          mkdir -p dist-linux-launcher
+          cp "$CARGO_TARGET_DIR/release/larp-launcher" dist-linux-launcher/flint-launcher
+          chmod 0755 dist-linux-launcher/flint-launcher
+          python3 -c '
+          import pathlib, sys
+          expected = ("VODKA-BUILD-ID:" + sys.argv[1] + ";").encode("ascii")
+          data = pathlib.Path("dist-linux-launcher/flint-launcher").read_bytes()
+          if expected not in data:
+              raise SystemExit(f"Missing {expected!r} in flint-launcher")
+          ' "$VODKA_BUILD_ID"
+          SHA="$(sha256sum dist-linux-launcher/flint-launcher | cut -d' ' -f1)"
+          echo "Linux launcher SHA-256: $SHA"
+          echo "sha256=$SHA" >> "$GITHUB_OUTPUT"
+
+      - name: Upload native Linux launcher for release staging
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: flint-linux-launcher-${{ steps.meta.outputs.tag }}
+          path: dist-linux-launcher/flint-launcher
+          retention-days: 1
+          if-no-files-found: error
+
+  # Runs beside `build` and `build-linux-launcher`: the tests use the dev profile,
+  # the build uses the release profile, so the two compile different artifacts anyway.
+  # `publish` waits for all of them.
+  test:
+    name: Workspace unit tests
+    runs-on: windows-2025
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
+
+      - name: Cache Cargo dependencies
+        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
+
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
+          }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned DXC=$dxc"
+          & $dxc --version
+
+      # windows-latest sets TEMP and TMP to an 8.3 short path, which two
+      # dlss::nr::runtime tests refuse as a redirect; runner.temp has none.
+      # (The `runner` context is not available in job-level `env:`.)
+      # --no-fail-fast: one failing test binary must not hide the ones after it.
+      - name: Run workspace unit tests
+        # Use Windows PowerShell 5.1 (not pwsh 7) so PSModulePath is not
+        # polluted when v072_cache_compat spawns powershell.exe for Get-FileHash.
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --workspace --locked --no-fail-fast
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Build launcher frontend and run Windows Tauri launcher tests
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+          CARGO_TARGET_DIR: ${{ runner.temp }}\launcher-test
+        run: |
+          $ErrorActionPreference = 'Stop'
+          npm install --global pnpm@11.21.0
+          if ($LASTEXITCODE -ne 0) { throw 'Failed to install pnpm' }
+          pnpm --dir launcher install --frozen-lockfile
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm install failed' }
+          pnpm --dir launcher build
+          if ($LASTEXITCODE -ne 0) { throw 'pnpm build failed' }
+          cargo test --locked --manifest-path launcher/src-tauri/Cargo.toml --no-fail-fast
+          if ($LASTEXITCODE -ne 0) { throw 'Windows launcher tests failed' }
+
+  build:
+    name: Build & stage release packages
+    needs: [build-linux-launcher]
+    runs-on: windows-2025
+    timeout-minutes: 90
+    outputs:
+      tag: ${{ needs.build-linux-launcher.outputs.tag }}
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
 
-      - name: Determine release tag
-        id: tag
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
+        with:
+          node-version: '24'
+
+      - name: Install pnpm and build shared launcher UI
         shell: bash
         run: |
-          if [ "${{ github.event_name }}" = "workflow_dispatch" ]; then
-            echo "name=${{ inputs.tag }}" >> "$GITHUB_OUTPUT"
-          else
-            echo "name=${GITHUB_REF_NAME}" >> "$GITHUB_OUTPUT"
+          set -euo pipefail
+          npm install --global pnpm@11.21.0
+          pnpm --dir launcher install --frozen-lockfile
+          pnpm --dir launcher build
+
+      - name: Download native Linux launcher artifact
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: flint-linux-launcher-${{ needs.build-linux-launcher.outputs.tag }}
+          path: dist-linux-launcher
+
+      - name: Verify native Linux launcher SHA-256
+        shell: bash
+        env:
+          EXPECTED_SHA: ${{ needs.build-linux-launcher.outputs.sha256 }}
+        run: |
+          set -euo pipefail
+          ACTUAL="$(sha256sum dist-linux-launcher/flint-launcher | cut -d' ' -f1)"
+          if [ "$ACTUAL" != "$EXPECTED_SHA" ]; then
+            echo "::error::Linux launcher SHA-256 mismatch: got $ACTUAL, expected $EXPECTED_SHA"
+            exit 1
           fi
 
-      - name: Install stable Rust toolchain
-        uses: dtolnay/rust-toolchain@e3de266d830a87de7ef0d2a8fd0427848d6e58f1 # stable
-        with:
-          toolchain: stable
+      - name: Install the pinned Rust toolchain (rust-toolchain.toml)
+        run: rustup toolchain install
 
       - name: Cache Cargo dependencies
         uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2
 
-      - name: Run workspace unit tests
-        run: cargo test --workspace --locked
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
+          }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned DXC=$dxc"
+          & $dxc --version
 
-      - name: Build release binary and replacement shaders
-        run: cargo build --release --locked -p larp
+      # The workspace release profile (lto = "fat", codegen-units = 1) applies here.
+      # VODKA_BUILD_ID (<12-digit commit>-<UTC time>), as scripts/build-release.ps1
+      # sets it, is embedded in the binary; without it the build reports "dev".
+      # shader-key then checks that the embedded translation manifest is current.
+      - name: Build release binary, Windows Tauri launcher, and replacement shaders
+        shell: bash
+        env:
+          VODKA_BUILD_ID: ${{ needs.build-linux-launcher.outputs.build_id }}
+          VODKA_SOURCE_COMMIT: ${{ github.sha }}
+        run: |
+          set -euo pipefail
+          echo "Build id: $VODKA_BUILD_ID"
+          cargo build --release --locked -p larp
+          # As build-release.ps1: no LARP_* variable in the environment (LARP_DXIL is one).
+          env -u LARP_DXIL ./target/release/flint-vi.exe shader-key
+          CARGO_TARGET_DIR=target/launcher cargo build --release --locked --manifest-path launcher/src-tauri/Cargo.toml
+          python -c '
+          import pathlib, sys
+          expected = ("VODKA-BUILD-ID:" + sys.argv[1] + ";").encode("ascii")
+          for path in ("target/release/flint-vi.exe", "target/launcher/release/larp-launcher.exe"):
+              if expected not in pathlib.Path(path).read_bytes():
+                  raise SystemExit(f"Missing {expected!r} in {path}")
+          ' "$VODKA_BUILD_ID"
 
-      - name: Fetch Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
+      - name: Fetch the redistributable Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
         shell: pwsh
         run: |
-          # Unmodified, signed redistributables that flint-vi.exe loads from
-          # beside itself. Each file is pinned by SHA-256 (D3D12, FSR, DLSS) or by a
-          # valid Microsoft signature (VC++ runtime, taken from this runner's
-          # Visual Studio redist folder). Anything else fails the build.
+          # Only what the publishers' licences let us ship, and whose conditions
+          # THIRD-PARTY-NOTICES.md and docs/development/runtime-licence-review.md show are met:
+          # AMD FidelityFX (FSR), Intel XeSS and SDL3. Each file is pinned by SHA-256;
+          # the signed ones must also carry a valid signature from their publisher.
+          # SDL3.dll is unsigned upstream, so only its SHA-256 pin guards it. Anything
+          # else fails the build.
+          # NOT shipped: NVIDIA DLSS and Streamline (their licence asks for NVIDIA Marks in
+          # the game's credits, approved by NVIDIA beforehand, and for NVIDIA GPUs only),
+          # Microsoft's Direct3D 12 Agility SDK and Visual C++ runtime (their licence asks the
+          # distributor to indemnify Microsoft), and DLSS INT8, MFG Unlocker, Reflex 2 Frame
+          # Warp, DLSS Neural Rendering. The player downloads those from their publishers
+          # with Get-Optional-Runtimes.bat (scripts/get-runtimes.ps1, same kind of pin).
           $ErrorActionPreference = 'Stop'
           $rt = 'dist-runtimes'
-          New-Item -ItemType Directory -Force "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt", "$rt/tmp" | Out-Null
+          New-Item -ItemType Directory -Force "$rt/fsr", "$rt/xess", "$rt/root", "$rt/tmp" | Out-Null
+          Add-Type -AssemblyName System.IO.Compression.FileSystem
           function Get-Pinned([string]$Uri, [string]$Out, [string]$Sha) {
             & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $Out $Uri
             if ($LASTEXITCODE -ne 0) { throw "download failed: $Uri" }
+            Assert-Hash $Out $Sha
+          }
+          # Extracts exactly one named member of a downloaded archive, then checks its SHA-256.
+          function Expand-Pinned([string]$Zip, [string]$Member, [string]$Out, [string]$Sha) {
+            $cwd = (Get-Location).Path
+            $archive = [IO.Compression.ZipFile]::OpenRead((Join-Path $cwd $Zip))
+            try {
+              $entry = $archive.GetEntry($Member)
+              if (-not $entry) { throw "$Zip does not contain $Member" }
+              [IO.Compression.ZipFileExtensions]::ExtractToFile($entry, (Join-Path $cwd $Out), $true)
+            } finally { $archive.Dispose() }
             Assert-Hash $Out $Sha
           }
           function Assert-Hash([string]$Path, [string]$Sha) {
@@ -74,22 +400,13 @@ jobs:
           }
           function Assert-Signed([string]$Path, [string]$Signer) {
             $s = Get-AuthenticodeSignature -LiteralPath $Path
-            # The signer's organization: Microsoft signs the VC++ runtime as
-            # "CN=Microsoft Windows Software Compatibility Publisher, O=Microsoft Corporation".
+            # Match the signer's common name or its organization (O=).
             $subject = $s.SignerCertificate.Subject
             $escaped = [regex]::Escape($Signer)
             if ($s.Status -ne 'Valid' -or ($subject -notmatch ('^CN=' + $escaped + '(,|$)') -and $subject -notmatch ('(^|, )O=' + $escaped + '(,|$)'))) {
               throw "$Path is not validly signed by $Signer (status $($s.Status), subject $($s.SignerCertificate.Subject))"
             }
           }
-
-          # Microsoft Direct3D 12 Agility SDK 1.620.2 (the version apps/larp/src/agility.rs asks for).
-          Get-Pinned 'https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.d3d12/1.620.2/microsoft.direct3d.d3d12.1.620.2.nupkg' "$rt/tmp/d3d12.zip" '70489669C2BBEAF318B62D72B0AC3E753D521387BFC848C9763791C4E920BFCC'
-          Expand-Archive -LiteralPath "$rt/tmp/d3d12.zip" -DestinationPath "$rt/tmp/d3d12"
-          Copy-Item "$rt/tmp/d3d12/build/native/bin/x64/D3D12Core.dll" "$rt/D3D12/D3D12Core.dll"
-          Copy-Item "$rt/tmp/d3d12/LICENSE.txt" "$rt/D3D12/LICENSE.txt"
-          Assert-Hash "$rt/D3D12/D3D12Core.dll" '70A6D47D335B4A15180544C01A35B84474522A369DC582D85FE057313A3AEAA0'
-          Assert-Signed "$rt/D3D12/D3D12Core.dll" 'Microsoft Corporation'
 
           # AMD FidelityFX SDK 2.4.0 signed DLLs (FSR 4 upscaler + frame generation), same pins as linux/setup.sh.
           $fsr = 'https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/7539ae8b6568ad29ed78a753404351daf3b5cca7/Kits/FidelityFX'
@@ -102,70 +419,116 @@ jobs:
             Get-Pinned "$fsr/signedbin/$name" "$rt/fsr/$name" $pins[$name]
             Assert-Signed "$rt/fsr/$name" 'Advanced Micro Devices'
           }
-          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/fsr/LICENSE.md" "$fsr/docs/license.md"
-          if ($LASTEXITCODE -ne 0) { throw 'FidelityFX license download failed' }
+          Get-Pinned "$fsr/docs/license.md" "$rt/fsr/LICENSE.md" '32357259B965D6A8001E9E508BA60EDA6034027C5923A7D226FFBAFF813C2BFB'
 
-          # NVIDIA DLSS 310.9.16 signed DLLs (upscaler + frame generation) from NVIDIA/DLSS at tag v310.9.16;
-          # its license allows them in an application's package, with the license beside them.
-          $dlss = 'https://raw.githubusercontent.com/NVIDIA/DLSS/9981c6350dc58c0ce21f024fd65e31e851c31689'
-          $dlssPins = @{
-            'nvngx_dlss.dll'  = 'D00B5B0AB29C3CA101B70C3A5ECB3A01B7EF33766A3383A28A18623083E6123E'
-            'nvngx_dlssg.dll' = '8D59D49B36410DD6B62FEF2503A5871D347415BD85D943FA0848563A95DD50C7'
+          # Intel XeSS SDK 3.0.2 (alternative upscaler; frame generation on any card), signed by Intel.
+          Get-Pinned 'https://github.com/intel/xess/releases/download/v3.0.2/XeSS_SDK_3.0.2.zip' "$rt/tmp/xess.zip" '88B8A373F30E33F3558A77A93E634F11B8132FC3047EA1A8EDEEAD32B8471990'
+          $xessPins = [ordered]@{
+            'libxess.dll'    = @('bin/libxess.dll', '251659DD84A3E84DE67C886A4186E01F3ECA49B00641906FE38BB6B807E5D5B7')
+            'libxess_fg.dll' = @('bin/libxess_fg.dll', 'EC5E0C65E075570C6EDE72618BB666D0BE0C2E10B2EA9762C0FE8CB8E375AB27')
+            'libxell.dll'    = @('bin/libxell.dll', 'D2030DCD694FDA8F2EC7E044B13E6DB8F0B56D4BA9113A5EFAD334E3F3DED8C7')
           }
-          foreach ($name in $dlssPins.Keys) {
-            Get-Pinned "$dlss/lib/Windows_x86_64/rel/$name" "$rt/dlss/$name" $dlssPins[$name]
-            Assert-Signed "$rt/dlss/$name" 'NVIDIA Corporation'
+          foreach ($name in $xessPins.Keys) {
+            Expand-Pinned "$rt/tmp/xess.zip" $xessPins[$name][0] "$rt/xess/$name" $xessPins[$name][1]
+            Assert-Signed "$rt/xess/$name" 'Intel Corporation'
           }
-          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --output "$rt/dlss/LICENSE.txt" "$dlss/LICENSE.txt"
-          if ($LASTEXITCODE -ne 0) { throw 'DLSS license download failed' }
+          Expand-Pinned "$rt/tmp/xess.zip" 'LICENSE.txt' "$rt/xess/LICENSE.txt" '784BE42C39A4A4D03CF85D88E15E59D75828FCA773CE45B8DBFFFBD7EAF208DF'
+          # Intel's list of third-party programs and their notices, shipped with the licence.
+          Expand-Pinned "$rt/tmp/xess.zip" 'third-party-programs.txt' "$rt/xess/third-party-programs.txt" 'E8D8899DBFC4DE0E8CA25560BE9358E03C1405D7C956D20A1838C3C709B9B51C'
 
-          # Microsoft Visual C++ runtime, app-local (flint-vi.exe imports MSVCP140 / VCRUNTIME140 / VCRUNTIME140_1).
-          $vs = & "${env:ProgramFiles(x86)}\Microsoft Visual Studio\Installer\vswhere.exe" -latest -products * -property installationPath
-          $crt = Get-ChildItem "$vs\VC\Redist\MSVC\*\x64\Microsoft.VC14*.CRT" -Directory | Sort-Object FullName | Select-Object -Last 1
-          if (-not $crt) { throw "no VC++ redist CRT folder under $vs" }
-          foreach ($name in 'msvcp140.dll', 'vcruntime140.dll', 'vcruntime140_1.dll') {
-            Copy-Item (Join-Path $crt.FullName $name) "$rt/vcrt/$name"
-            Assert-Signed "$rt/vcrt/$name" 'Microsoft Corporation'
-          }
-          Write-Host "VC++ runtime from $($crt.FullName)"
+          # SDL3 3.4.20 (optional pads: Switch Pro, 8BitDo, generic). zlib licence. The upstream DLL
+          # is not Authenticode-signed, so the SHA-256 pin is its only guard; it sits beside the exe.
+          Get-Pinned 'https://github.com/libsdl-org/SDL/releases/download/release-3.4.20/SDL3-3.4.20-win32-x64.zip' "$rt/tmp/sdl3.zip" '368BED8B24E44AD9EA372990814F2343FCFB9E468ABB7F8F4A3BC146C7304752'
+          Expand-Pinned "$rt/tmp/sdl3.zip" 'SDL3.dll' "$rt/root/SDL3.dll" '66844F10251CC1C10619ED5D8E4E3224F564900EE6D69BA87D63DE782ADDAE40'
+          Expand-Pinned "$rt/tmp/sdl3.zip" 'LICENSE.txt' "$rt/root/sdl3-license.txt" '1C040B8271B37E5076359F8FD54240E371114112924D2DF81EF87C7D6A1DFDFD'
 
           # The only DLLs the packaging step may ship: exactly these files.
-          Get-ChildItem "$rt/D3D12", "$rt/fsr", "$rt/dlss", "$rt/vcrt" -Filter *.dll |
+          Get-ChildItem "$rt/fsr", "$rt/xess", "$rt/root" -Filter *.dll |
             ForEach-Object { (Get-FileHash -Algorithm SHA256 -LiteralPath $_.FullName).Hash.ToLower() } |
             Set-Content -LiteralPath "$rt/allowed-dlls.sha256" -Encoding ascii
           Remove-Item -Recurse -Force "$rt/tmp"
 
+      # The release carries the replacement shaders without the retired ones
+      # (scripts/build-release.ps1 does the same). The staged folder is then
+      # checked as the package will ship: exactly the expected files with the
+      # expected SHA-256 (v072_cache_compat), and the packaged shadow and
+      # facial-rig shaders through the runtime's own reader. Windows PowerShell
+      # 5.1 and runner.temp as in the unit-test job.
+      - name: Stage and verify the shader replacements
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $ErrorActionPreference = 'Stop'
+          if (Test-Path -LiteralPath 'shader-package') { Remove-Item -Recurse -Force 'shader-package' }
+          python tools/release/stage_shader_replace.py target/shader-replace shader-package
+          if ($LASTEXITCODE -ne 0) { throw 'Staging the shader replacements failed' }
+          $package = (Resolve-Path 'shader-package').Path
+          $env:VODKA_SHADER_REPLACE_DIR = $package
+          cargo test --locked -p larp-gpu --test v072_cache_compat -- --exact shipped_replacements
+          if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail v072_cache_compat::shipped_replacements' }
+          Remove-Item Env:VODKA_SHADER_REPLACE_DIR
+          $env:LARP_SHADER_REPLACE = $package
+          cargo test --locked -p larp-gpu --lib packaged_ -- --ignored
+          if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail the packaged_ tests' }
+
       - name: Stage release packages (GPL-3.0 code + pinned, signed Windows runtimes)
         shell: bash
+        env:
+          TAG: ${{ needs.build-linux-launcher.outputs.tag }}
         run: |
           set -euo pipefail
-          TAG="${{ steps.tag.outputs.name }}"
           STAGE="dist/stage"
           rm -rf dist
           mkdir -p "$STAGE/bin/shader-replace"
 
           cp target/release/flint-vi.exe "$STAGE/bin/flint-vi.exe"
-          cp -r target/shader-replace/. "$STAGE/bin/shader-replace/"
-          cp LICENSE README.md "$STAGE/"
+          cp -r shader-package/. "$STAGE/bin/shader-replace/"
+          cp LICENSE README.md THIRD-PARTY-NOTICES.md "$STAGE/"
+          [ -f ABOUT.md ] && cp ABOUT.md "$STAGE/"
+          # Licence texts of everything we ship or build in (see THIRD-PARTY-NOTICES.md).
+          # The runtime ones come from the pinned downloads of the fetch step, the others
+          # from the repository (same files scripts/build-release.ps1 copies).
+          mkdir -p "$STAGE/licenses"
+          cp dist-runtimes/fsr/LICENSE.md "$STAGE/licenses/AMD-FidelityFX-LICENSE.md"
+          cp dist-runtimes/xess/LICENSE.txt "$STAGE/licenses/Intel-XeSS-LICENSE.txt"
+          cp dist-runtimes/xess/third-party-programs.txt "$STAGE/licenses/Intel-XeSS-third-party-programs.txt"
+          cp dist-runtimes/root/sdl3-license.txt "$STAGE/licenses/SDL3-zlib-LICENSE.txt"
+          cp crates/larp-overlay/assets/OFL.txt "$STAGE/licenses/Archivo-OFL.txt"
+          cp crates/larp-gpu/d3d12ma/LICENSE.txt "$STAGE/licenses/D3D12MA-LICENSE.txt"
+          cp crates/larp-gpu/d3d12ma/NOTICES.txt "$STAGE/licenses/D3D12MA-NOTICES.txt"
+          cp crates/larp-gpu/src/nis/LICENSE.txt "$STAGE/licenses/NIS-LICENSE.txt"
+          cp crates/larp-ultrawide/CREDITS.txt "$STAGE/licenses/VI-Ultrawide-CREDITS.txt"
+          cp third-party/libdeflate-1.27/COPYING "$STAGE/licenses/libdeflate-COPYING.txt"
+          cp third-party/opus-1.5.2/COPYING "$STAGE/licenses/opus-COPYING.txt"
           printf '%s\n' "$TAG" > "$STAGE/VERSION"
           [ -d docs ] && cp -r docs "$STAGE/"
 
-          # Windows package: binary, shaders, docs, license
+          # Windows package: binary, Tauri launcher, shaders, docs, license
           mkdir -p "dist/Flint-VI-${TAG}-windows"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
+          cp target/launcher/release/larp-launcher.exe "dist/Flint-VI-${TAG}-windows/Flint-Launcher.exe"
           # Installer, play launcher, and updater at the root: the installer picks
           # the game folder and puts a "Flint-VI" shortcut on the desktop.
-          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
+          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Play-Flint-VI-4GB.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
           cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
-          # Windows runtimes (verified in the step above): Agility SDK, FSR 4, DLSS, VC++ runtime.
-          cp -r dist-runtimes/D3D12 dist-runtimes/fsr dist-runtimes/dlss "dist/Flint-VI-${TAG}-windows/bin/"
-          cp dist-runtimes/vcrt/*.dll "dist/Flint-VI-${TAG}-windows/bin/"
+          # Windows runtimes (verified in the step above): AMD FSR 4, Intel XeSS, SDL3, each with its licence.
+          cp -r dist-runtimes/fsr dist-runtimes/xess "dist/Flint-VI-${TAG}-windows/bin/"
+          cp dist-runtimes/root/* "dist/Flint-VI-${TAG}-windows/bin/"
+          # Everything else (NVIDIA DLSS and Streamline, Microsoft Direct3D 12 Agility SDK, DLSS INT8,
+          # MFG Unlocker, Frame Warp, Neural Rendering) is NOT in the zip: the player downloads it from
+          # its publisher, pinned by SHA-256, after Get-Optional-Runtimes.bat has listed it and asked.
+          cp docs/launchers/Get-Optional-Runtimes.bat "dist/Flint-VI-${TAG}-windows/"
+          mkdir -p "dist/Flint-VI-${TAG}-windows/scripts"
+          cp scripts/get-runtimes.ps1 "dist/Flint-VI-${TAG}-windows/scripts/"
 
-          # Linux / Proton package: adds linux/ launcher scripts
+          # Linux / Proton package: adds native Tauri launcher and linux/ scripts
           mkdir -p "dist/Flint-VI-${TAG}-linux-proton"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-linux-proton/"
+          cp dist-linux-launcher/flint-launcher "dist/Flint-VI-${TAG}-linux-proton/flint-launcher"
           cp -r linux "dist/Flint-VI-${TAG}-linux-proton/"
-          chmod +x "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
+          chmod +x "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
 
           # Safety check: no game files at all, and no DLL except the pinned,
           # signed runtimes the fetch step verified (matched by SHA-256).
@@ -184,6 +547,30 @@ jobs:
           done < <(find dist -type f -iname '*.dll' -print0)
           [ "$bad" -eq 0 ]
 
+          # Runtimes whose licence conditions we cannot meet stay out of every package:
+          # NVIDIA DLSS / Streamline, Microsoft Agility SDK and VC++ runtime (see
+          # docs/development/runtime-licence-review.md). The player downloads them.
+          if find dist -type f \( -iname 'nvngx_*' -o -iname 'sl.*.dll' -o -iname 'sl.interposer.dll' \
+               -o -iname 'D3D12Core.dll' -o -iname 'msvcp140*.dll' -o -iname 'vcruntime140*.dll' \
+               -o -iname 'MFGUnlocker*.dll' -o -iname 'dlssg_sm86*' \) | grep -q .; then
+            echo "::error::A runtime we may not redistribute is in the release staging!"
+            find dist -type f \( -iname 'nvngx_*' -o -iname 'sl.*.dll' -o -iname 'sl.interposer.dll' \
+               -o -iname 'D3D12Core.dll' -o -iname 'msvcp140*.dll' -o -iname 'vcruntime140*.dll' \
+               -o -iname 'MFGUnlocker*.dll' -o -iname 'dlssg_sm86*' \)
+            exit 1
+          fi
+          # The notices and the licence of every shipped binary must be in both packages.
+          for pkg in "dist/Flint-VI-${TAG}-windows" "dist/Flint-VI-${TAG}-linux-proton"; do
+            for f in THIRD-PARTY-NOTICES.md licenses/AMD-FidelityFX-LICENSE.md licenses/Intel-XeSS-LICENSE.txt \
+                     licenses/Intel-XeSS-third-party-programs.txt licenses/SDL3-zlib-LICENSE.txt; do
+              [ -s "$pkg/$f" ] || { echo "::error::$pkg is missing $f"; exit 1; }
+            done
+          done
+          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt Get-Optional-Runtimes.bat scripts/get-runtimes.ps1; do
+            [ -s "dist/Flint-VI-${TAG}-windows/$f" ] || { echo "::error::the Windows package is missing $f"; exit 1; }
+          done
+          [ -s "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" ] || { echo "::error::the Linux package is missing flint-launcher"; exit 1; }
+
           (
             cd dist
             7z a -tzip "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-linux-proton"
@@ -195,24 +582,61 @@ jobs:
             sha256sum "Flint-VI-${TAG}-linux-proton.zip" "Flint-VI-${TAG}-windows.zip" > SHA256SUMS.txt
           )
 
+      # Zips are already compressed: store them as they are. The staged copy
+      # lives one day (publish consumes it); a test build keeps it a week.
       - name: Upload test packages (no release)
         if: github.event_name == 'workflow_dispatch' && !inputs.publish
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
-          name: Flint-VI-${{ steps.tag.outputs.name }}-test
+          name: Flint-VI-${{ needs.build-linux-launcher.outputs.tag }}-test
           path: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
+          retention-days: 7
+          compression-level: 0
+          if-no-files-found: error
+
+      - name: Upload staged packages for the publish job
+        if: github.event_name != 'workflow_dispatch' || inputs.publish
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
+        with:
+          name: Flint-VI-${{ needs.build-linux-launcher.outputs.tag }}-staged
+          path: |
+            dist/Flint-VI-*.zip
+            dist/SHA256SUMS.txt
+          retention-days: 1
+          compression-level: 0
+          if-no-files-found: error
+
+  publish:
+    name: Publish GitHub Release
+    needs: [test, build-linux-launcher, build]
+    if: github.event_name != 'workflow_dispatch' || inputs.publish
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+    steps:
+      - name: Download the staged packages
+        uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4.3.0
+        with:
+          name: Flint-VI-${{ needs.build.outputs.tag }}-staged
+          path: dist
+
+      - name: Verify the packages against SHA256SUMS.txt
+        working-directory: dist
+        run: |
+          ls -l
+          sha256sum -c SHA256SUMS.txt
 
       - name: Create GitHub Release
-        if: github.event_name != 'workflow_dispatch' || inputs.publish
         uses: softprops/action-gh-release@3bb12739c298aeb8a4eeaf626c5b8d85266b0e65 # v2.6.2
         with:
-          tag_name: ${{ steps.tag.outputs.name }}
-          name: Flint-VI ${{ steps.tag.outputs.name }}
+          tag_name: ${{ needs.build.outputs.tag }}
+          name: Flint-VI ${{ needs.build.outputs.tag }}
           generate_release_notes: true
           # A tag with -rc is a test build: published as a pre-release, not as Latest.
-          prerelease: ${{ contains(steps.tag.outputs.name, '-rc') }}
+          prerelease: ${{ contains(needs.build.outputs.tag, '-rc') }}
           files: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt

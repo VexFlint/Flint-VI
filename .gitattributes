@@ -1,6 +1,8 @@
 # The translated shader cache hashes these sources verbatim.
 # Keep cache keys stable across Git checkout settings.
 crates/larp-shader/src/**/*.rs text eol=lf
+# Upstream v0.8.1 commits this one with mixed line endings; keep its bytes as they are.
+crates/larp-shader/src/emit/key.rs -text
 crates/larp-gpu/src/shader_cache.rs text eol=lf
 # Shell scripts must never ship with CRLF (env: 'bash\r': No such file or directory).
 linux/*.sh text eol=lf
@@ -12,3 +14,6 @@ docs/linux.md text eol=lf
 *.bat text eol=crlf
 *.cmd text eol=crlf
 docs/launchers/*.txt text eol=crlf
+# Shader replacement sources are hashed byte for byte (shipped_replacements).
+# Windows autocrlf would turn them into CRLF and break every SHA-256.
+shaders/** text eol=lf

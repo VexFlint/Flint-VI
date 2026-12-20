@@ -4,7 +4,10 @@
 //! `LARP_LOG=larp_loader=trace,info`. A plain release build logs info
 //! and above whatever the filter asks for; a build with the `diagnostics`
 //! feature can log every level and by default logs the layer's own debug
-//! lines too.
+//! lines too. Set `LARP_LOG_FILE` to an absolute path to mirror the same
+//! events to a plain-text file, replacing the previous run's log.
+//!
+//! Set `LARP_SYNC_LOG=1` to write each event synchronously for debugging.
 //!
 //! # Levels
 //!
@@ -40,7 +43,16 @@
 //! - A long report continues on lines indented two spaces; no line much
 //!   past 200 characters.
 
-use std::io::Write;
+use std::fs::File;
+use std::io::{self, BufWriter, Write};
+use std::path::Path;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, Receiver, SyncSender, TrySendError};
+use std::sync::{Arc, Mutex, OnceLock};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, Instant};
+
+use tracing_subscriber::fmt::MakeWriter;
 
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::filter::LevelFilter;
@@ -63,302 +75,710 @@ const DEFAULT: &str = if cfg!(feature = "diagnostics") {
 };
 
 pub fn init() {
-    let filter = filter(
-        std::env::var("LARP_LOG").ok(),
-        std::env::var("RUST_LOG").ok(),
-    );
-    let _ = tracing_subscriber::registry()
-        .with(CAP)
-        .with(filter)
-        .with(
-            tracing_subscriber::fmt::layer()
-                .with_target(true)
-                .with_writer(std::io::stderr),
-        )
-        .try_init();
+    let filter = std::env::var("LARP_LOG")
+        .or_else(|_| std::env::var("RUST_LOG"))
+        .ok()
+        .and_then(|v| EnvFilter::try_new(v).ok())
+        .unwrap_or_else(|| EnvFilter::new(DEFAULT));
+    let path = std::env::var_os("LARP_LOG_FILE");
+    let writer = AsyncMakeWriter::new(path.as_deref().map(Path::new));
+    let queue = writer.queue.clone();
+    if with_writer(filter, writer).try_init().is_ok()
+        && let Some(queue) = queue
+    {
+        let _ = ACTIVE_TX.set(queue);
+    }
 }
 
-/// The filter `LARP_LOG`'s value asks for, else `RUST_LOG`'s, else
-/// [`DEFAULT`]. Whitespace goes, as cmd keeps it (`set LARP_LOG=info && ...`
-/// stores `"info "`, which the filter would read as a target named `info `)
-/// and as a user writes it after commas or around `=`; an empty value, or
-/// one with only commas and spaces, is as unset (the filter reads it as no
-/// level at all, not even errors). A value that is set but does not parse
-/// is reported on stderr (tracing is not installed yet) before [`DEFAULT`]
-/// is used.
-fn filter(larp: Option<String>, rust: Option<String>) -> EnvFilter {
-    filter_to(larp, rust, &mut std::io::stderr())
+fn open_log(path: &Path) -> anyhow::Result<File> {
+    anyhow::ensure!(path.is_absolute(), "expected an absolute log path");
+    crate::ensure_outside_repo(path)?;
+    Ok(File::create(path)?)
 }
 
-/// [`filter`], with the warning for an unparseable value going to `warn`.
-/// Write errors are ignored so a closed or detached stderr (a GUI launch
-/// without a console) never turns a bad env value into a panic.
-fn filter_to(larp: Option<String>, rust: Option<String>, warn: &mut impl Write) -> EnvFilter {
-    let Some((source, v)) = [("LARP_LOG", larp), ("RUST_LOG", rust)]
-        .into_iter()
-        .filter_map(|(source, value)| normalize_filter_value(&value?).map(|v| (source, v)))
-        .next()
-    else {
-        return EnvFilter::new(DEFAULT);
-    };
-    let parsed = if v.split(',').any(is_invalid_bare_numeric_level) {
-        Err("invalid bare numeric level".to_owned())
-    } else {
-        EnvFilter::try_new(&v).map_err(|error| error.to_string())
-    };
-    match parsed {
-        Ok(filter) => filter,
-        Err(error) => {
-            let shown = truncated_filter_value(&v);
-            let _ = writeln!(
-                warn,
-                "larp: {source} value {shown:?} could not be parsed ({error}); \
-                 using the default filter"
-            );
-            EnvFilter::new(DEFAULT)
+const QUEUE_CAP: usize = 1024;
+const BATCH_SIZE: usize = 64;
+const FLUSH_TIMEOUT: Duration = Duration::from_millis(500);
+const ERROR_TIMEOUT: Duration = Duration::from_millis(250);
+
+static ACTIVE_TX: OnceLock<Arc<Queue>> = OnceLock::new();
+
+/// Drain events submitted before this call. A stalled pipe must not trap a
+/// panic hook or prevent process exit. Never call this in an SEH handler.
+pub fn flush() {
+    if let Some(queue) = ACTIVE_TX.get()
+        && queue.submitted.load(Ordering::Relaxed) & DIRECT_MODE == 0
+    {
+        queue.flush(FLUSH_TIMEOUT);
+    }
+}
+
+/// Stop queueing and give the worker one flush deadline to finish. This may
+/// also run on the exit watchdog after a thread holding a lock was killed.
+pub fn shutdown() {
+    if let Some(queue) = ACTIVE_TX.get() {
+        queue.shutdown(FLUSH_TIMEOUT);
+    }
+}
+
+/// Best effort for native crash handlers. Never allocate, lock, or send on
+/// the channel: the faulting thread could have interrupted any of those.
+pub fn wait_drained_lockfree(max_ms: u64) {
+    if let Some(queue) = ACTIVE_TX.get() {
+        queue.wait_drained(Duration::from_millis(max_ms.min(150)));
+    }
+}
+
+/// The global queue lives until process exit. Let its reader finish any
+/// in-flight write, even if the pipe was still blocked at shutdown.
+#[cfg(windows)]
+pub fn worker_thread_id() -> Option<u32> {
+    use std::os::windows::io::{AsRawHandle, RawHandle};
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetThreadId(thread: RawHandle) -> u32;
+    }
+    let worker = ACTIVE_TX.get()?.worker.0.as_ref()?;
+    // SAFETY: the global queue owns the live handle for the process lifetime.
+    Some(unsafe { GetThreadId(worker.as_raw_handle()) })
+}
+
+enum LogMsg {
+    Line(Vec<u8>),
+    // The caller can reclaim an error still waiting in the queue on timeout.
+    Error(Arc<Mutex<Option<Vec<u8>>>>),
+    Flush(SyncSender<()>),
+}
+
+// Close admission in the same atomic operation that snapshots the count.
+// No producer can slip a new event in between those two steps.
+const DIRECT_MODE: u64 = 1 << 63;
+
+thread_local! {
+    // Only the exiting thread may resume stderr after a successful drain.
+    // Other producers could be terminated while holding the stdio lock.
+    static DIRECT_STDERR: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+struct Queue {
+    // Fields drop in order: close the channel before joining its reader.
+    tx: SyncSender<LogMsg>,
+    dropped: Arc<AtomicU64>,
+    submitted: AtomicU64,
+    written: Arc<AtomicU64>,
+    worker: ShutdownGuard,
+}
+
+struct ShutdownGuard(Option<JoinHandle<()>>);
+
+impl Drop for ShutdownGuard {
+    fn drop(&mut self) {
+        if let Some(worker) = self.0.take() {
+            let _ = worker.join();
         }
     }
 }
 
-/// Each comma-separated directive trimmed, empty ones dropped, rejoined with
-/// `,`, or `None` when nothing remains. Trimming before `try_new` matters:
-/// upstream splits on `,` and `Directive::parse` slices its input by offsets
-/// from the trimmed string, so a leading space after a comma can slice
-/// inside a multibyte character and panic. For a directive without `[`,
-/// spaces around the first `=` go too; span/field directives upstream
-/// already split naively on `,` and are not rescued here.
-fn normalize_filter_value(value: &str) -> Option<String> {
-    let chunks: Vec<String> = value
-        .split(',')
-        .map(|chunk| {
-            let chunk = chunk.trim();
-            if chunk.contains('[') {
-                chunk.to_owned()
-            } else if let Some(eq) = chunk.find('=') {
-                let (target, level) = chunk.split_at(eq);
-                format!("{}={}", target.trim_end(), level[1..].trim_start())
-            } else {
-                chunk.to_owned()
-            }
+impl Queue {
+    fn start(stderr: impl Write + Send + 'static, file: Option<Arc<File>>) -> io::Result<Self> {
+        let (tx, rx) = mpsc::sync_channel(QUEUE_CAP);
+        let dropped = Arc::new(AtomicU64::new(0));
+        let count = dropped.clone();
+        let written = Arc::new(AtomicU64::new(0));
+        let completed = written.clone();
+        let worker = thread::Builder::new()
+            .name("larp-log".into())
+            .spawn(move || {
+                drain(rx, &count, &completed, stderr, file.as_deref());
+            })?;
+        Ok(Self {
+            tx,
+            dropped,
+            submitted: AtomicU64::new(0),
+            written,
+            worker: ShutdownGuard(Some(worker)),
         })
-        .filter(|chunk| !chunk.is_empty())
-        .collect();
-    (!chunks.is_empty()).then(|| chunks.join(","))
+    }
+
+    fn reserve(&self) -> bool {
+        // Count before publishing to the channel, even if the producer is
+        // preempted just as the worker starts writing to a blocked pipe.
+        self.submitted
+            .fetch_update(Ordering::Relaxed, Ordering::Relaxed, |n| {
+                (n & DIRECT_MODE == 0).then_some(n + 1)
+            })
+            .is_ok()
+    }
+
+    fn enqueue_line(&self, buf: Vec<u8>) {
+        if self.tx.try_send(LogMsg::Line(buf)).is_err() {
+            self.submitted.fetch_sub(1, Ordering::Relaxed);
+            self.dropped.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    fn wait_drained(&self, timeout: Duration) -> bool {
+        let mut target = self.submitted.load(Ordering::Relaxed) & !DIRECT_MODE;
+        let start = Instant::now();
+        while self.written.load(Ordering::Relaxed) < target {
+            if start.elapsed() >= timeout {
+                return false;
+            }
+            thread::yield_now();
+            // A drop or fallback can cancel a reservation during the wait. Never
+            // extend the deadline or chase new producers during a crash.
+            target = target.min(self.submitted.load(Ordering::Relaxed) & !DIRECT_MODE);
+        }
+        true
+    }
+
+    fn shutdown(&self, timeout: Duration) {
+        // Bypass the queue immediately. A repeated call (e.g. the watchdog)
+        // must not wait again or touch stderr while the reader is stalled.
+        if self.submitted.fetch_or(DIRECT_MODE, Ordering::Relaxed) & DIRECT_MODE == 0 {
+            DIRECT_STDERR.set(self.wait_drained(timeout));
+        }
+    }
+
+    fn flush(&self, timeout: Duration) -> bool {
+        // Include waiting for a queue slot in the same deadline as the ack.
+        let deadline = Instant::now() + timeout;
+        let (ack, done) = mpsc::sync_channel(1);
+        let mut msg = LogMsg::Flush(ack);
+        loop {
+            match self.tx.try_send(msg) {
+                Ok(()) => {
+                    return done
+                        .recv_timeout(deadline.saturating_duration_since(Instant::now()))
+                        .is_ok();
+                }
+                Err(TrySendError::Full(retry)) if Instant::now() < deadline => {
+                    msg = retry;
+                    thread::sleep(Duration::from_millis(1));
+                }
+                Err(_) => return false,
+            }
+        }
+    }
 }
 
-/// A bare chunk of digits (optionally `-`-led) outside `0`..=`5`, the levels
-/// `LevelFilter` parses. Upstream would read it as a dead target at `TRACE`
-/// with no warning, unlike `larp=6`, which fails to parse.
-fn is_invalid_bare_numeric_level(chunk: &str) -> bool {
-    let digits = chunk.strip_prefix('-').unwrap_or(chunk);
-    if digits.is_empty() || !digits.bytes().all(|byte| byte.is_ascii_digit()) {
-        return false;
+struct AsyncMakeWriter {
+    queue: Option<Arc<Queue>>,
+    // Share the open file's cursor with direct writes, even after a disconnect.
+    file: Option<Arc<File>>,
+}
+
+impl AsyncMakeWriter {
+    fn new(path: Option<&Path>) -> Self {
+        let file =
+            path.filter(|path| !path.as_os_str().is_empty())
+                .and_then(|path| match open_log(path) {
+                    Ok(file) => Some(Arc::new(file)),
+                    Err(error) => {
+                        eprintln!("logging: cannot open {path:?}: {error}, continuing with stderr");
+                        None
+                    }
+                });
+        let queue = if crate::switch::on("LARP_SYNC_LOG") {
+            None
+        } else {
+            match Queue::start(io::stderr(), file.clone()) {
+                Ok(queue) => Some(Arc::new(queue)),
+                Err(error) => {
+                    eprintln!("logging: cannot start worker: {error}, continuing synchronously");
+                    None
+                }
+            }
+        };
+        Self { queue, file }
     }
-    if chunk.starts_with('-') {
-        return true;
+
+    fn write_file(&self, buf: &[u8]) {
+        if let Some(mut file) = self.file.as_deref() {
+            let _ = file.write_all(plain_text(buf, &mut Vec::new()));
+        }
     }
-    let digits = digits.trim_start_matches('0');
-    match digits.as_bytes() {
-        [] => false,
-        [digit] => *digit > b'5',
-        _ => true,
+
+    fn direct(&self, buf: &[u8]) {
+        self.write_file(buf);
+        let _ = io::stderr().write_all(buf);
+    }
+
+    fn submit(&self, buf: Vec<u8>, urgent: bool) {
+        let Some(queue) = &self.queue else {
+            return self.direct(&buf);
+        };
+        if !queue.reserve() {
+            return if DIRECT_STDERR.get() {
+                self.direct(&buf)
+            } else {
+                self.write_file(&buf)
+            };
+        }
+        if !urgent {
+            queue.enqueue_line(buf);
+            return;
+        }
+
+        let pending = Arc::new(Mutex::new(Some(buf)));
+        let queued = queue.tx.try_send(LogMsg::Error(pending.clone())).is_ok();
+        if !queued || !queue.flush(ERROR_TIMEOUT) {
+            let buf = pending.lock().unwrap().take();
+            if let Some(buf) = buf {
+                // The worker skips reclaimed errors. Keep the reservation
+                // until the fallback write finishes, even on a full queue.
+                self.write_file(&buf);
+                queue.submitted.fetch_sub(1, Ordering::Relaxed);
+            }
+        }
     }
 }
 
-fn truncated_filter_value(value: &str) -> String {
-    const MAX_CHARS: usize = 200;
-    if value.chars().count() <= MAX_CHARS {
-        value.to_owned()
-    } else {
-        let truncated: String = value.chars().take(MAX_CHARS).collect();
-        format!("{truncated}…")
+impl<'a> MakeWriter<'a> for AsyncMakeWriter {
+    type Writer = LineWriter<'a>;
+
+    fn make_writer(&'a self) -> Self::Writer {
+        LineWriter {
+            output: self,
+            buf: Vec::with_capacity(256),
+            urgent: false,
+        }
+    }
+
+    fn make_writer_for(&'a self, meta: &tracing::Metadata<'_>) -> Self::Writer {
+        let mut writer = self.make_writer();
+        writer.urgent = *meta.level() == tracing::Level::ERROR;
+        writer
+    }
+}
+
+struct LineWriter<'a> {
+    output: &'a AsyncMakeWriter,
+    buf: Vec<u8>,
+    urgent: bool,
+}
+
+impl Write for LineWriter<'_> {
+    fn write(&mut self, bytes: &[u8]) -> io::Result<usize> {
+        self.buf.write(bytes)
+    }
+
+    fn flush(&mut self) -> io::Result<()> {
+        Ok(())
+    }
+}
+
+impl Drop for LineWriter<'_> {
+    fn drop(&mut self) {
+        self.output
+            .submit(std::mem::take(&mut self.buf), self.urgent);
+    }
+}
+
+// Strip only complete SGR sequences. Byte offsets at ASCII escape codes
+// cannot split a UTF-8 character. Reuse the same scratch for each line.
+fn plain_text<'a>(mut line: &'a [u8], scratch: &'a mut Vec<u8>) -> &'a [u8] {
+    if !line.contains(&0x1b) {
+        return line;
+    }
+    scratch.clear();
+    while let Some(at) = line.iter().position(|&b| b == 0x1b) {
+        scratch.extend_from_slice(&line[..at]);
+        line = &line[at + 1..];
+        if let Some(params) = line.strip_prefix(b"[") {
+            let n = params
+                .iter()
+                .take_while(|&&b| b.is_ascii_digit() || matches!(b, b';' | b':'))
+                .count();
+            if params.get(n) == Some(&b'm') {
+                line = &params[n + 1..];
+                continue;
+            }
+        }
+        scratch.push(0x1b);
+    }
+    scratch.extend_from_slice(line);
+    scratch
+}
+
+fn drain(
+    rx: Receiver<LogMsg>,
+    dropped: &AtomicU64,
+    written: &AtomicU64,
+    stderr: impl Write,
+    file: Option<&File>,
+) {
+    let mut stderr = BufWriter::new(stderr);
+    let mut file = file.map(BufWriter::new);
+    let mut scratch = Vec::new();
+    loop {
+        let first = rx.recv().ok();
+        let closed = first.is_none();
+        let mut ack = None;
+        let mut events = 0;
+        for msg in first.into_iter().chain(rx.try_iter()).take(BATCH_SIZE) {
+            let line = match msg {
+                LogMsg::Line(buf) => {
+                    events += 1;
+                    buf
+                }
+                LogMsg::Error(pending) => {
+                    let Some(buf) = pending.lock().unwrap().take() else {
+                        continue;
+                    };
+                    events += 1;
+                    // Persist the error before a potentially blocked stderr write.
+                    if let Some(file) = &mut file {
+                        let _ = file.write_all(plain_text(&buf, &mut scratch));
+                        let _ = file.flush();
+                    }
+                    let _ = stderr.write_all(&buf);
+                    break;
+                }
+                LogMsg::Flush(done) => {
+                    ack = Some(done);
+                    break;
+                }
+            };
+            if let Some(file) = &mut file {
+                let _ = file.write_all(plain_text(&line, &mut scratch));
+            }
+            let _ = stderr.write_all(&line);
+        }
+        let count = dropped.swap(0, Ordering::Relaxed);
+        if count != 0 {
+            let notice = format!("[logging: dropped {count} events while output was slow]\n");
+            if let Some(file) = &mut file {
+                let _ = file.write_all(notice.as_bytes());
+            }
+            let _ = stderr.write_all(notice.as_bytes());
+        }
+        if let Some(file) = &mut file {
+            let _ = file.flush();
+        }
+        let _ = stderr.flush();
+        written.fetch_add(events, Ordering::Relaxed);
+        if let Some(done) = ack {
+            let _ = done.send(());
+        }
+        if closed {
+            return;
+        }
     }
 }
 
 #[cfg(test)]
+fn subscriber(filter: EnvFilter, path: Option<&Path>) -> impl tracing::Subscriber + Send + Sync {
+    with_writer(filter, AsyncMakeWriter::new(path))
+}
+
+fn with_writer(
+    filter: EnvFilter,
+    writer: AsyncMakeWriter,
+) -> impl tracing::Subscriber + Send + Sync {
+    tracing_subscriber::registry().with(CAP).with(filter).with(
+        tracing_subscriber::fmt::layer()
+            .with_target(true)
+            .with_writer(writer),
+    )
+}
+
+#[cfg(test)]
 mod tests {
-    use super::{DEFAULT, filter, filter_to};
-    use std::io::Write;
-    use tracing_subscriber::filter::LevelFilter;
+    use super::*;
+    use crate::Scratch;
+    use std::fs;
 
-    fn read(larp: Option<&str>, rust: Option<&str>) -> String {
-        filter(larp.map(str::to_owned), rust.map(str::to_owned)).to_string()
+    #[test]
+    fn log_mirrors_filtered_events_as_plain_text_for_the_current_run() {
+        let dir = Scratch::new("log");
+        let path = dir.0.join("last run.log");
+        fs::write(&path, "previous run").unwrap();
+        let sub = subscriber(EnvFilter::new("warn"), Some(&path));
+        tracing::subscriber::with_default(sub, || {
+            tracing::info!("filtered out");
+            tracing::warn!("current run");
+        });
+        let log = fs::read_to_string(&path).unwrap();
+        assert!(log.contains("current run"));
+        assert!(!log.contains("previous run"));
+        assert!(!log.contains("filtered out"));
+        assert!(!log.contains('\x1b'));
     }
 
     #[test]
-    fn an_empty_value_is_as_unset() {
-        assert_eq!(read(Some(""), None), DEFAULT);
-        assert_eq!(read(Some("  "), None), DEFAULT);
-        assert_eq!(read(Some(""), Some("warn")), "warn");
-        let off = filter(Some(String::new()), None).max_level_hint();
-        assert_ne!(
-            off,
-            Some(LevelFilter::OFF),
-            "an empty LARP_LOG must not silence every line"
-        );
+    fn disabled_or_unavailable_log_keeps_stderr_enabled() {
+        let dir = Scratch::new("log-fallback");
+        let path = dir.0.join("last-run.log");
+        fs::write(&path, "keep").unwrap();
+        for dest in [None, Some(Path::new("")), Some(dir.0.as_path())] {
+            let sub = subscriber(EnvFilter::new("info"), dest);
+            tracing::subscriber::with_default(sub, || {
+                assert!(tracing::enabled!(tracing::Level::INFO))
+            });
+        }
+        fs::write(dir.0.join(crate::policy::ROOT_MARKER), "").unwrap();
+        assert!(open_log(&path).is_err());
+        assert_eq!(fs::read_to_string(path).unwrap(), "keep");
+    }
+
+    struct BlockOnce(Option<Arc<std::sync::Barrier>>);
+
+    impl Write for BlockOnce {
+        fn write(&mut self, buf: &[u8]) -> io::Result<usize> {
+            if let Some(gate) = self.0.take() {
+                gate.wait();
+                gate.wait();
+            }
+            Ok(buf.len())
+        }
+
+        fn flush(&mut self) -> io::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn stalled(path: &Path) -> (AsyncMakeWriter, Arc<std::sync::Barrier>) {
+        let gate = Arc::new(std::sync::Barrier::new(2));
+        let file = Some(Arc::new(open_log(path).unwrap()));
+        let queue = Queue::start(BlockOnce(Some(gate.clone())), file.clone()).unwrap();
+        let writer = AsyncMakeWriter {
+            queue: Some(Arc::new(queue)),
+            file,
+        };
+        writer.submit(b"stall\n".to_vec(), false);
+        gate.wait();
+        (writer, gate)
     }
 
     #[test]
-    fn the_spaces_cmd_keeps_are_not_part_of_the_filter() {
-        assert_eq!(read(Some("info "), None), "info");
+    fn bounded_queue_drops_non_error_without_blocking_and_reports_count() {
+        let dir = Scratch::new("log-overflow");
+        let path = dir.0.join("log");
+        let (writer, gate) = stalled(&path);
+        let queue = writer.queue.clone().unwrap();
+        let (done, elapsed) = mpsc::channel();
+        let producer = thread::spawn(move || {
+            // Time just the producer, independent of the formatter and thread startup.
+            let start = Instant::now();
+            for _ in 0..QUEUE_CAP + 50 {
+                writer.make_writer().write_all(b"info\n").unwrap();
+            }
+            let _ = done.send(start.elapsed());
+        });
+        let duration = elapsed.recv_timeout(Duration::from_secs(2));
+        let count = queue.dropped.load(Ordering::Relaxed);
+        gate.wait();
+        producer.join().unwrap();
+        assert!(duration.unwrap() < Duration::from_millis(100));
+        assert_eq!(count, 50);
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        let log = fs::read_to_string(&path).unwrap();
+        assert_eq!(log.matches("info\n").count(), QUEUE_CAP);
         assert_eq!(
-            read(Some("larp_loader=trace,info "), None),
-            "larp_loader=trace,info"
+            log.matches("[logging: dropped 50 events while output was slow]\n")
+                .count(),
+            1
         );
-        assert_eq!(read(None, Some(" debug\r")), "debug");
     }
 
     #[test]
-    fn larp_log_wins_over_rust_log() {
-        assert_eq!(read(Some("warn"), Some("trace")), "warn");
-        assert_eq!(read(None, Some("trace")), "trace");
-        assert_eq!(read(None, None), DEFAULT);
-    }
-
-    fn read_warning(larp: Option<&str>, rust: Option<&str>) -> (String, String) {
-        let mut buf = Vec::new();
-        let f = filter_to(larp.map(str::to_owned), rust.map(str::to_owned), &mut buf);
-        (f.to_string(), String::from_utf8(buf).expect("UTF-8 warning"))
+    fn error_events_never_dropped_when_queue_full() {
+        let dir = Scratch::new("log-error");
+        let path = dir.0.join("log");
+        let (writer, gate) = stalled(&path);
+        let queue = writer.queue.clone().unwrap();
+        let sub = with_writer(EnvFilter::new("info"), writer);
+        let (done, ready) = mpsc::channel();
+        // A fallback that takes the real stderr lock cannot signal completion.
+        let stderr = io::stderr().lock();
+        let producer = thread::spawn(move || {
+            tracing::subscriber::with_default(sub, || {
+                for _ in 0..QUEUE_CAP {
+                    tracing::info!("queued");
+                }
+                let start = Instant::now();
+                for _ in 0..4 {
+                    tracing::error!("urgent failure");
+                }
+                let _ = done.send(start.elapsed());
+            });
+        });
+        let result = ready.recv_timeout(Duration::from_secs(2));
+        drop(stderr);
+        let before_drain = fs::read_to_string(&path);
+        gate.wait();
+        producer.join().unwrap();
+        assert!(result.unwrap() < ERROR_TIMEOUT);
+        assert_eq!(before_drain.unwrap().matches("urgent failure").count(), 4);
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        assert!(queue.wait_drained(Duration::ZERO));
+        let log = fs::read_to_string(path).unwrap();
+        assert_eq!(log.matches("urgent failure").count(), 4);
+        assert_eq!(log.matches("queued").count(), QUEUE_CAP);
+        assert!(!log.contains('\x1b'));
     }
 
     #[test]
-    fn an_unparseable_value_warns_and_falls_back_to_default() {
-        let (filter, warning) = read_warning(Some("larp_gpu=trac"), None);
-        assert_eq!(filter, DEFAULT);
-        assert!(warning.contains("\"larp_gpu=trac\""));
-        assert!(warning.contains("default filter"));
+    fn timed_out_error_is_delivered_once_when_worker_resumes() {
+        let dir = Scratch::new("log-timeout");
+        let path = dir.0.join("log");
+        let (writer, gate) = stalled(&path);
+        let queue = writer.queue.clone().unwrap();
+        let (done, ready) = mpsc::channel();
+        let stderr = io::stderr().lock();
+        let producer = thread::spawn(move || {
+            writer.submit(b"\x1b[31mpending error\x1b[0m\n".to_vec(), true);
+            let _ = done.send(());
+        });
+        let result = ready.recv_timeout(Duration::from_secs(2));
+        drop(stderr);
+        let before_drain = fs::read_to_string(&path);
+        gate.wait();
+        producer.join().unwrap();
+        result.unwrap();
+        assert!(before_drain.unwrap().contains("\npending error\n"));
+        assert!(queue.flush(FLUSH_TIMEOUT));
+        assert!(queue.wait_drained(Duration::ZERO));
+        assert_eq!(
+            fs::read_to_string(path)
+                .unwrap()
+                .matches("pending error")
+                .count(),
+            1
+        );
     }
 
     #[test]
-    fn the_selected_value_is_the_one_reported() {
-        // LARP_LOG wins, so a good RUST_LOG does not rescue a bad LARP_LOG.
-        let (filter, warning) = read_warning(Some("larp_gpu=trac"), Some("warn"));
-        assert_eq!(filter, DEFAULT);
-        assert!(warning.contains("larp_gpu=trac"));
-        // A bad RUST_LOG behind an unset LARP_LOG is reported too.
-        let (_, warning) = read_warning(Some(" "), Some("larp_gpu=trac"));
-        assert!(warning.contains("larp_gpu=trac"));
+    fn shutdown_counts_in_flight_reservations_and_rejects_new_ones() {
+        let queue = Queue::start(io::sink(), None).unwrap();
+        assert!(queue.reserve());
+        queue.shutdown(Duration::ZERO);
+        assert!(!DIRECT_STDERR.get());
+        assert!(!queue.reserve());
+        queue.enqueue_line(b"reserved\n".to_vec());
+        assert!(queue.wait_drained(FLUSH_TIMEOUT));
+        queue.shutdown(FLUSH_TIMEOUT);
+        assert!(!DIRECT_STDERR.get());
     }
 
     #[test]
-    fn unset_empty_and_valid_values_do_not_warn() {
-        for (larp, rust) in [
-            (None, None),
-            (Some(""), None),
-            (Some("  "), Some("")),
-            (Some("info "), None),
-            (None, Some("warn")),
+    fn stalled_shutdown_is_bounded_and_bypasses_stderr_and_queue() {
+        let dir = Scratch::new("log-shutdown");
+        let path = dir.0.join("log");
+        let (writer, gate) = stalled(&path);
+        let queue = writer.queue.clone().unwrap();
+        let (done, ready) = mpsc::channel();
+        let stderr = io::stderr().lock();
+        let producer = thread::spawn(move || {
+            let queue = writer.queue.as_ref().unwrap();
+            let drained = queue.wait_drained(Duration::from_millis(10));
+            queue.shutdown(FLUSH_TIMEOUT);
+            queue.shutdown(FLUSH_TIMEOUT);
+            writer.submit(b"after shutdown\n".to_vec(), false);
+            writer.submit(b"urgent after shutdown\n".to_vec(), true);
+            let _ = done.send(drained);
+        });
+        let result = ready.recv_timeout(Duration::from_secs(2));
+        drop(stderr);
+        let before_drain = fs::read_to_string(&path);
+        gate.wait();
+        producer.join().unwrap();
+        assert!(!result.unwrap());
+        assert_eq!(queue.submitted.load(Ordering::Relaxed), DIRECT_MODE | 1);
+        assert_eq!(
+            before_drain.unwrap(),
+            "stall\nafter shutdown\nurgent after shutdown\n"
+        );
+        assert!(queue.wait_drained(FLUSH_TIMEOUT));
+    }
+
+    #[test]
+    fn ansi_strip_preserves_plain_text_file() {
+        let dir = Scratch::new("log-ansi");
+        let path = dir.0.join("log");
+        let queue = Queue::start(io::sink(), Some(Arc::new(open_log(&path).unwrap()))).unwrap();
+        for line in [
+            "\x1b[1;31mcaf\u{e9}\x1b[m\n",
+            "\x1b[38:5:4m\u{4e16}\u{754c}\x1b[0m\n",
+            "plain\n",
         ] {
-            let (_, warning) = read_warning(larp, rust);
-            assert!(warning.is_empty(), "{larp:?}/{rust:?} warned: {warning}");
+            assert!(queue.reserve());
+            queue.enqueue_line(line.as_bytes().to_vec());
         }
-    }
-
-    #[test]
-    fn the_warning_survives_a_broken_stderr() {
-        struct Broken;
-        impl Write for Broken {
-            fn write(&mut self, _: &[u8]) -> std::io::Result<usize> {
-                Err(std::io::ErrorKind::BrokenPipe.into())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
-        // Must not panic when stderr is closed.
-        let f = filter_to(Some("larp_gpu=trac".into()), None, &mut Broken);
-        assert_eq!(f.to_string(), DEFAULT);
-    }
-
-    #[test]
-    fn spaces_after_commas_do_not_panic_or_discard_a_directive() {
-        let (filter, warning) = read_warning(Some("info, larp=debug"), None);
-        assert!(warning.is_empty(), "valid value warned: {warning}");
-        assert_eq!(filter, "larp=debug,info");
-        // A leading space before a multibyte character used to slice inside
-        // it and panic in upstream parsing; it must simply parse now.
-        let (filter, warning) = read_warning(Some("info, é=info"), None);
-        assert!(warning.is_empty(), "valid value warned: {warning}");
-        assert_eq!(filter, "é=info,info");
-    }
-
-    #[test]
-    fn spaces_around_equals_are_not_part_of_the_filter() {
-        for value in ["larp =trace", "larp= trace", "larp = trace", "larp=trace ,info"] {
-            let (filter, warning) = read_warning(Some(value), None);
-            assert!(warning.is_empty(), "{value:?} warned: {warning}");
-            if value == "larp=trace ,info" {
-                assert_eq!(filter, "larp=trace,info", "{value:?}");
-            } else {
-                assert_eq!(filter, "larp=trace", "{value:?}");
-            }
-        }
-        let (shown, warning) = read_warning(Some("info, debug"), None);
-        assert!(warning.is_empty(), "valid value warned: {warning}");
-        assert_eq!(shown, "debug");
-        let level = filter(Some("info, debug".into()), None).max_level_hint();
-        assert_eq!(level, Some(LevelFilter::DEBUG));
-    }
-
-    #[test]
-    fn a_comma_only_value_is_as_unset() {
-        for value in [",", ",,", " , "] {
-            let (filter, warning) = read_warning(Some(value), None);
-            assert_eq!(filter, DEFAULT, "{value:?}");
-            assert!(warning.is_empty(), "{value:?} warned: {warning}");
-        }
-        assert_eq!(read(Some(","), Some("warn")), "warn");
-        assert_eq!(read(Some("info,"), None), "info");
-        let level = filter(Some(",".into()), None).max_level_hint();
-        assert_ne!(
-            level,
-            Some(LevelFilter::OFF),
-            "a comma-only LARP_LOG must not silence every line"
+        drop(queue);
+        assert_eq!(
+            fs::read_to_string(path).unwrap(),
+            "caf\u{e9}\n\u{4e16}\u{754c}\nplain\n"
         );
     }
 
     #[test]
-    fn bare_numeric_levels_outside_0_to_5_warn_and_fall_back_to_default() {
-        for value in ["6", "99", "-1", "info,6"] {
-            let (filter, warning) = read_warning(Some(value), None);
-            assert_eq!(filter, DEFAULT, "{value:?}");
-            assert!(warning.contains("default filter"), "{value:?}: {warning}");
+    fn flush_drains_active_subscriber_before_exit() {
+        // Isolate the process-wide subscriber and its environment from parallel tests.
+        const CHILD: &str = "LARP_TEST_LOG_FLUSH";
+        if let Some(path) = std::env::var_os(CHILD) {
+            flush();
+            wait_drained_lockfree(150);
+            shutdown();
+            init();
+            assert_eq!(
+                ACTIVE_TX.get().is_none(),
+                crate::switch::on("LARP_SYNC_LOG")
+            );
+            tracing::info!("before error");
+            tracing::error!("urgent");
+            let log = fs::read_to_string(&path).unwrap();
+            assert!(log.contains("before error"));
+            assert!(log.contains("urgent"));
+            tracing::warn!("before flush");
+            flush();
+            assert!(fs::read_to_string(&path).unwrap().contains("before flush"));
+            tracing::info!("before native crash");
+            wait_drained_lockfree(150);
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("before native crash")
+            );
+            tracing::info!("before shutdown");
+            shutdown();
+            shutdown();
+            assert!(
+                fs::read_to_string(&path)
+                    .unwrap()
+                    .contains("before shutdown")
+            );
+            let submitted = ACTIVE_TX.get().map(|queue| {
+                assert!(DIRECT_STDERR.get());
+                #[cfg(windows)]
+                assert_ne!(worker_thread_id().unwrap(), 0);
+                queue.submitted.load(Ordering::Relaxed)
+            });
+            tracing::warn!("after shutdown");
+            assert!(fs::read_to_string(path).unwrap().contains("after shutdown"));
+            assert_eq!(
+                submitted,
+                ACTIVE_TX.get().map(|q| q.submitted.load(Ordering::Relaxed))
+            );
+            return;
         }
-        // Within 0..=5 the numbers are levels themselves: 5 is trace, 0 off.
-        assert_eq!(read(Some("5"), None), "trace");
-        assert_eq!(read(Some("0"), None), "off");
-        let (_, warning) = read_warning(Some("5"), None);
-        assert!(warning.is_empty(), "valid value warned: {warning}");
-    }
-
-    #[test]
-    fn a_bare_typo_word_stays_a_dead_target_at_trace() {
-        // Pinned: upstream reads a bare word it does not know as a target at
-        // trace, silently. Only the level after `=` (or a bare number) warns.
-        let (filter, warning) = read_warning(Some("trac"), None);
-        assert!(warning.is_empty(), "pinned behaviour warned: {warning}");
-        assert_eq!(filter, "trac=trace");
-    }
-
-    #[test]
-    fn an_empty_level_stays_trace() {
-        // Pinned: upstream reads `a=` as target `a` at trace.
-        let (filter, warning) = read_warning(Some("a="), None);
-        assert!(warning.is_empty(), "pinned behaviour warned: {warning}");
-        assert_eq!(filter, "a=trace");
-    }
-
-    #[test]
-    fn the_warning_names_the_variable_and_truncates_the_value() {
-        let (_, warning) = read_warning(Some("larp_gpu=trac"), None);
-        assert!(warning.contains("LARP_LOG"), "{warning}");
-        assert!(warning.contains("error parsing"), "{warning}");
-        let (_, warning) = read_warning(None, Some("larp_gpu=trac"));
-        assert!(warning.contains("RUST_LOG"), "{warning}");
-
-        let long = format!("{}=trac", "x".repeat(300));
-        let (_, warning) = read_warning(Some(&long), None);
-        assert!(!warning.contains(&"x".repeat(201)), "value not truncated");
-        assert!(warning.contains('…'), "{warning}");
+        let dir = Scratch::new("log-flush");
+        let path = dir.0.join("log");
+        for sync in ["0", "1"] {
+            let status = std::process::Command::new(std::env::current_exe().unwrap())
+                .args([
+                    "--exact",
+                    "logging::tests::flush_drains_active_subscriber_before_exit",
+                ])
+                .env(CHILD, &path)
+                .env("LARP_LOG_FILE", &path)
+                .env("LARP_LOG", "info")
+                .env("LARP_SYNC_LOG", sync)
+                .status()
+                .unwrap();
+            assert!(status.success());
+            assert!(fs::read_to_string(&path).unwrap().contains("before flush"));
+        }
     }
 }

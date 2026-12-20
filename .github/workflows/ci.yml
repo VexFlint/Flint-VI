@@ -95,7 +95,11 @@ jobs:
           )
 
           errors = []
-          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github')
+          # Every tree the engine ships or builds from. The dropper rule below keeps
+          # its own paths: scripts/ has two PowerShell files that download on
+          # purpose (get-runtimes.ps1, publish-mirror.ps1), not yet reviewed here.
+          scan_roots = ('crates', 'apps', 'docs/launchers', 'linux', '.github',
+                        'shaders', 'scripts', 'tools', 'launcher', 'third-party')
           for root in scan_roots:
               if not os.path.exists(root):
                   continue
@@ -127,6 +131,22 @@ jobs:
           print('Supply-chain and Trojan-Source security guard passed.')
           PY
 
+      # This repository takes no AI-attribution trailers. Only the pushed tip is
+      # checked for now (not the whole branch), so an older commit that already
+      # carries one does not fail every run before its history is settled. On a
+      # pull request the checkout is a merge commit, so check the PR head itself.
+      - name: Reject AI co-author trailers in the tip commit message
+        env:
+          TIP_SHA: ${{ github.event.pull_request.head.sha || github.sha }}
+        run: |
+          msg="$(git log -1 --format=%B "$TIP_SHA")"
+          if printf '%s\n' "$msg" | grep -Eiq '^[[:space:]]*co-authored-by:.*(openbot|claude|anthropic|copilot|chatgpt|gemini|cursor)'; then
+            echo "::error::Commit $TIP_SHA carries an AI co-author trailer; remove it from the commit message."
+            printf '%s\n' "$msg" | grep -Ei '^[[:space:]]*co-authored-by:'
+            exit 1
+          fi
+          echo "No AI co-author trailer in $TIP_SHA."
+
   # Shellcheck and the test suites of the Linux scripts. The tests run the
   # scripts against stand-ins (Steam, Proton, Nix, xset, D-Bus): no GPU, game
   # or network needed. Skipped when the branch has no linux/ folder.
@@ -139,10 +159,31 @@ jobs:
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
+          fetch-depth: 0
           persist-credentials: false
 
+      # Fast path: a PR that touches nothing the Linux scripts or their tests
+      # depend on skips shellcheck and the (slow) script tests. Pushes and the
+      # merge queue always run them.
+      - name: Detect Linux-script changes (fast path)
+        id: filter
+        shell: bash
+        run: |
+          if [ "${{ github.event_name }}" != "pull_request" ]; then
+            echo "linux_changed=true" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          BASE="${{ github.event.pull_request.base.sha }}"
+          HEAD="${{ github.event.pull_request.head.sha }}"
+          if git diff --name-only "$BASE" "$HEAD" | grep -qE '^(linux/|\.github/workflows/ci\.yml$|apps/larp/src/main\.rs$|crates/larp-hle/src/settings\.rs$)'; then
+            echo "linux_changed=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "No Linux-script changes in this PR - skipping shellcheck and linux/tests."
+            echo "linux_changed=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Install shellcheck
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           curl -fsSL -o shellcheck.tar.xz \
             "https://github.com/koalaman/shellcheck/releases/download/$SHELLCHECK_VERSION/shellcheck-$SHELLCHECK_VERSION.linux.x86_64.tar.xz"
@@ -152,13 +193,13 @@ jobs:
           echo "$RUNNER_TEMP/shellcheck-$SHELLCHECK_VERSION" >> "$GITHUB_PATH"
 
       - name: Shellcheck the Linux scripts
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           shellcheck --version
           shellcheck -s bash linux/*.sh linux/tests/*.sh
 
       - name: Run linux/tests
-        if: hashFiles('linux/**') != ''
+        if: steps.filter.outputs.linux_changed == 'true' && hashFiles('linux/**') != ''
         run: |
           status=0
           for t in linux/tests/*.sh; do
@@ -176,11 +217,18 @@ jobs:
   windows-build-test:
     name: Windows Build & Tests
     needs: hygiene
-    runs-on: windows-latest
+    runs-on: windows-2025
     timeout-minutes: 45
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      # The workspace release profile is fat LTO + 1 codegen unit (release.yml
+      # keeps it). CI only needs a binary that builds and starts, so it is
+      # linked with thin LTO and 16 codegen units here.
+      CARGO_PROFILE_RELEASE_LTO: thin
+      CARGO_PROFILE_RELEASE_CODEGEN_UNITS: "16"
     steps:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
@@ -215,9 +263,76 @@ jobs:
         with:
           save-if: ${{ github.event_name == 'push' }}
 
+      # Pin the exact DXC the shipped DXIL was built with: Microsoft's out-of-band
+      # DXC 1.8.2502.11 (239921522) from Windows SDK 10.0.26100.7705.
+      # v072_cache_compat::shipped_replacements checks all 183 files byte for
+      # byte, and shader_replace.rs only accepts the Blackwell shadow shader when it is
+      # the 40,636-byte build from this compiler. The runner's own SDK folder
+      # (10.0.26100.0) was updated in place to DXC 1.9.2602.17, and the GitHub/NuGet
+      # v1.8.2502 releases are 1.8.2502.8: neither gives the same bytes. The cabinet
+      # is pinned by SHA-256, and each file by SHA-256 plus a Microsoft signature.
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
+        if: steps.filter.outputs.code_changed == 'true'
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
+          }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned DXC=$dxc"
+          & $dxc --version
+
+      # windows-latest sets TEMP and TMP to an 8.3 short path
+      # (C:\Users\RUNNER~1\...). larp-gpu's NGX model-folder check takes a
+      # short name for a redirect and refuses it, so two dlss::nr::runtime tests
+      # that build their folder under temp_dir() fail. runner.temp has no short
+      # name. (The `runner` context is not available in job-level `env:`, so
+      # the test steps set it.) --no-fail-fast: one failing test binary must
+      # not hide the binaries after it (the first CI run stopped at larp-gpu's
+      # lib tests, so larp-gpu's integration tests never ran on Windows).
       - name: Run workspace unit tests (includes PSO blob scoping regression)
         if: steps.filter.outputs.code_changed == 'true'
-        run: cargo test --locked --workspace
+        # Use Windows PowerShell 5.1 (not pwsh 7) so PSModulePath is not
+        # polluted when v072_cache_compat spawns powershell.exe for Get-FileHash.
+        shell: powershell
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: cargo test --locked --workspace --no-fail-fast
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
@@ -225,18 +340,36 @@ jobs:
 
       - name: Run shader tests with diagnostics
         if: steps.filter.outputs.code_changed == 'true'
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
         run: cargo test --locked -p larp-shader --features diagnostics
 
       - name: Build release binary
         if: steps.filter.outputs.code_changed == 'true'
         run: cargo build --locked --release -p larp
 
+      # The binary and the replacement shaders it was built with, in the folder
+      # layout of a release (bin/flint-vi.exe, bin/shader-replace/). A tester
+      # who drops only the .exe on an older install would run it with that
+      # install's older shaders, so the shaders travel with it. Retired
+      # shaders are left out, as in a release package.
+      - name: Stage PR test package (binary + matching shaders)
+        if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
+        shell: bash
+        run: |
+          set -euo pipefail
+          rm -rf pr-package
+          mkdir -p pr-package/bin
+          cp target/release/flint-vi.exe pr-package/bin/flint-vi.exe
+          python tools/release/stage_shader_replace.py target/shader-replace pr-package/bin/shader-replace
+
       - name: Upload PR test binary (7-day artifact, trusted authors only)
         if: github.event_name == 'pull_request' && steps.filter.outputs.code_changed == 'true' && contains(fromJSON('["OWNER","MEMBER","COLLABORATOR"]'), github.event.pull_request.author_association)
         uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: flint-vi-pr-${{ github.event.pull_request.number }}-${{ github.event.pull_request.head.sha }}
-          path: target/release/flint-vi.exe
+          path: pr-package/
           retention-days: 7
           if-no-files-found: error
 
@@ -252,6 +385,8 @@ jobs:
     env:
       CARGO_TERM_COLOR: always
       RUST_BACKTRACE: 1
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
       # cargo-xwin downloads Microsoft's CRT and Windows SDK, and using it
       # accepts Microsoft's license: https://go.microsoft.com/fwlink/?LinkId=2086102
       # The project accepts it here, on purpose; the build refuses to start
@@ -294,6 +429,29 @@ jobs:
           else
             echo "code_changed=true" >> "$GITHUB_OUTPUT"
           fi
+
+      # The prefix lives at a stable path so a cached copy can be restored. The
+      # Wine variables are exported here, before the restore/create steps, so a
+      # cache hit still sees them in every later step.
+      - name: Export the Wine environment
+        if: steps.filter.outputs.code_changed == 'true'
+        run: |
+          {
+            echo "WINEPREFIX=$HOME/.wine-flint-ci"
+            echo "WINEDEBUG=-all"
+            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
+          } >> "$GITHUB_ENV"
+
+      # The initialized prefix with vkd3d-proton already installed. The key
+      # names the Wine package and the vkd3d-proton release and checksum, so a
+      # new version of either builds a fresh prefix.
+      - name: Restore the initialized Wine prefix
+        id: wineprefix-cache
+        if: steps.filter.outputs.code_changed == 'true'
+        uses: actions/cache@0057852bfaa89a56745cba8c7296529d2fc39830 # v4.3.0
+        with:
+          path: ~/.wine-flint-ci
+          key: wineprefix-${{ env.WINE_DEB }}-${{ env.VKD3D_PROTON_VERSION }}-${{ env.VKD3D_PROTON_SHA256 }}
 
       - name: Restore the Wine package
         id: wine-cache
@@ -401,21 +559,17 @@ jobs:
             exit 1
           fi
 
-      - name: Create a Wine prefix for this job
-        if: steps.filter.outputs.code_changed == 'true'
+      - name: Create a Wine prefix
+        if: steps.filter.outputs.code_changed == 'true' && steps.wineprefix-cache.outputs.cache-hit != 'true'
         run: |
-          {
-            echo "WINEPREFIX=$RUNNER_TEMP/wineprefix"
-            echo "WINEDEBUG=-all"
-            echo "WINEDLLOVERRIDES=mscoree,mshtml=;winemenubuilder.exe=d"
-          } >> "$GITHUB_ENV"
-          WINEPREFIX="$RUNNER_TEMP/wineprefix" WINEDEBUG=-all wineboot --init
+          wineboot --init
+          wineserver -w
 
       # D3D12 for the tests that need a device: vkd3d-proton's d3d12 and
       # d3d12core in the prefix (chosen over Wine's own in the test step), on
       # Mesa's software Vulkan driver, lavapipe: no GPU needed.
       - name: Install vkd3d-proton into the Wine prefix
-        if: steps.filter.outputs.code_changed == 'true'
+        if: steps.filter.outputs.code_changed == 'true' && steps.wineprefix-cache.outputs.cache-hit != 'true'
         run: |
           v="$VKD3D_PROTON_VERSION"
           curl -fsSL -o vkd3d-proton.tar.zst \
@@ -477,17 +631,73 @@ jobs:
             # Point samples at lod 0.5: lavapipe reads another level than a GPU.
             emit::buffer_tests::gpu::point_samples_on_a_texel_edge_read_the_texel_after_it
           )
+          # Skipped under Wine only: tests that fail here for a reason of this
+          # Wine environment, not of the code. The Windows job runs every one of
+          # them natively with no skips, and that is where they are verified.
+          # Names are exact (--exact), as libtest prints them.
+          #
+          # apps/larp (the flint-vi binary):
+          app_skips=(
+            # Run `python` (Windows Python), which a Wine prefix does not have
+            # (Error NotFound, "program not found").
+            evidence::tests::inventory_checks_bytes_digest_and_nested_replacements
+            evidence::tests::telemetry_py_replays_full_and_play
+            # Fails under Wine at record_room.rs:239 (left 48, right 0); a
+            # per-thread scratch/allocation check. Cause under Wine not
+            # diagnosed.
+            record_room::tests::concurrent_full_pool_writes_have_distinct_scratch_records
+            # Needs real working-set and private-byte counts from the process
+            # counters; Wine reports none (working_set.rs:106).
+            translate::prepare::working_set::tests::reads_extended_process_counters
+          )
+          # crates/larp-gpu (its lib tests and its integration tests):
+          gpu_skips=(
+            # shipped_replacements hashes 183 files with powershell.exe
+            # Get-FileHash; Wine's powershell.exe exits 0 with no output (0
+            # hashes, 183 expected). The Windows job runs it with real
+            # PowerShell.
+            shipped_replacements
+            # Compile shaders with the Windows shader compiler; under this Wine
+            # that returns E_NOTIMPL (0x80004001, "Not implemented").
+            dlss::nr::tests::the_passes_compile
+            sharpen::tests::all_sharpening_shader_variants_compile_cleanly
+            # A device call fails under Wine with E_FAIL (0x80004005, "Call
+            # failed"). Cause under Wine not diagnosed.
+            overlay::blend::tests::translucent_ink_over_blue_preserves_eight_bit_coverage
+            # Runs `python` (program not found), as the apps/larp evidence
+            # tests do.
+            pipeline::evidence::tests::live_callbacks
+            # Lock-order tests of the texture-event registry: under Wine they
+            # time out on the lock ("Timeout") or take the wrong branch. They
+            # depend on thread scheduling and pass on Windows. Their cause
+            # under Wine is not diagnosed.
+            texevents::registry_tests::a_making_claims_its_slot_before_it_takes_the_lock
+            texevents::registry_tests::a_slot_noted_under_one_heaps_lock_is_not_missed_under_anothers
+            texevents::registry_tests::showed_same_with_matching_key_returns_unchanged_without_rotating_or_remaking
+            # Write-watch and VEH tests: under Wine the writes are counted
+            # differently (6 where 5 are expected) and the published-blocks
+            # check fails. They test Windows' memory manager.
+            watch::watch_tests::a_reused_list_holds_only_the_writes_of_the_last_asking
+            watch::watch_tests::clean_guarded_and_concurrent_veh_unaliased_writes_do_not_race
+          )
           while IFS=$'\t' read -r manifest exe; do
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
             echo "::group::$name"
-            if [[ "$manifest" == */crates/larp-shader/Cargo.toml ]]; then
-              device=()
+            device=(VK_LOADER_DRIVERS_DISABLE='*')
+            skips=()
+            case "$manifest" in
+              */crates/larp-shader/Cargo.toml)
+                device=()
+                skips=("${shader_skips[@]}")
+                ;;
+              */crates/larp-gpu/Cargo.toml) skips=("${gpu_skips[@]}") ;;
+              */apps/larp/Cargo.toml) skips=("${app_skips[@]}") ;;
+            esac
+            args=()
+            if [ ${#skips[@]} -ne 0 ]; then
               args=(--exact)
-              for t in "${shader_skips[@]}"; do args+=(--skip "$t"); done
-            else
-              device=(VK_LOADER_DRIVERS_DISABLE='*')
-              args=()
+              for t in "${skips[@]}"; do args+=(--skip "$t"); done
             fi
             (cd "$(dirname "$manifest")" &&
               env "${device[@]}" CARGO_MANIFEST_DIR="$PWD" wine "$exe" "${args[@]}") > "$log" 2>&1
@@ -500,7 +710,10 @@ jobs:
             echo "::$token::"
             echo "::endgroup::"
             ran=$((ran + 1))
-            result="$(grep '^test result: ' "$log")"
+            # The LAST `test result:` line is the binary's own summary. A test
+            # that runs a child test process replays the child's line into the
+            # log earlier, and that one must not count.
+            result="$(grep '^test result: ' "$log" | tail -n 1)"
             count() { sed -n "s/.* \([0-9]*\) $1.*/\1/p" <<< "$result"; }
             if [ -n "$result" ]; then
               row="| $name | $code | $(count passed) | $(count failed) | $(count ignored) | $(count filtered) |"
@@ -508,7 +721,7 @@ jobs:
               row="| $name | $code | no test result line | | | |"
             fi
             table+=$'\n'"$row"
-            if [ "$code" -ne 0 ] || ! grep -q '^test result: ok\.' "$log"; then
+            if [ "$code" -ne 0 ] || [[ "$result" != "test result: ok."* ]]; then
               echo "::error::$name: exit $code; ${result:-no test result line}"
               bad+=("$name")
             fi

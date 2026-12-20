@@ -117,7 +117,7 @@ static SHOWN: Mutex<Option<std::collections::HashSet<([u64; DEPTH], usize)>>> = 
 /// root views are named with it too ([`view`]).
 pub(crate) fn observing() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
-    *ON.get_or_init(|| std::env::var_os("LARP_WRITERS").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")))
+    *ON.get_or_init(|| std::env::var_os("LARP_WRITERS").is_some_and(|v| v == "1"))
 }
 static VIEWS: Mutex<Option<HashMap<([u64; DEPTH], u8), Seen>>> = Mutex::new(None);
 /// Those of them the engine's setters gave no size for (`crate::rootsize`).
@@ -330,7 +330,7 @@ pub(crate) fn report() {
                 s.highest,
                 chain(&key.0),
                 match layers_frame(&key.0) {
-                    Some(off) => format!(" (the layer's write, at larp.exe+{off:#x})"),
+                    Some(off) => format!(" (the layer's write, at flint-vi.exe+{off:#x})"),
                     None => String::new(),
                 },
                 at_words(&w.at),

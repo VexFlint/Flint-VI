@@ -142,7 +142,7 @@ fn read_config() -> Option<Config> {
         copies: var("LARP_RECORD_COPIES", 64u32),
         consts: var("LARP_RECORD_CONSTANTS", 512u32),
         ring: mb("LARP_RECORD_RING_MB", 2048),
-        flash: std::env::var_os("LARP_RECORD_FLASH").is_some_and(|v| v.to_str().is_some_and(|s| s.trim() == "1")),
+        flash: std::env::var_os("LARP_RECORD_FLASH").is_some_and(|v| v == "1"),
         crop,
         depth: var("LARP_RECORD_DEPTH", 1u32) != 0,
         pool: mb("LARP_RECORD_POOL_MB", 1024),
@@ -1225,7 +1225,7 @@ fn trigger(frame: u64, why: String, named: u64) {
 fn base() -> PathBuf {
     crate::capture::folder()
         .cloned()
-        .or_else(|| larp_core::config::env_path("LARP_DATA_DIR"))
+        .or_else(|| std::env::var_os("LARP_DATA_DIR").map(PathBuf::from))
         .unwrap_or_else(|| PathBuf::from("."))
 }
 
@@ -1484,7 +1484,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
     let Some(host) = crate::host::host() else { return 0 };
     let mut saver = lock(&SAVER);
     if saver.is_none() {
-        let list = host.new_closed_list().ok();
+        let list = host.new_closed_list_for(false).ok();
         let staging = buffer(D3D12_HEAP_TYPE_READBACK, STAGING, D3D12_RESOURCE_STATE_COPY_DEST);
         if let (Some(list), Some(staging)) = (list, staging) {
             *saver = Some(Saver { list, staging });
@@ -1524,6 +1524,7 @@ fn read_back(ring: &ID3D12Resource, reads: &[(u64, u64, PathBuf, Option<[u32; 5]
             at.push(offset);
             offset += r.1;
         }
+        s.list.note_gpu_work();
         s.list.close();
         host.execute(&[&s.list]);
         let mut data = std::ptr::null_mut();
