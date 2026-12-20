@@ -1,6 +1,12 @@
 // Full Japanese (ja) launcher translations for Flint.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "About Flint": "Flint について",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "GPL-3.0-or-later ライセンスのフリーソフトウェアです。VODKA (skuza-oss/vodka) と LARP (larpcity/larp) を基盤とし、上流のクレジットとセーブデータのパスをすべて維持しています。",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "深いオブシディアンバイオレットとアメジスト",
+  "Ember": "エンバー",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "AMD GPU で入力遅延を軽減します。フレーム生成の動作中は自動的にオフになります。",
   "Launcher and core builds differ. Shader preparation may fail.": "ランチャーとコアのビルドが異なります。シェーダーの準備に失敗する可能性があります。",
   "No matching bundled vodka.exe found.": "一致する同梱の vodka.exe が見つかりません。",
   "Use bundled vodka.exe": "同梱の vodka.exe を使う",

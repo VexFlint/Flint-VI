@@ -97,7 +97,7 @@ test('declining the System confirmation modal blocks runtime download completely
   assert.equal(s.tab, 'System')
   assert.equal(s.confirmations.length, 1)
   assert.match(s.confirmations[0].body, /Package dlss/)
-  assert.match(s.confirmations[0].body, /MB/)
+  assert.match(s.confirmations[0].body, /~47 MiB/)
   assert.match(s.confirmations[0].body, /NVIDIA Corporation/)
   assert.match(s.confirmations[0].body, /NVIDIA DLSS SDK License/)
   assert.deepEqual(s.calls, [])

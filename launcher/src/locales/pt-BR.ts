@@ -1,4 +1,8 @@
 export default {
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "Violeta-obsidiana profundo e ametista",
+  "Ember": "Brasa",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "Reduz a latência de entrada em GPUs AMD. Desliga automaticamente com a geração de quadros ativa.",
   "About Flint": "Sobre o Flint",
   "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "Software livre sob GPL-3.0-or-later. Baseado no VODKA (skuza-oss/vodka) e no LARP (larpcity/larp), mantendo os créditos originais e as pastas de saves intactas.",
   "Launcher and core builds differ. Shader preparation may fail.": "O launcher e o núcleo são de compilações diferentes. A preparação de shaders pode falhar.",

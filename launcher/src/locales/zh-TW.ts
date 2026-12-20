@@ -1,6 +1,12 @@
 // Traditional Chinese launcher translations.
 // Adapted from the Simplified Chinese catalog with OpenCC and Taiwan-specific wording.
 export default {
+  "About Flint": "關於 Flint",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "遵循 GPL-3.0-or-later 授權的自由軟體。基於 VODKA (skuza-oss/vodka) 與 LARP (larpcity/larp) 建構，完整保留所有上游署名與存檔路徑。",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "深黑曜紫配紫水晶",
+  "Ember": "餘燼",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "降低 AMD 顯示卡的輸入延遲。影格生成運作時會自動關閉。",
   "Launcher and core builds differ. Shader preparation may fail.": "啟動器與核心的組建版本不同，著色器準備可能失敗。",
   "No matching bundled vodka.exe found.": "找不到相符的隨附 vodka.exe。",
   "Use bundled vodka.exe": "使用隨附的 vodka.exe",

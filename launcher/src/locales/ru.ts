@@ -1,5 +1,11 @@
 // English keys are also the fallback strings used by the launcher.
 export default {
+  "About Flint": "О Flint",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "Свободное ПО под лицензией GPL-3.0-or-later. Основано на VODKA (skuza-oss/vodka) и LARP (larpcity/larp) с полным сохранением авторства исходных проектов и путей к сохранениям.",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "Глубокий обсидианово-фиолетовый и аметист",
+  "Ember": "Угли",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "Снижает задержку ввода на видеокартах AMD. Автоматически отключается при генерации кадров.",
   "Launcher and core builds differ. Shader preparation may fail.": "Сборки лаунчера и ядра различаются. Подготовка шейдеров может завершиться ошибкой.",
   "No matching bundled vodka.exe found.": "В комплекте нет подходящего vodka.exe.",
   "Use bundled vodka.exe": "Использовать vodka.exe из комплекта",

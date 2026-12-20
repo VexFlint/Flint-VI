@@ -1,6 +1,12 @@
 // Full Korean (ko) launcher translations for Flint.
 // English source text is the fallback and the lookup key. Keep numbered placeholders ({0}, {1}, ...) intact.
 export default {
+  "About Flint": "Flint 정보",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "GPL-3.0-or-later 라이선스를 따르는 자유 소프트웨어입니다. VODKA (skuza-oss/vodka) 및 LARP (larpcity/larp)를 기반으로 하며 모든 원본 크레딧과 세이브 경로를 그대로 유지합니다.",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "깊은 옵시디언 바이올렛과 애머시스트",
+  "Ember": "엠버 (Ember)",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "AMD GPU에서 입력 지연을 줄입니다. 프레임 생성이 작동하는 동안에는 자동으로 꺼집니다.",
   "Launcher and core builds differ. Shader preparation may fail.": "런처와 코어의 빌드가 다릅니다. 셰이더 준비에 실패할 수 있습니다.",
   "No matching bundled vodka.exe found.": "빌드가 일치하는 동봉된 vodka.exe를 찾지 못했습니다.",
   "Use bundled vodka.exe": "동봉된 vodka.exe 사용",

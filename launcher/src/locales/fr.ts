@@ -1,6 +1,12 @@
 // Traduction française du lanceur Flint.
 // La clé est le texte anglais source ; utilisez les mêmes arguments numérotés ({0}, {1}…) dans la traduction.
 export default {
+  "About Flint": "À propos de Flint",
+  "Free software under GPL-3.0-or-later. Built upon VODKA (skuza-oss/vodka) and LARP (larpcity/larp), keeping all upstream credits and save paths intact.": "Logiciel libre sous licence GPL-3.0-or-later. Basé sur VODKA (skuza-oss/vodka) et LARP (larpcity/larp), en conservant tous les crédits d’origine et les dossiers de sauvegarde intacts.",
+  "AMD Anti-Lag 2": "AMD Anti-Lag 2",
+  "Deep obsidian violet & amethyst": "Violet obsidienne profond et améthyste",
+  "Ember": "Braise",
+  "Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.": "Réduit la latence d’entrée sur les GPU AMD. Se désactive automatiquement pendant la génération d’images.",
   "Launcher and core builds differ. Shader preparation may fail.": "Le lanceur et le cœur proviennent de versions différentes. La préparation des shaders risque d’échouer.",
   "No matching bundled vodka.exe found.": "Aucun fichier vodka.exe fourni ne correspond au lanceur.",
   "Use bundled vodka.exe": "Utiliser le vodka.exe fourni",
