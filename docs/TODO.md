@@ -63,8 +63,14 @@ Steps, in order (each one has its check):
       shadows in `afeea48bbb9913ad` (`T1[10]` `R16_UINT` `57`, `1280x720`, `uav=true`, with `T1[7]` `R32F` and
       `T1[9]` `RG16F` at `2560x1440`). Direct AMD runtime log of `OMSetRenderTargets` G-buffer match (`gbuffer::active`)
       was still gated on `rr::ready()` and will be enabled in Step 3.
-- [ ] Gate `LARP_FSR_RR=1` inside the game: run the denoiser on the mapped signals, skip the title's own
-      denoise pass, feed the result to the FSR upscaler afterwards (Ray Regeneration does no TAA).
+- [ ] Gate `LARP_FSR_RR=1` inside the game (Step 3A reflections: codigo pronto, aguardando A/B):
+      `gbuffer::active()` enabled under `LARP_FSR_RR=1`; `crates/larp-gpu/src/rr/fsr.rs` intercepts
+      `63381c3250b287fa` / `ff6fdf23ce0b9048` once per `(frame, T1[8])` before title bind (`draw.rs`), runs
+      `prepare` (`cs_5_1`) -> `ffxDispatch(INDIRECT_SPECULAR)` at `T1[8].GetDesc()` size -> `compose` (`cs_5_1`)
+      in-place into `T1[8]` (keeping `SpatialFilter*` + title history intact in mode 3A, silent fallback on
+      missing inputs/non-RDNA4/missing DLL, 5s coverage log). Checked: `cargo xwin check --workspace`, `clippy`
+      clean on touched files, Wine `rr::` (`33/33`, 1 ignored) and `draw::` (`125/125`, 2 ignored); not yet
+      tested live on GPU / in-game A/B.
 - [ ] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default until tested.
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
       in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits.

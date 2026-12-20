@@ -8655,6 +8655,7 @@ impl State {
             once!("dispatch: dropped, with a graphics pipeline");
             return;
         }
+        self.maybe_denoise_fsr_rr(list, p);
         if !self.bind(list, p, true) {
             #[cfg(feature = "diagnostics")]
             my_counter_shard().failed(PrepPath::Direct, PrepFailure::Bind);
@@ -9615,6 +9616,34 @@ impl State {
         match view {
             View::Shader(r, _) | View::Unordered(r, ..) => Some(r),
             _ => None,
+        }
+    }
+
+    fn maybe_denoise_fsr_rr(&mut self, list: &HostList, p: &HostPipeline) {
+        if !crate::rr::fsr_rr_active()
+            || !p.stages.iter().any(|s| crate::rr::fsr::is_reflection_filter_hash(&s.shader.hash))
+        {
+            return;
+        }
+        let Some(radiance) = self.resolve_table_resource(true, 1, 8 * 8) else {
+            return;
+        };
+        let proj_words = self.probe_view_words(true, 1, 8, 0, 19);
+        let view_words = self.probe_view_words(true, 1, 11 * 8, 0, 51);
+        let recorded = crate::rr::fsr::try_denoise_reflections(
+            list,
+            crate::rr::fsr::Slots {
+                radiance,
+                hit: self.resolve_table_resource(true, 1, 2 * 8),
+                depth: self.resolve_table_resource(true, 1, 7 * 8),
+                rays: self.resolve_table_resource(true, 1, 4 * 8),
+                motion: self.resolve_table_resource(true, 0, 66 * 8),
+            },
+            &proj_words,
+            &view_words,
+        );
+        if recorded {
+            self.after_foreign(list);
         }
     }
 
@@ -13850,7 +13879,10 @@ impl State {
                 #[cfg(feature = "diagnostics")]
                 PrepPath::Indirect,
             ),
-            DISPATCH => self.bind(list, p, true),
+            DISPATCH => {
+                self.maybe_denoise_fsr_rr(list, p);
+                self.bind(list, p, true)
+            }
             _ => false,
         };
         if !ran {

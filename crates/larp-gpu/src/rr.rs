@@ -7,6 +7,7 @@
 //! DLSS Super Resolution transparently on any frame whose G-buffer or HDR input is absent.
 
 mod convert;
+pub(crate) mod fsr;
 pub(crate) mod gbuffer;
 
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicU8, Ordering::*};
@@ -30,7 +31,7 @@ fn guide_age_limit(value: &str) -> u64 {
     value.trim().parse::<u64>().unwrap_or(MAX_FRESH_FRAMES).clamp(1, MAX_FRESH_FRAMES)
 }
 
-fn fresh_frames() -> u64 {
+pub(super) fn fresh_frames() -> u64 {
     static LIMIT: OnceLock<u64> = OnceLock::new();
     *LIMIT.get_or_init(|| guide_age_limit(&std::env::var("LARP_RR_FRESH_FRAMES").unwrap_or_default()))
 }
@@ -85,11 +86,15 @@ pub(crate) fn ready() -> bool {
     asked() && crate::dlss::rr_available() && !GIVEN_UP.load(Relaxed)
 }
 
-/// True when `LARP_FSR_RR=1` enables the read-only AMD Ray Regeneration
-/// signal-mapping log (`map-only` mode for v0.5.2 Step 2).
+/// True when `LARP_FSR_RR=1` enables AMD Ray Regeneration (v0.5.2 Step 3)
+/// and the Step 2 signal-mapping log.
+pub(crate) fn fsr_rr_active() -> bool {
+    static ACTIVE: OnceLock<bool> = OnceLock::new();
+    *ACTIVE.get_or_init(|| env_flag("LARP_FSR_RR").unwrap_or(false))
+}
+
 pub(crate) fn fsr_rr_map_only() -> bool {
-    static MAP_ONLY: OnceLock<bool> = OnceLock::new();
-    *MAP_ONLY.get_or_init(|| env_flag("LARP_FSR_RR").unwrap_or(false))
+    fsr_rr_active()
 }
 
 const FSR_RR_STATIC_CANDIDATES: &[&str] = &[
@@ -316,7 +321,7 @@ impl Map {
     }
 }
 
-fn map() -> Option<Result<&'static Map, &'static str>> {
+pub(super) fn map() -> Option<Result<&'static Map, &'static str>> {
     static MAP: OnceLock<Option<Result<Map, String>>> = OnceLock::new();
     MAP.get_or_init(|| {
         let raw = std::env::var("LARP_RR_GBUFFER")
