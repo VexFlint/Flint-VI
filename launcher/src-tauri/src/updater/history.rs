@@ -2,8 +2,8 @@
 use super::*;
 use serde::de::DeserializeOwned;
 
-// v0.4.15 introduced the shared launcher/core build stamp.
-const FIRST_PAIRED_BUILD: &str = "0.4.15";
+// v0.5.0 introduced the paired Flint Launcher + core build stamp on GitHub.
+const FIRST_PAIRED_BUILD: &str = "0.5.0";
 
 pub(super) fn stable(tag: &str) -> Option<SemVer> {
     let version = parse_semver(tag)?;
@@ -11,7 +11,7 @@ pub(super) fn stable(tag: &str) -> Option<SemVer> {
 }
 
 fn rollback_version(tag: &str) -> Result<SemVer> {
-    let version = stable(tag).context("Choose a stable release tag such as v0.6.2")?;
+    let version = stable(tag).context("Choose a stable release tag such as v0.5.3")?;
     ensure!(
         version >= parse_semver(FIRST_PAIRED_BUILD).unwrap()
             && version < parse_semver(CURRENT_VERSION).context("Invalid launcher version")?,
@@ -88,7 +88,8 @@ fn info(source: Source, release: GitHubRelease, requested: Option<&str>) -> Resu
         );
         Ok(file)
     };
-    let zip = asset(ASSET_NAME)?;
+    let zip_name = asset_name(tag);
+    let zip = asset(&zip_name)?;
     let sums = asset(CHECKSUMS_NAME)?;
     ensure!(
         (1..=MAX_RELEASE_ZIP).contains(&zip.size) && (1..=65536).contains(&sums.size),
@@ -155,12 +156,22 @@ pub fn previous_releases() -> Result<Vec<UpdateInfo>> {
 
 // The checksum authenticates the ZIP against the release metadata. Check the
 // actual payload as well to catch mislabelled or mixed release artifacts.
+// Accepts both Windows PE (MZ) and Linux ELF (\x7fELF) executables, and
+// recognizes VODKA-BUILD-ID: (v0.5.0+) as well as FLINT-BUILD-ID:.
 pub(super) fn build_stamp(exe: &[u8]) -> Result<&[u8]> {
-    ensure!(exe.starts_with(b"MZ"), "Not a Flint executable");
+    ensure!(
+        exe.starts_with(b"MZ") || exe.starts_with(b"\x7fELF"),
+        "Not a Flint executable"
+    );
     let mut stamp = None;
-    for (offset, _) in exe.iter().enumerate().filter(|(_, b)| **b == b'V') {
+    for (offset, _) in exe
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(**b, b'V' | b'F'))
+    {
         let Some(id) = exe[offset..]
             .strip_prefix(b"VODKA-BUILD-ID:")
+            .or_else(|| exe[offset..].strip_prefix(b"FLINT-BUILD-ID:"))
             .and_then(|tail| tail.get(..28))
         else {
             continue;
@@ -187,13 +198,60 @@ pub(super) fn launcher_backup(bytes: &[u8]) -> bool {
     build_stamp(bytes).is_ok() && bytes.windows(CONFIG.len()).any(|word| word == CONFIG)
 }
 
+fn elf_source_version(launcher: &[u8], expected_commit_prefix: &[u8]) -> Result<String> {
+    let mut found = None;
+    for (offset, _) in launcher
+        .iter()
+        .enumerate()
+        .filter(|(_, b)| matches!(**b, b'V' | b'F'))
+    {
+        let Some(tail) = launcher[offset..]
+            .strip_prefix(b"VODKA-SOURCE:")
+            .or_else(|| launcher[offset..].strip_prefix(b"FLINT-SOURCE:"))
+        else {
+            continue;
+        };
+        let Some(end) = tail.iter().take(96).position(|b| *b == b';') else {
+            continue;
+        };
+        let Some(raw) = std::str::from_utf8(&tail[..end]).ok() else {
+            continue;
+        };
+        let Some((commit, ver)) = raw.split_once(':') else {
+            continue;
+        };
+        if commit.len() == 40
+            && commit.bytes().all(|b| b.is_ascii_hexdigit())
+            && commit.as_bytes()[..12].eq_ignore_ascii_case(expected_commit_prefix)
+        {
+            ensure!(
+                found.as_deref().is_none_or(|prev| prev == ver),
+                "Conflicting Flint launcher versions"
+            );
+            found = Some(ver.to_owned());
+        }
+    }
+    found.context("Missing Flint source version stamp")
+}
+
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
     let version = rollback_version(tag)?;
+    ensure!(core.starts_with(b"MZ"), "Not a Flint core executable");
+    let stamp = build_stamp(core)?;
     ensure!(
-        build_stamp(core)? == build_stamp(launcher)?,
+        stamp == build_stamp(launcher)?,
         "Launcher and runner builds do not match"
     );
-    // Tauri writes both file and product versions in VS_FIXEDFILEINFO.
+    if launcher.starts_with(b"\x7fELF") {
+        let expected = format!("{}.{}.{}", version.major, version.minor, version.patch);
+        let reported = elf_source_version(launcher, &stamp[..12])?;
+        ensure!(
+            reported == expected,
+            "Downloaded launcher does not report version {tag}"
+        );
+        return Ok(());
+    }
+    // Tauri writes both file and product versions in VS_FIXEDFILEINFO on Windows PE.
     // Include its resource key and padding to avoid matching a stray DWORD.
     let ms =
         u32::from(u16::try_from(version.major)?) << 16 | u32::from(u16::try_from(version.minor)?);
@@ -217,6 +275,7 @@ mod tests {
     use super::*;
 
     fn fixture(source: Source, tag: &str) -> GitHubRelease {
+        let zip_name = asset_name(tag);
         GitHubRelease {
             tag_name: tag.into(),
             name: None,
@@ -224,7 +283,7 @@ mod tests {
             html_url: format!("{}/tag/{tag}", source.page()),
             draft: false,
             prerelease: false,
-            assets: [ASSET_NAME, CHECKSUMS_NAME]
+            assets: [zip_name.as_str(), CHECKSUMS_NAME]
                 .map(|name| GitHubAsset {
                     name: name.into(),
                     size: 42,
@@ -245,20 +304,21 @@ mod tests {
             "v0.5.0/../",
             "v0.5.0+local",
             "v0.5.1-beta",
-            "v0.4.14",
+            "v0.4.15",
+            "v0.5.2.1",
             "v999.0.0",
             &format!("v{CURRENT_VERSION}"),
         ] {
             assert!(rollback_version(tag).is_err(), "{tag}");
         }
-        assert!(rollback_version("v0.4.15").is_ok());
+        assert!(rollback_version("v0.5.0").is_ok());
     }
 
     #[test]
     fn history_excludes_incomplete_drafts_and_duplicates_and_sorts_numerically() {
         let source = Source::GitHub;
         let mut input: Vec<_> = [
-            "v0.4.15", "v0.4.16", "v0.4.15", "v0.4.10", "v0.4.17", "v0.4.18", "v0.4.19", "v0.4.20",
+            "v0.5.0", "v0.5.1", "v0.5.0", "v0.4.5", "v0.5.2", "v0.5.2", "v0.5.2", "v0.5.2",
         ]
         .map(|tag| fixture(source, tag))
         .into();
@@ -271,19 +331,19 @@ mod tests {
                 .into_iter()
                 .map(|i| i.latest_version)
                 .collect::<Vec<_>>(),
-            ["0.4.16", "0.4.15"]
+            ["0.5.1", "0.5.0"]
         );
     }
 
     #[test]
     fn github_must_match_requested_tag_and_all_urls() {
         let source = Source::GitHub;
-        let tag = "v0.4.15";
+        let tag = "v0.5.1";
         assert!(info(source, fixture(source, tag), Some(tag)).is_ok());
-        assert!(info(source, fixture(source, tag), Some("v0.4.16")).is_err());
+        assert!(info(source, fixture(source, tag), Some("v0.5.2")).is_err());
         let mut bad = fixture(source, tag);
         bad.assets[1].browser_download_url =
-            "https://evil.example.com/VexFlint/Flint-VI/releases/download/v0.4.15/SHA256SUMS.txt"
+            "https://evil.example.com/VexFlint/Flint-VI/releases/download/v0.5.1/SHA256SUMS.txt"
                 .into();
         assert!(info(source, bad, Some(tag)).is_err());
         let mut dup = fixture(source, tag);
@@ -292,20 +352,28 @@ mod tests {
     }
 
     #[test]
-    fn launcher_must_match_tag_and_core_stamp() {
+    fn launcher_must_match_tag_and_core_stamp_on_pe_and_elf() {
         let core = b"MZ...VODKA-BUILD-ID:123456789abc-20261212000000;";
         let mut exe = core.to_vec();
         for c in "VS_VERSION_INFO\0\0".encode_utf16() {
             exe.extend(c.to_le_bytes());
         }
-        for word in [0xfeef04bdu32, 0x10000, 4, 15 << 16, 4, 15 << 16] {
+        for word in [0xfeef04bdu32, 0x10000, 5, 1 << 16, 5, 1 << 16] {
             exe.extend(word.to_le_bytes());
         }
-        verify_pair("v0.4.15", core, &exe).unwrap();
-        assert!(verify_pair("v0.4.16", core, &exe).is_err());
+        verify_pair("v0.5.1", core, &exe).unwrap();
+        assert!(verify_pair("v0.5.2", core, &exe).is_err());
         exe[20] = b'f';
-        assert!(verify_pair("v0.4.15", core, &exe).is_err());
+        assert!(verify_pair("v0.5.1", core, &exe).is_err());
         assert!(build_stamp(b"MZ...VODKA-BUILD-ID:dev;").is_err());
+
+        let mut elf = b"\x7fELF...VODKA-BUILD-ID:123456789abc-20261212000000;".to_vec();
+        elf.extend_from_slice(
+            b"VODKA-SOURCE:123456789abc0000000000000000000000000000:0.5.1;launcher-config.json",
+        );
+        assert!(launcher_backup(&elf));
+        verify_pair("v0.5.1", core, &elf).unwrap();
+        assert!(verify_pair("v0.5.0", core, &elf).is_err());
     }
 
     #[test]

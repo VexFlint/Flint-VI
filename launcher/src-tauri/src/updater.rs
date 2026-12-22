@@ -64,9 +64,17 @@ impl Source {
         }
     }
 }
-pub const ASSET_NAME: &str = "vodka-win64.zip";
+pub const ARCHIVE_FLAVOR: &str = if cfg!(target_os = "linux") {
+    "linux-proton"
+} else {
+    "windows"
+};
 pub const CHECKSUMS_NAME: &str = "SHA256SUMS.txt";
 pub const CURRENT_VERSION: &str = env!("CARGO_PKG_VERSION");
+
+pub fn asset_name(tag: &str) -> String {
+    format!("Flint-VI-{tag}-{ARCHIVE_FLAVOR}.zip")
+}
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
@@ -386,10 +394,11 @@ fn download_verified_zip(
     info: &UpdateInfo,
     dir: &Path,
 ) -> Result<NamedTempFile> {
+    let zip_name = asset_name(&format!("v{}", info.latest_version));
     let asset_url = info
         .asset_url
         .as_deref()
-        .context("Release is missing vodka-win64.zip")?;
+        .with_context(|| format!("Release is missing {zip_name}"))?;
     ensure!(
         allowed_update_url(asset_url),
         "Refusing download from an unknown host"
@@ -419,8 +428,8 @@ fn download_verified_zip(
         sums_resp.status()
     );
     let sums_text = history::response_text(sums_resp, 64 * 1024).context("Reading SHA256SUMS.txt")?;
-    let expected_hash = parse_checksum(&sums_text, ASSET_NAME)
-        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {ASSET_NAME}"))?;
+    let expected_hash = parse_checksum(&sums_text, &zip_name)
+        .with_context(|| format!("SHA256SUMS.txt did not contain a SHA-256 entry for {zip_name}"))?;
 
     emit_progress(
         app,
@@ -430,7 +439,7 @@ fn download_verified_zip(
         info.asset_size,
     );
     let mut response = retry_interrupted_get(|| client.get(asset_url).send())
-        .context("Downloading vodka-win64.zip")?;
+        .with_context(|| format!("Downloading {zip_name}"))?;
     ensure!(
         response.status().is_success(),
         "Update download returned HTTP {}",
@@ -488,15 +497,15 @@ fn download_verified_zip(
         downloaded,
         total,
     );
-    verify_checksum(hasher, &expected_hash)?;
+    verify_checksum(hasher, &zip_name, &expected_hash)?;
     Ok(temp)
 }
 
-fn verify_checksum(hasher: Sha256, expected_hash: &str) -> Result<()> {
+fn verify_checksum(hasher: Sha256, zip_name: &str, expected_hash: &str) -> Result<()> {
     let actual_hash = format!("{:x}", hasher.finalize());
     ensure!(
         actual_hash.eq_ignore_ascii_case(expected_hash),
-        "SHA-256 mismatch for {ASSET_NAME}: expected {expected_hash}, got {actual_hash}"
+        "SHA-256 mismatch for {zip_name}: expected {expected_hash}, got {actual_hash}"
     );
     Ok(())
 }
@@ -532,11 +541,48 @@ fn update_shader_name(name: &str) -> bool {
         )
 }
 
+/// Strip the outer `Flint-VI-v<ver>-{windows,linux-proton}/` folder carried by
+/// official release ZIPs while keeping flat archive paths unchanged.
+fn strip_release_prefix_str(trimmed: &str) -> &str {
+    if let Some((first, rest)) = trimmed.split_once('/')
+        && !rest.is_empty()
+        && let Some(mid) = first.strip_prefix("Flint-VI-v")
+        && let Some(ver) = mid
+            .strip_suffix("-windows")
+            .or_else(|| mid.strip_suffix("-linux-proton"))
+        && !ver.is_empty()
+        && ver
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_'))
+    {
+        return rest;
+    }
+    trimmed
+}
+
+fn valid_shader_subpath<'a>(mut iter: impl Iterator<Item = Component<'a>>) -> bool {
+    let Some(file) = iter.next().and_then(|c| c.as_os_str().to_str()) else {
+        return false;
+    };
+    if file == "nvidia-od" {
+        let Some(nested) = iter.next().and_then(|c| c.as_os_str().to_str()) else {
+            return false;
+        };
+        if Path::new(crate::pcsetup::SHADOW_OD).file_name() != Some(nested.as_ref()) {
+            return false;
+        }
+    } else if !update_shader_name(file) {
+        return false;
+    }
+    iter.next().is_none()
+}
+
 /// Relative path allowed to be extracted from a Flint release archive.
-/// Never touches `data/`, `cache/`, runtime DLL folders, `launcher-config.json`, or game files.
+/// Never touches `data/`, `cache/`, optional user runtime DLL folders (`bin/dlss`,
+/// `bin/streamline`, `bin/D3D12`, `bin/mfg`), `launcher-config.json`, or game files.
 fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let normalized = raw.replace('\\', "/");
-    let trimmed = normalized.trim_start_matches("./");
+    let trimmed = strip_release_prefix_str(normalized.trim_start_matches("./"));
     if trimmed.is_empty() || trimmed.ends_with('/') {
         return None;
     }
@@ -544,7 +590,17 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let mut clean = PathBuf::new();
     for comp in path.components() {
         match comp {
-            Component::Normal(part) => clean.push(part),
+            Component::Normal(part) => {
+                let s = part.to_str()?;
+                if s.is_empty()
+                    || s.ends_with([' ', '.'])
+                    || s.contains(':')
+                    || s.bytes().any(|b| b < 0x20)
+                {
+                    return None;
+                }
+                clean.push(part);
+            }
             _ => return None,
         }
     }
@@ -553,33 +609,92 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
     let second = iter.next();
     match (first, second) {
         (
-            "vodka.exe" | "larp.exe" | "vodka-launcher.exe" | "LICENSE" | "README.md"
+            "Flint-Launcher.exe"
+            | "flint-launcher"
+            | "flint-vi.exe"
+            | "vodka.exe"
+            | "larp.exe"
+            | "vodka-launcher.exe"
+            | "LICENSE"
+            | "README.md"
+            | "THIRD-PARTY-NOTICES.md"
+            | "ABOUT.md"
+            | "VERSION"
             | "CHANGELOG.md",
             None,
         ) => Some(clean),
+        ("bin", Some(sub)) => match sub.as_os_str().to_str()? {
+            "flint-vi.exe" | "SDL3.dll" | "sdl3-license.txt" if iter.next().is_none() => {
+                Some(clean)
+            }
+            "fsr"
+                if matches!(
+                    iter.next()?.as_os_str().to_str()?,
+                    "amd_fidelityfx_loader_dx12.dll"
+                        | "amd_fidelityfx_upscaler_dx12.dll"
+                        | "amd_fidelityfx_framegeneration_dx12.dll"
+                        | "LICENSE.md"
+                ) && iter.next().is_none() =>
+            {
+                Some(clean)
+            }
+            "xess"
+                if matches!(
+                    iter.next()?.as_os_str().to_str()?,
+                    "libxess.dll"
+                        | "libxess_fg.dll"
+                        | "libxell.dll"
+                        | "LICENSE.txt"
+                        | "third-party-programs.txt"
+                ) && iter.next().is_none() =>
+            {
+                Some(clean)
+            }
+            "shader-replace" if valid_shader_subpath(iter) => Some(clean),
+            _ => None,
+        },
         ("linux", Some(file))
             if iter.next().is_none()
-                && matches!(file.as_os_str().to_str()?, "setup.sh" | "run.sh" | "common.sh" | "README.md") =>
+                && matches!(
+                    file.as_os_str().to_str()?,
+                    "setup.sh"
+                        | "run.sh"
+                        | "common.sh"
+                        | "bench.sh"
+                        | "update.sh"
+                        | "screensaver-inhibit.py"
+                        | "config.example.env"
+                        | "README.md"
+                ) =>
         {
             Some(clean)
         }
-        ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => Some(clean),
-        ("licenses", Some(file)) if iter.next().is_none() && matches!(
-            file.as_os_str().to_str()?,
-            "Archivo-OFL.txt" | "D3D12MA-LICENSE.txt" | "D3D12MA-NOTICES.txt"
-                | "NIS-LICENSE.txt" | "VI-Ultrawide-CREDITS.txt"
-        ) => Some(clean),
-        ("shader-replace", Some(file)) => {
-            let name = file.as_os_str().to_str()?;
-            if name == "nvidia-od" {
-                let nested = iter.next()?.as_os_str().to_str()?;
-                if Path::new(crate::pcsetup::SHADOW_OD).file_name()? != nested {
-                    return None;
-                }
-            } else if !update_shader_name(name) {
-                return None;
-            }
-            iter.next().is_none().then_some(clean)
+        // Release documentation: Markdown only, at any depth.
+        ("docs", Some(_)) if clean.extension().is_some_and(|ext| ext == "md") => Some(clean),
+        ("scripts", Some(file)) if file.as_os_str() == "get-runtimes.ps1" && iter.next().is_none() => {
+            Some(clean)
+        }
+        ("licenses", Some(file))
+            if iter.next().is_none()
+                && matches!(
+                    file.as_os_str().to_str()?,
+                    "AMD-FidelityFX-LICENSE.md"
+                        | "Archivo-OFL.txt"
+                        | "D3D12MA-LICENSE.txt"
+                        | "D3D12MA-NOTICES.txt"
+                        | "Intel-XeSS-LICENSE.txt"
+                        | "Intel-XeSS-third-party-programs.txt"
+                        | "NIS-LICENSE.txt"
+                        | "SDL3-zlib-LICENSE.txt"
+                        | "VI-Ultrawide-CREDITS.txt"
+                        | "libdeflate-COPYING.txt"
+                        | "opus-COPYING.txt"
+                ) =>
+        {
+            Some(clean)
+        }
+        ("shader-replace", Some(_)) if valid_shader_subpath(clean.components().skip(1)) => {
+            Some(clean)
         }
         _ => None,
     }
@@ -591,17 +706,34 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
 fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut archive = ZipArchive::new(file)?;
     let mut names = BTreeSet::new();
+    let mut prefix_seen: Option<&'static str> = None;
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let name = member.name().replace('\\', "/");
-        let name = name.trim_start_matches("./");
-        if member.is_dir() || !name.starts_with("shader-replace/") {
+        let normalized = member.name().replace('\\', "/");
+        let inner = strip_release_prefix_str(normalized.trim_start_matches("./"));
+        let shader_prefix = if inner.starts_with("bin/shader-replace/") {
+            "bin/shader-replace"
+        } else if inner.starts_with("shader-replace/") {
+            "shader-replace"
+        } else {
+            continue;
+        };
+        if member.is_dir() {
             continue;
         }
-        let path = allowed_release_entry(name)
-            .with_context(|| format!("Unsupported shader file {name}. Extract the complete release manually."))?;
-        let rel = path.strip_prefix("shader-replace")?;
-        ensure!(member.size() != 0 && name == name.to_ascii_lowercase(), "Invalid shader file {name}");
+        ensure!(
+            prefix_seen.is_none_or(|prev| prev == shader_prefix),
+            "Conflicting shader-replace directories in archive"
+        );
+        prefix_seen = Some(shader_prefix);
+        let path = allowed_release_entry(member.name()).with_context(|| {
+            format!("Unsupported shader file {inner}. Extract the complete release manually.")
+        })?;
+        let rel = path.strip_prefix(shader_prefix)?;
+        ensure!(
+            member.size() != 0 && inner == inner.to_ascii_lowercase(),
+            "Invalid shader file {inner}"
+        );
         names.insert(rel.to_owned());
     }
     ensure!(!names.is_empty(), "Release is missing shader-replace");
@@ -635,7 +767,11 @@ fn restart_with_clean_pack(
     incoming: &BTreeSet<PathBuf>,
     restart: impl FnOnce() -> Result<()>,
 ) -> Result<()> {
-    let dir = root.join("shader-replace");
+    let dir = if root.join("bin/shader-replace").is_dir() {
+        root.join("bin/shader-replace")
+    } else {
+        root.join("shader-replace")
+    };
     let mut stale = Vec::new();
     for entry in fs::read_dir(&dir)? {
         let entry = entry?;
@@ -669,7 +805,9 @@ fn restart_with_clean_pack(
     if stale.is_empty() {
         return restart();
     }
-    let backup = tempfile::Builder::new().prefix("vodka-previous-shaders-").tempdir_in(root)?;
+    let backup = tempfile::Builder::new()
+        .prefix("flint-previous-shaders-")
+        .tempdir_in(root)?;
     if stale.iter().any(|p| p == od) {
         fs::create_dir(backup.path().join("nvidia-od"))?;
     }
@@ -749,6 +887,21 @@ pub fn begin_close() -> bool {
     CLOSE_GATE.begin_close()
 }
 
+pub(super) fn install_root_from_core(exe: &Path) -> Option<PathBuf> {
+    let parent = exe.parent().filter(|dir| dir.is_absolute() && dir.is_dir())?;
+    if exe
+        .file_name()
+        .is_some_and(|n| n.eq_ignore_ascii_case("flint-vi.exe"))
+        && parent
+            .file_name()
+            .is_some_and(|n| n.eq_ignore_ascii_case("bin"))
+        && let Some(outer) = parent.parent().filter(|dir| dir.is_absolute() && dir.is_dir())
+    {
+        return Some(outer.to_owned());
+    }
+    Some(parent.to_owned())
+}
+
 // Forward validation and portable relaunch adapted from pLexiiCoGrapher's #1394.
 struct UpdateTarget<'a> {
     base: &'a Path,
@@ -761,25 +914,24 @@ impl UpdateTarget<'_> {
     fn root(&self) -> Result<PathBuf> {
         let dir = if self.rollback {
             install::rollback_root(self.base, self.current, self.selected)?
-        } else {
-            let exe = if self.selected.as_os_str().is_empty() {
-                self.current
-            } else {
-                ensure!(
-                    self.selected.file_name().is_some_and(|name| {
-                        name.eq_ignore_ascii_case("flint-vi.exe")
-                        || name.eq_ignore_ascii_case("vodka.exe")
-                        || name.eq_ignore_ascii_case("larp.exe")
-                    }),
-                    "Select the Flint executable (vodka.exe)"
-                );
-                crate::config::validate_path("larpExe", self.selected)?;
-                self.selected
-            };
-            exe.parent()
+        } else if self.selected.as_os_str().is_empty() {
+            self.current
+                .parent()
                 .filter(|dir| dir.is_absolute() && dir.is_dir())
                 .context("Could not determine Flint install directory")?
                 .to_owned()
+        } else {
+            ensure!(
+                self.selected.file_name().is_some_and(|name| {
+                    name.eq_ignore_ascii_case("flint-vi.exe")
+                        || name.eq_ignore_ascii_case("vodka.exe")
+                        || name.eq_ignore_ascii_case("larp.exe")
+                }),
+                "Select the Flint executable (flint-vi.exe)"
+            );
+            crate::config::validate_path("larpExe", self.selected)?;
+            install_root_from_core(self.selected)
+                .context("Could not determine Flint install directory")?
         };
         Ok(dir.canonicalize()?)
     }
@@ -796,9 +948,19 @@ impl UpdateTarget<'_> {
             self.root()? == original_root,
             "Could not determine Flint install directory"
         );
-        // A different user's portable launcher can share either directory.
-        // Hold both locks through replacement, restart and any rollback.
+        // A different user's portable launcher or an active game/runtime task
+        // can hold locks on <root>, the running launcher's folder, or <root>/bin.
         let _installation = crate::instance::lock_install_pair(original_root, self.current)?;
+        let bin_dir = original_root.join("bin");
+        let _bin_lock = if bin_dir.is_dir()
+            && !same_file::is_same_file(&bin_dir, original_root).unwrap_or(false)
+            && self.current.parent().is_none_or(|launcher_dir| {
+                !same_file::is_same_file(&bin_dir, launcher_dir).unwrap_or(false)
+            }) {
+            Some(crate::instance::lock_install(&bin_dir)?)
+        } else {
+            None
+        };
         install::apply(package, original_root, Some(self.current), |_| {
             // The journal replaces this exact executable too. Relaunch it so
             // portable paths and renamed launchers retain their .old cleanup.
@@ -875,6 +1037,7 @@ mod tests {
     #[test]
     fn github_download_rejects_checksum_mismatch() {
         let page = Source::GitHub.page();
+        let zip_name = asset_name("v0.5.0");
         let release = UpdateInfo {
             current_version: "0.4.5".into(),
             latest_version: "0.5.0".into(),
@@ -882,15 +1045,19 @@ mod tests {
             release_name: "v0.5.0".into(),
             release_url: format!("{page}/tag/v0.5.0"),
             notes: "notes".into(),
-            asset_url: Some(format!("{page}/download/v0.5.0/{ASSET_NAME}")),
+            asset_url: Some(format!("{page}/download/v0.5.0/{zip_name}")),
             asset_size: Some(1234),
             checksums_url: Some(format!("{page}/download/v0.5.0/{CHECKSUMS_NAME}")),
             source: Source::GitHub.name().into(),
         };
         let error = download_with_fallback(release, |_info| {
-            let sums = format!("{:x}  {ASSET_NAME}", Sha256::digest(b"github archive"));
-            let expected = parse_checksum(&sums, ASSET_NAME).unwrap();
-            verify_checksum(Sha256::new_with_prefix(b"tampered archive"), &expected)
+            let sums = format!("{:x}  {zip_name}", Sha256::digest(b"github archive"));
+            let expected = parse_checksum(&sums, &zip_name).unwrap();
+            verify_checksum(
+                Sha256::new_with_prefix(b"tampered archive"),
+                &zip_name,
+                &expected,
+            )
         })
         .unwrap_err();
         let message = format!("{error:#}");
@@ -1295,12 +1462,13 @@ mod tests {
 
     #[test]
     fn parses_sha256sums_lines() {
+        let zip_name = asset_name("v0.5.3");
         let hash = "6d8e088e9e26c112fccf49f4655b974637f537947412da59fe8942ec71a720ae";
-        let text = format!("# release sums\n{hash}  vodka-win64.zip\n");
-        assert_eq!(parse_checksum(&text, ASSET_NAME).as_deref(), Some(hash));
-        let star = format!("{} *dist/vodka-win64.zip\n", hash.to_uppercase());
-        assert_eq!(parse_checksum(&star, ASSET_NAME).as_deref(), Some(hash));
-        assert_eq!(parse_checksum("badhash  vodka-win64.zip", ASSET_NAME), None);
+        let text = format!("# release sums\n{hash}  {zip_name}\n");
+        assert_eq!(parse_checksum(&text, &zip_name).as_deref(), Some(hash));
+        let star = format!("{} *dist/{zip_name}\n", hash.to_uppercase());
+        assert_eq!(parse_checksum(&star, &zip_name).as_deref(), Some(hash));
+        assert_eq!(parse_checksum(&format!("badhash  {zip_name}"), &zip_name), None);
     }
 
     #[test]
@@ -1507,9 +1675,127 @@ mod tests {
             assert_eq!(fs::read(dir.join(name)).unwrap(), name.as_bytes());
         }
         let backup = fs::read_dir(root).unwrap().flatten().find(|e| {
-            e.file_name().to_string_lossy().starts_with("vodka-previous-shaders-")
+            e.file_name().to_string_lossy().starts_with("flint-previous-shaders-")
         }).unwrap();
         assert_eq!(fs::read(backup.path().join(stale[0])).unwrap(), stale[0].as_bytes());
+    }
+
+    #[test]
+    fn release_docs_and_scripts_are_refreshed_but_user_files_are_not() {
+        let allowed = |rel: &str| {
+            allowed_release_entry(&format!("Flint-VI-v0.5.3-{ARCHIVE_FLAVOR}/{rel}"))
+        };
+        for rel in ["docs/TODO.md", "docs/development/testing.md"] {
+            assert_eq!(allowed(rel).as_deref(), Some(Path::new(rel)), "{rel}");
+        }
+        for rel in [
+            "docs/launchers/Install-Flint-VI.bat",
+            "docs/../launcher-config.json",
+            "docs/../../evil.md",
+            "data/save.md",
+            "bin/dlss/nvngx_dlss.dll",
+            "launcher-config.json",
+        ] {
+            assert_eq!(allowed(rel), None, "{rel}");
+        }
+    }
+
+    #[test]
+    fn flint_vi_nested_release_zip_updates_root_and_bin_while_preserving_user_runtimes() {
+        let dir = tempfile::tempdir().unwrap();
+        let root = dir.path();
+        let bin = root.join("bin");
+        let shaders = bin.join("shader-replace");
+        let fsr = bin.join("fsr");
+        let dlss = bin.join("dlss");
+        fs::create_dir_all(&shaders).unwrap();
+        fs::create_dir_all(&fsr).unwrap();
+        fs::create_dir_all(&dlss).unwrap();
+        fs::create_dir_all(root.join("linux")).unwrap();
+
+        let launcher_name = if cfg!(target_os = "linux") {
+            "flint-launcher"
+        } else {
+            "Flint-Launcher.exe"
+        };
+        let current = root.join(launcher_name);
+        let core = bin.join("flint-vi.exe");
+        fs::write(&current, b"old launcher").unwrap();
+        fs::write(&core, b"old core").unwrap();
+        fs::write(fsr.join("amd_fidelityfx_denoiser_dx12.dll"), b"redstone").unwrap();
+        fs::write(dlss.join("nvngx_dlss.dll"), b"dlss").unwrap();
+        fs::write(shaders.join("adc5c689b0552cc2.mesh.dxil"), b"retired").unwrap();
+
+        let target = UpdateTarget {
+            base: root,
+            current: &current,
+            selected: &core,
+            rollback: false,
+        };
+        let resolved_root = target.root().unwrap();
+        assert_eq!(resolved_root, root.canonicalize().unwrap());
+
+        let prefix = format!("Flint-VI-v0.5.3-{ARCHIVE_FLAVOR}");
+        let mut zw = zip::ZipWriter::new(tempfile::tempfile().unwrap());
+        let opts = SimpleFileOptions::default();
+        for (rel, data) in [
+            (launcher_name, b"new launcher".as_slice()),
+            ("bin/flint-vi.exe", b"new flint core"),
+            ("bin/fsr/amd_fidelityfx_loader_dx12.dll", b"new loader"),
+            ("bin/shader-replace/0123456789abcdef.pixel.dxil", b"new shader"),
+            ("linux/run.sh", b"#!/usr/bin/env bash\n"),
+            ("VERSION", b"v0.5.3\n"),
+        ] {
+            zw.start_file(format!("{prefix}/{rel}"), opts).unwrap();
+            zw.write_all(data).unwrap();
+        }
+        let zip_file = zw.finish().unwrap();
+        let inventory = shader_inventory(zip_file.try_clone().unwrap()).unwrap();
+        assert!(inventory.contains(Path::new("0123456789abcdef.pixel.dxil")));
+
+        // An active lock on <root>/bin must block the update before touching files.
+        {
+            let _playing = crate::instance::lock_install(&bin).unwrap();
+            let pkg = install::unpack(zip_file.try_clone().unwrap(), None).unwrap();
+            let err = target.apply(&resolved_root, pkg, |_| panic!("restarted")).unwrap_err();
+            assert!(err.to_string().contains("already in use"));
+            assert_eq!(fs::read(&core).unwrap(), b"old core");
+        }
+
+        let pkg = install::unpack(zip_file, None).unwrap();
+        target
+            .apply(&resolved_root, pkg, |exe| {
+                assert_eq!(exe, current);
+                restart_with_clean_pack(&resolved_root, &inventory, || Ok(()))
+            })
+            .unwrap();
+
+        assert_eq!(fs::read(&current).unwrap(), b"new launcher");
+        assert_eq!(fs::read(&core).unwrap(), b"new flint core");
+        assert_eq!(
+            fs::read(fsr.join("amd_fidelityfx_loader_dx12.dll")).unwrap(),
+            b"new loader"
+        );
+        // User-downloaded optional runtimes stay untouched.
+        assert_eq!(
+            fs::read(fsr.join("amd_fidelityfx_denoiser_dx12.dll")).unwrap(),
+            b"redstone"
+        );
+        assert_eq!(fs::read(dlss.join("nvngx_dlss.dll")).unwrap(), b"dlss");
+        assert!(!shaders.join("adc5c689b0552cc2.mesh.dxil").exists());
+        assert_eq!(
+            fs::read(shaders.join("0123456789abcdef.pixel.dxil")).unwrap(),
+            b"new shader"
+        );
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            assert_eq!(fs::metadata(&current).unwrap().permissions().mode() & 0o777, 0o755);
+            assert_eq!(
+                fs::metadata(root.join("linux/run.sh")).unwrap().permissions().mode() & 0o777,
+                0o755
+            );
+        }
     }
 
     #[test]

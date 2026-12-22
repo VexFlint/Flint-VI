@@ -1186,8 +1186,15 @@ test('Play: the first shader scan line is not shown as raw tool output', async (
 
 test('Updater: a failed download is not shown as a download in progress', async () => {
   // main.rs formats the context chain as "outer: cause" in its IPC reply.
-  const contexts = [...read('../src-tauri/src/updater.rs').matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
-  assert.ok(contexts.includes('Downloading SHA256SUMS.txt') && contexts.includes('Downloading vodka-win64.zip'))
+  const src = read('../src-tauri/src/updater.rs')
+  const staticContexts = [...src.matchAll(/\.context\("(Downloading [^"]+)"\)/g)].map(match => match[1])
+  assert.ok(staticContexts.includes('Downloading SHA256SUMS.txt'))
+  assert.ok(/\.with_context\(\|\|\s*format!\("Downloading \{zip_name\}"\)\)/.test(src))
+  const contexts = [
+    ...staticContexts,
+    'Downloading Flint-VI-v0.5.3-windows.zip',
+    'Downloading Flint-VI-v0.5.3-linux-proton.zip',
+  ]
   const cause = 'error sending request for url (https://example.invalid/file)'
   for (const code of languages) {
     await setLanguage(code, null)

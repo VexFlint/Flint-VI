@@ -47,7 +47,7 @@ pub(crate) fn host_facts(
     c: &Config,
     mut f: super::Capabilities,
 ) -> super::Capabilities {
-    f.update_mode = "manual";
+    f.update_mode = "automatic";
     f.archive = "Flint-VI-linux-proton.zip";
     f.profile = false;
     f.agility = false;
