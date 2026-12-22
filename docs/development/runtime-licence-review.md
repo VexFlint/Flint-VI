@@ -5,7 +5,7 @@ licence decides that, and whether we meet it. Written from the licence texts sav
 beside the pinned downloads (SHA-256 in `THIRD-PARTY-NOTICES.md`, `scripts/get-runtimes.ps1`
 and `.github/workflows/release.yml`). **Not legal advice.** If a condition cannot be shown
 to be met, the component stays out of the zip and the player downloads it from the publisher
-(`Get-Optional-Runtimes.bat`).
+(Flint-Launcher, System → Runtimes).
 
 Legend: **Met** = shown by what the zip contains or by a file in the repository.
 **Not met** = cannot be met by us today. **Vex** = a personal decision of the maintainer
@@ -110,22 +110,22 @@ sample code in the package), `distributable files.txt` (names `D3D12Core.dll`, `
 | File is on the distributables list | Met | `D3D12Core.dll` is named in `distributable files.txt` |
 | Use solely on Windows | Met | only the Windows zip would carry it |
 | Add significant primary functionality | Met | full application |
-| Require distributors and end users to agree to terms that protect Microsoft at least as much | Partly | notices section 4, but "agree" means an acceptance step: only `Install-Flint-VI.bat` could ask; someone who copies the zip never sees it |
+| Require distributors and end users to agree to terms that protect Microsoft at least as much | Partly | notices section 4, but "agree" means an acceptance step: only an installer or the launcher could ask; someone who copies the zip never sees it |
 | Indemnify, defend and hold harmless Microsoft from claims related to the distribution or use of the application (except claims based solely on the unmodified code) | **Vex** | a personal legal promise by the distributor; no file can satisfy it |
 | No Microsoft trademarks suggesting endorsement | Met | |
 | Do not make any of the code subject to a licence that requires source disclosure | Met | the DLL stays separate under Microsoft's text |
 | No reverse engineering, notices kept | Met | notices section 4 |
 
 Decision: out of the zip until the maintainer decides to accept the indemnity.
-To ship it again: add the D3D12 download block back to `release.yml` (git history, commit before this one) and the files to `Get-Optional-Runtimes.bat`'s skip list.
+To ship it again: add the D3D12 download block back to `release.yml` (git history, commit before this one).
 
 ## Microsoft Visual C++ runtime (`msvcp140.dll`, `vcruntime140.dll`, `vcruntime140_1.dll`)
 
 Before this change they were copied from the build machine's Visual Studio. That licence text
 was never saved with the build, so none of its conditions could be shown; the usual Microsoft
 "distributable code" terms carry the same indemnity and "terms at least as protective" conditions as the Agility SDK
-(not verified in this review). Out of the zip. `Install-Flint-VI.bat` already checks for the runtime and opens Microsoft's
-official download page when it is missing; the player installs it from Microsoft.
+(not verified in this review). Out of the zip. The README links Microsoft's
+official download page; the player installs it from Microsoft.
 
 ## What nobody checked
 

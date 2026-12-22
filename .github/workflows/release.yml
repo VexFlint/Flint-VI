@@ -373,7 +373,7 @@ jobs:
           # Microsoft's Direct3D 12 Agility SDK and Visual C++ runtime (their licence asks the
           # distributor to indemnify Microsoft), and DLSS INT8, MFG Unlocker, Reflex 2 Frame
           # Warp, DLSS Neural Rendering. The player downloads those from their publishers
-          # with Get-Optional-Runtimes.bat (scripts/get-runtimes.ps1, same kind of pin).
+          # with Flint-Launcher (System > Runtimes) or scripts/get-runtimes.ps1, same kind of pin.
           $ErrorActionPreference = 'Stop'
           $rt = 'dist-runtimes'
           New-Item -ItemType Directory -Force "$rt/fsr", "$rt/xess", "$rt/root", "$rt/tmp" | Out-Null
@@ -509,17 +509,12 @@ jobs:
           mkdir -p "dist/Flint-VI-${TAG}-windows"
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
           cp target/launcher/release/larp-launcher.exe "dist/Flint-VI-${TAG}-windows/Flint-Launcher.exe"
-          # Installer, play launcher, and updater at the root: the installer picks
-          # the game folder and puts a "Flint-VI" shortcut on the desktop.
-          cp docs/launchers/Install-Flint-VI.bat docs/launchers/Play-Flint-VI.bat docs/launchers/Play-Flint-VI-Light.bat docs/launchers/Play-Flint-VI-4GB.bat docs/launchers/Update-Flint-VI.bat "dist/Flint-VI-${TAG}-windows/"
-          cp docs/launchers/HOW-TO-PLAY-Windows.txt "dist/Flint-VI-${TAG}-windows/"
           # Windows runtimes (verified in the step above): AMD FSR 4, Intel XeSS, SDL3, each with its licence.
           cp -r dist-runtimes/fsr dist-runtimes/xess "dist/Flint-VI-${TAG}-windows/bin/"
           cp dist-runtimes/root/* "dist/Flint-VI-${TAG}-windows/bin/"
           # Everything else (NVIDIA DLSS and Streamline, Microsoft Direct3D 12 Agility SDK, DLSS INT8,
           # MFG Unlocker, Frame Warp, Neural Rendering) is NOT in the zip: the player downloads it from
-          # its publisher, pinned by SHA-256, after Get-Optional-Runtimes.bat has listed it and asked.
-          cp docs/launchers/Get-Optional-Runtimes.bat "dist/Flint-VI-${TAG}-windows/"
+          # its publisher, pinned by SHA-256, in Flint-Launcher or with scripts/get-runtimes.ps1.
           mkdir -p "dist/Flint-VI-${TAG}-windows/scripts"
           cp scripts/get-runtimes.ps1 "dist/Flint-VI-${TAG}-windows/scripts/"
 
@@ -566,7 +561,7 @@ jobs:
               [ -s "$pkg/$f" ] || { echo "::error::$pkg is missing $f"; exit 1; }
             done
           done
-          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt Get-Optional-Runtimes.bat scripts/get-runtimes.ps1; do
+          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt scripts/get-runtimes.ps1; do
             [ -s "dist/Flint-VI-${TAG}-windows/$f" ] || { echo "::error::the Windows package is missing $f"; exit 1; }
           done
           [ -s "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" ] || { echo "::error::the Linux package is missing flint-launcher"; exit 1; }

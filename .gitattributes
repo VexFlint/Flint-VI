@@ -9,11 +9,6 @@ linux/*.sh text eol=lf
 linux/tests/*.sh text eol=lf
 linux/*.env text eol=lf
 docs/linux.md text eol=lf
-# cmd.exe finds goto/call labels reliably only in CRLF batch files; the
-# release zip is built on Linux, so the checkout itself must give CRLF.
-*.bat text eol=crlf
-*.cmd text eol=crlf
-docs/launchers/*.txt text eol=crlf
 # Shader replacement sources are hashed byte for byte (shipped_replacements).
 # Windows autocrlf would turn them into CRLF and break every SHA-256.
 shaders/** text eol=lf
