@@ -139,6 +139,63 @@ export function graphicsPresets() {
   })
 }
 
+const gib = (bytes?: number | null) => (bytes ?? 0) / 2 ** 30
+
+/**
+ * Everything Light and 4 GB modes stood for, picked from this PC's VRAM and RAM.
+ * Built on the Max FPS tier; console and texture detail agree with
+ * `pcsetup::recommended_preset` (Rust), which System → Health checks.
+ * Nothing for a PC with 11 GB of VRAM or more and enough RAM.
+ */
+export function recommendedForPc(): GraphicsPreset | undefined {
+  if (state.hardwarePending || !state.settingsLoaded) return
+  const vram = gib(state.hardware?.vramBytes)
+  const ram = gib(state.hardware?.ramBytes)
+  if (vram <= 0) return
+  const { launch, settings } = consoleProfileEdit('series-s')
+  if (vram >= 11) {
+    // The game holds about 20 GB of RAM on Series S (larp-donpollo's measurement).
+    if (ram <= 0 || ram > 20) return
+    return { launch, settings: { ...settings, crowd_density: '75%', traffic_density: '75%' } }
+  }
+  const tier = graphicsPresets().find(item => item.id === 'max-fps')!
+  Object.assign(settings, tier.settings, { frame_rate: '30' })
+  if (vram < 7) {
+    // Frame generation takes about 300 MB these cards do not have.
+    settings.texture_detail = '2 levels down'
+    delete settings.frame_generator
+    if (settings.frame_generation) settings.frame_generation = 'default'
+  }
+  if (state.config.linux?.pins.frame_rate) delete settings.frame_rate
+  if (vram < 5) launch.resolution = '1280x720'
+  else if ((state.hardware?.displayHeight ?? 0) > 1080) launch.resolution = '1920x1080'
+  return { launch: { ...tier.launch, ...launch }, settings }
+}
+
+export function matchesRecommended(edit: GraphicsPreset): boolean {
+  const { console, resolution } = edit.launch
+  const launch = state.config.launch
+  return launch.console === console && (!resolution || launch.resolution === resolution) && matchesPreset(edit)
+}
+
+export function applyRecommended(): void {
+  const edit = recommendedForPc()
+  if (edit) applyWithUndo(edit, t('Recommended settings'), 'recommended')
+}
+
+let firstRunApplied = false
+
+/** A new install starts on the recommendation. Choices already made, or settings.ini from an older install, win. */
+export function applyFirstRunPreset(): void {
+  if (firstRunApplied || !state.boot?.firstRun || state.hardwarePending || !state.settingsLoaded) return
+  firstRunApplied = true
+  const { console, resolution } = state.config.launch
+  const defaults = state.boot.defaultLaunch
+  if (Object.keys(state.values).length || Object.keys(state.pendingSettingWrites).length ||
+      console !== defaults.console || resolution !== defaults.resolution) return
+  applyRecommended()
+}
+
 // Frame generation is independently adjustable and runtime availability can change.
 export function matchesPreset({ settings }: GraphicsPreset): boolean {
   return !state.hardwarePending &&
@@ -169,7 +226,7 @@ export function applyPresetSettings(settings: Values, label?: string): Promise<v
   return flushSettingWrites(label)
 }
 
-let historyEntry: { profile: string; dataDir: string; id?: string; undo?: GraphicsPreset } | undefined
+let historyEntry: { profile: string; dataDir: string; id?: string; undo?: GraphicsPreset; recommended?: boolean } | undefined
 
 export function clearPresetHistory(): void {
   historyEntry = undefined
@@ -201,7 +258,7 @@ export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string
   const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
-  historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo }
+  historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo, recommended: tier === 'recommended' }
   applyPreset(edit, label)
   views.refreshSettingsViewPreservingFocus()
 }

@@ -1,5 +1,5 @@
 import type { ConfigFit } from '../../budget'
-import { graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
+import { graphicsPresets, matchesPreset, matchesRecommended, presetHistory, recommendedForPc } from '../../graphics-presets'
 import { t } from '../../i18n'
 import { compactGpuName, displayChoice, el, formatChoiceLabel, formatSliderReadout, replaceContent, settingValue, tx } from '../../render'
 import { state } from '../../state'
@@ -29,7 +29,10 @@ export function renderGraphicsTop(fit: ConfigFit): string {
   const entry = current ?? presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')!
   const pending = state.hardwarePending || !state.settingsLoaded
   const art = (id: string) => `<canvas width="264" height="264" data-art="${id}" aria-hidden="true"></canvas>`
-  const hint = renderFitHint(fit) + (history?.undo && !history.undo.launch.console
+  const recommended = recommendedForPc()
+  const hint = renderFitHint(fit) + (recommended && !matchesRecommended(recommended)
+    ? `<button type="button" class="link-btn" id="recommended-settings" data-action="recommended-settings">${tx('Recommended settings')}</button>` : '')
+    + (history?.undo && (history.recommended || !history.undo.launch.console)
     ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset">${tx('Undo')}</button>` : '')
   return `<div class="verdict"><h1>${esc(verdict(fit, current && t(current.label)))}</h1>${hint}</div>
     <div class="looks" role="radiogroup" aria-label="${tx('Quality preset')}">

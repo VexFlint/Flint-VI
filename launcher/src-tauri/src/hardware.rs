@@ -20,6 +20,8 @@ pub struct Hardware {
     pub vendor_id: Option<u32>,
     pub vram_bytes: Option<usize>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ram_bytes: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_width: Option<u32>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub display_height: Option<u32>,
@@ -234,6 +236,7 @@ mod tests {
                 gpu: name.map(str::to_owned),
                 vendor_id: vendor,
                 vram_bytes: None,
+                ram_bytes: None,
                 display_width: None,
                 display_height: None,
                 logical_cores: 8,

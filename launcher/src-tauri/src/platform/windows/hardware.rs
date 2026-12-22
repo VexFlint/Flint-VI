@@ -78,6 +78,16 @@ pub(crate) fn primary_display() -> Option<(u32, u32)> {
         .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
 }
 
+fn total_ram() -> Option<u64> {
+    use windows::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
+    let mut memory = MEMORYSTATUSEX {
+        dwLength: std::mem::size_of::<MEMORYSTATUSEX>() as u32,
+        ..Default::default()
+    };
+    // SAFETY: GlobalMemoryStatusEx fills the sized memory structure.
+    unsafe { GlobalMemoryStatusEx(&mut memory) }.ok().map(|()| memory.ullTotalPhys)
+}
+
 pub fn detect() -> Hardware {
     use windows::{
         Wdk::System::SystemServices::RtlGetVersion,
@@ -103,6 +113,7 @@ pub fn detect() -> Hardware {
     };
     let mut hw = describe(adapters(), os);
     (hw.display_width, hw.display_height) = primary_display().unzip();
+    hw.ram_bytes = total_ram();
     hw
 }
 
@@ -124,6 +135,7 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         arch: architecture(primary.as_ref().map(|card| card.gpu.as_str())),
         vendor_id: primary.as_ref().map(|card| card.vendor),
         vram_bytes: primary.as_ref().map(|card| card.vram),
+        ram_bytes: None,
         gpu: primary.map(|card| card.gpu),
         display_width: None,
         display_height: None,

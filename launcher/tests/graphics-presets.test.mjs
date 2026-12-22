@@ -393,3 +393,91 @@ test('Graphics distinguishes queued, installing and manual DLSS and updates only
   s.runtimeAuto = { manages: () => false, queuedIds: [] }
   assert.match(s.renderDlssRuntimeCallouts(), /data-runtime="dlss"/)
 })
+
+const GiB = 2 ** 30
+function pc(vram, ram, height = 1080, arch = 'rdna3') {
+  const app = fixture(arch)
+  app.values = {}
+  app.boot = { firstRun: true, defaultLaunch: { console: 'series-s', resolution: 'default' } }
+  Object.assign(app.hardware, { vramBytes: vram * GiB, ramBytes: ram * GiB, displayHeight: height })
+  return app
+}
+
+test('recommended settings follow VRAM and RAM, and only use values the game accepts', () => {
+  const accepts = (key, value) => {
+    const block = title.split('key: "' + key + '"')[1].split('when:')[0]
+    const table = block.match(/choices: ([A-Z_]+),/)?.[1]
+    return (table ? title.split('const ' + table + ':')[1].split('];')[0] : block).includes('c("' + value + '"')
+  }
+  for (const [vram, ram, height, resolution, texture, mode, density, frames] of [
+    [4, 16, 1080, '1280x720', '2 levels down', 'performance', '40%', 'default'],
+    [6, 16, 1080, undefined, '2 levels down', 'performance', '40%', 'default'],
+    [8, 32, 1080, undefined, '1 level down', 'performance', '40%', '2x'],
+    [7.98, 32, 1440, '1920x1080', '1 level down', 'performance', '40%', '2x'],
+    [12, 15.9, 1440, undefined, undefined, undefined, '75%', undefined],
+  ]) {
+    const { launch, settings } = pc(vram, ram, height).recommendedForPc()
+    const label = vram + '/' + ram
+    assert.equal(launch.console, 'series-s', label)
+    assert.equal(launch.resolution, resolution, label)
+    assert.equal(settings.texture_detail, texture, label)
+    assert.equal(settings.upscaler_mode, mode, label)
+    assert.equal(settings.crowd_density, density, label)
+    assert.equal(settings.frame_generation, frames, label)
+    assert.equal(settings.frame_rate, vram < 11 ? '30' : undefined, label)
+    for (const key of ['texture_detail', 'crowd_density', 'traffic_density', 'draw_scale', 'frame_rate']) {
+      if (settings[key]) assert.ok(accepts(key, settings[key]), key + '=' + settings[key])
+    }
+    for (const key of Object.keys(settings)) assert.ok(!advanced.some(([, name]) => name === key) || key === 'lod_scale', key)
+  }
+  for (const [vram, ram] of [[16, 32], [12, 0], [0, 16]]) assert.equal(pc(vram, ram).recommendedForPc(), undefined)
+  const pending = pc(8, 32)
+  pending.hardwarePending = true
+  assert.equal(pending.recommendedForPc(), undefined)
+})
+
+test('recommended settings undo as one step and leave Linux pins alone', () => {
+  const app = pc(4, 16)
+  Object.assign(app.values, { texture_detail: 'full', frame_rate: '60', motion_blur: 'on' })
+  app.config.launch.console = 'series-x'
+  const before = { ...app.values }
+  app.applyRecommended()
+  assert.equal(app.matchesRecommended(app.recommendedForPc()), true)
+  assert.equal(app.config.launch.resolution, '1280x720')
+  assert.equal(app.values.motion_blur, 'on')
+  assert.equal(app.presetHistory().recommended, true)
+  app.undoGraphicsPreset()
+  assert.equal(app.config.launch.console, 'series-x')
+  assert.equal(app.config.launch.resolution, 'default')
+  assert.deepEqual({ ...app.values }, before)
+  app.config.linux = { pins: { frame_rate: '60', upscaler_mode: 'quality' } }
+  const { settings } = app.recommendedForPc()
+  assert.ok(!('frame_rate' in settings) && !('upscaler_mode' in settings))
+})
+
+test('only an untouched new install starts on the recommendation, once', () => {
+  const fresh = pc(8, 32)
+  fresh.applyFirstRunPreset()
+  assert.equal(fresh.values.texture_detail, '1 level down')
+  fresh.values = {}
+  fresh.applyFirstRunPreset()
+  assert.deepEqual(fresh.values, {})
+  for (const change of [
+    app => { app.boot.firstRun = false },
+    app => { app.values.gamma = '10' },
+    app => { app.config.launch.console = 'series-x' },
+    app => { app.config.launch.resolution = '2560x1440' },
+    app => { app.hardware.vramBytes = 16 * GiB },
+  ]) {
+    const app = pc(8, 32)
+    change(app)
+    app.applyFirstRunPreset()
+    assert.equal(app.writes.length, 0)
+  }
+  const waiting = pc(8, 32)
+  waiting.hardwarePending = true
+  waiting.applyFirstRunPreset()
+  waiting.hardwarePending = false
+  waiting.applyFirstRunPreset()
+  assert.equal(waiting.writes.length, 1)
+})

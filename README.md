@@ -16,17 +16,21 @@ Get the latest build from the **[Releases page](https://github.com/VexFlint/Flin
 - **`Flint-VI-<version>-linux-proton.zip`**: the Linux / Proton package.
 - **`SHA256SUMS.txt`**: check the zip against it before extracting.
 
-## Settings for smaller cards: Light and 4 GB
+## Settings for smaller cards
 
-| Mode | Who it's for | Windows (Flint-Launcher, Settings) | Linux scripts |
-|---|---|---|---|
-| **Normal** | 12+ GB GPUs (default) | Pick a quality preset | `./linux/run.sh` (or `--hd`, `--2k`, `--4k`) |
-| **Light** | 6–8 GB GPUs, 6-core CPUs | Console **Series S**, resolution **1920x1080**, textures **Half** ("1 level down" in `F10`), frame rate **30** | `./linux/run.sh --light` (or `--leve`) |
-| **4 GB** | 4 GB laptop GPUs (e.g. RTX 3050 4 GB) | As Light, at **1280x720**. The small card heap (32 MB) is automatic on cards under 10 GB | `./linux/run.sh --4gb` |
+Flint-Launcher reads the card's VRAM and the PC's RAM. A new install with a smaller card starts on the matching row; any other time, press **Recommended settings** at the top of **Settings → Graphics** (with **Undo** beside it). Nothing changes on a card with 11 GB or more and over 20 GB of RAM.
+
+| PC | What it sets | Linux scripts |
+|---|---|---|
+| **8–10 GB card** | Series S, up to 1920x1080, textures **Half**, upscaling on **Performance**, frame generation 2x, 30 fps, shorter draw distance, fewer people and cars | `./linux/run.sh --light` (or `--leve`) |
+| **6 GB card** | The same, with textures **Quarter** and no frame generation | `./linux/run.sh --light` |
+| **4 GB card** (experimental) | The same as 6 GB, at 1280x720 | `./linux/run.sh --4gb` |
+| **11 GB or more, but 20 GB of RAM or less** | Series S, fewer people and cars | |
+
+The script modes set only console, resolution, textures and the 30 fps cap. `./linux/run.sh` alone (or `--hd`, `--2k`, `--4k`) is the normal mode.
 
 - **Series S** is the game's own low profile (shadows, RT, water, volumetrics, trees, no HD vehicles).
-- The upscaler stays your choice in every mode.
-- Because the CPU is the main limit (~20–30 fps on most hardware), Light mode focuses on cutting VRAM use and keeping frame pacing steady.
+- Because the CPU is the main limit (~20–30 fps on most hardware), these settings focus on cutting VRAM use and keeping frame pacing steady.
 
 ## Windows: quick start
 
