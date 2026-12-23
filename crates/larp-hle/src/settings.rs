@@ -1245,6 +1245,9 @@ unsafe fn apply_to(block: *mut u8, page_changes: bool) {
     if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate") {
         note_frame_cap(o.written().or(o.title));
     }
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "hdr_peak_brightness") {
+        larp_gpu::hdr::note_title_peak(o.written().or(o.title).map(|v| v as f32));
+    }
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
         unsafe { apply_draw_scale(block, &s.opts, Some(scale)) };

@@ -181,3 +181,14 @@ v0.8.1 shipped the same features with its own code. Two pieces are not:
       whether the RT flicker or crash it fixed still happens on v0.5. Port only if it does.
 
 Code presence was checked by feature on `main` (`9ccd4ddb`); nothing here was measured in game.
+
+### 8. HDR (review of 2026-12-23; nothing here was seen on an HDR display)
+
+- [ ] When the swap chain refuses HDR10 the game still draws in PQ, so the picture is washed out. The log and `F10`
+      now say so; a pass that converts it to SDR would fix it (`capture/photo.rs` has the maths).
+- [ ] The HUD and the `F9`/`F10` panels are blended in PQ, so a dark translucent panel darkens the scene far more than
+      in SDR. Needs a pass that blends in linear or gamma space.
+- [ ] With more than one monitor, the first one in HDR is used, not the one the window is on, and it is read once.
+- [ ] Linux: select Wine's Wayland driver, and pass `--hdr-enabled` to `gamescope`, when the player asks for HDR.
+      Until then `PROTON_ENABLE_WAYLAND=1` by hand; Proton - Experimental has no such switch.
+- [ ] Check on an HDR display: our values against the game's own HDR page, FSR frame generation in dark scenes, HUD.

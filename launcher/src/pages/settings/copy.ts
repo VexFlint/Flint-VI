@@ -145,7 +145,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { CPU: 2 },
   },
   gamma: { label: 'Gamma', description: 'Adjusts mid-tone brightness in SDR. Higher values look darker.' },
-  hdr: { label: 'HDR', description: 'Turn on HDR in Windows display settings first.' },
+  hdr: { label: 'HDR', description: 'Turn on HDR in your display settings first.' },
   hdr_peak_brightness: {
     label: 'Peak brightness',
     description: 'Set to your display’s maximum brightness. Too high clips highlights to white.',

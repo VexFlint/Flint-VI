@@ -256,14 +256,15 @@ options! {
     }
     BRIGHTNESS("Brightness and HDR") {
         "gamma" => row("Gamma", "Higher values look darker.").slider().when(|v| v("hdr") == 0.0),
-        "hdr" => row("HDR", "Turn on HDR in the Windows display settings first."),
+        "hdr" => row("HDR", "Turn on HDR in your display settings first."),
         "hdr_peak_brightness" => row("Peak brightness",
             "Set this to your display's maximum brightness. Too high can turn highlights plain white.")
             .slider().when(|v| v("hdr") > 0.0),
         "hdr_brightness" => row("Picture brightness", "Overall brightness in HDR.").slider().when(|v| v("hdr") > 0.0),
         "hdr_black_level" => row("Black level", "Lower it for deeper blacks. Raise it if dark areas lose detail.")
             .slider().when(|v| v("hdr") > 0.0),
-        "hdr_paper_white" => row("HUD brightness", "Brightness of the HUD, the menus and these overlays.")
+        "hdr_paper_white" => row("HUD brightness", "Brightness of the HUD, the menus and these overlays. At 4K the game draws its own HUD, \
+             so only these overlays change.")
             .slider().when(|v| v("hdr") > 0.0),
     }
     CAMERA("Camera") {
