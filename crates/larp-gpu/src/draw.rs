@@ -9620,18 +9620,23 @@ impl State {
     }
 
     fn maybe_denoise_fsr_rr(&mut self, list: &HostList, p: &HostPipeline) {
-        if !crate::rr::fsr_rr_active()
-            || !p.stages.iter().any(|s| crate::rr::fsr::is_reflection_filter_hash(&s.shader.hash))
-        {
+        if !crate::rr::fsr_rr_active() {
+            crate::rr::fsr::release_if_held();
             return;
         }
+        let Some(filter) = p.stages.iter().map(|s| s.shader.hash.as_str()).find(|h| crate::rr::fsr::is_reflection_filter_hash(h))
+        else {
+            return;
+        };
         let Some(radiance) = self.resolve_table_resource(true, 1, 8 * 8) else {
+            crate::rr::fsr::forget_history();
             return;
         };
         let proj_words = self.probe_view_words(true, 1, 8, 0, 19);
         let view_words = self.probe_view_words(true, 1, 11 * 8, 0, 51);
         let recorded = crate::rr::fsr::try_denoise_reflections(
             list,
+            filter,
             crate::rr::fsr::Slots {
                 radiance,
                 hit: self.resolve_table_resource(true, 1, 2 * 8),

@@ -60,31 +60,9 @@ impl Kinds {
 // The root signature is made in code ([`root_signature`]), not embedded with
 // `[RootSignature(...)]`: Wine's `vkd3d-shader` compiler drops that
 // attribute, and `CreateRootSignature` on its blob fails.
-const SOURCE: &str = r#"
-cbuffer Constants : register(b0) {
-    uint width;
-    uint height;
-    float nov;
-    uint camera;
-    float3 right;
-    float scale_x;
-    float3 up;
-    float scale_y;
-    float3 back;
-    uint flags;
-};
-Texture2D<float4> albedo_in : register(t0);
-Texture2D<float4> normals_in : register(t1);
-Texture2D<float4> rough_in : register(t2);
-Texture2D<float4> specular_in : register(t3);
-Texture2D<float> hit_in : register(t4);
-Texture2D<float4> color_in : register(t5);
-RWTexture2D<float4> albedo_out : register(u0);
-RWTexture2D<float4> specular_out : register(u1);
-RWTexture2D<float4> normals_out : register(u2);
-RWTexture2D<float> hit_out : register(u3);
-RWTexture2D<unorm float> reactive_out : register(u4);
-
+/// Shared with [`super::fsr`]: the title's packed normals and the integrated
+/// specular albedo.
+pub(super) const MATERIAL_HLSL: &str = r#"
 float3 oct24(float3 gba) {
     uint3 b = (uint3)round(saturate(gba) * 255.0);
     uint p = b.x | (b.y << 8) | (b.z << 16);
@@ -117,6 +95,32 @@ float3 EnvBRDFApprox2(float3 SpecularColor, float alpha, float NoV) {
     bias *= saturate(SpecularColor.g * 50);
     return mad(SpecularColor, max(0, scale), max(0, bias));
 }
+"#;
+
+const SOURCE: &str = r#"
+cbuffer Constants : register(b0) {
+    uint width;
+    uint height;
+    float nov;
+    uint camera;
+    float3 right;
+    float scale_x;
+    float3 up;
+    float scale_y;
+    float3 back;
+    uint flags;
+};
+Texture2D<float4> albedo_in : register(t0);
+Texture2D<float4> normals_in : register(t1);
+Texture2D<float4> rough_in : register(t2);
+Texture2D<float4> specular_in : register(t3);
+Texture2D<float> hit_in : register(t4);
+Texture2D<float4> color_in : register(t5);
+RWTexture2D<float4> albedo_out : register(u0);
+RWTexture2D<float4> specular_out : register(u1);
+RWTexture2D<float4> normals_out : register(u2);
+RWTexture2D<float> hit_out : register(u3);
+RWTexture2D<unorm float> reactive_out : register(u4);
 
 [numthreads(8, 8, 1)]
 void main(uint3 id : SV_DispatchThreadID) {
@@ -227,7 +231,7 @@ unsafe impl Sync for Made {}
 
 impl Made {
     fn new(device: &ID3D12Device, kinds: Kinds) -> Result<Made, String> {
-        let source = format!("{}{SOURCE}", kinds.defines());
+        let source = format!("{}{MATERIAL_HLSL}{SOURCE}", kinds.defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .map_err(|e| format!("HLSL compile: {e}"))?;
         let root = root_signature(device).map_err(|e| format!("root signature: {e}"))?;
@@ -630,7 +634,7 @@ mod tests {
     #[test]
     fn convert_hlsl_compiles_for_default_kinds() {
         let map = Map::parse(super::super::BUILT_IN).unwrap();
-        let source = format!("{}{SOURCE}", Kinds::of(&map).defines());
+        let source = format!("{}{MATERIAL_HLSL}{SOURCE}", Kinds::of(&map).defines());
         let code = crate::host::compile(&source, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("RR convert HLSL must compile under FXC cs_5_1");
         assert!(!code.is_empty());
@@ -698,7 +702,7 @@ mod tests {
 
     #[test]
     fn oct24_extracts_x_from_low_12_bits_and_y_from_high_12_bits() {
-        assert!(SOURCE.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
+        assert!(MATERIAL_HLSL.contains("float2((float)(p & 0xfff), (float)((p >> 12) & 0xfff))"));
         let decode = |gba: [u8; 3]| -> [f32; 3] {
             let p = u32::from(gba[0]) | (u32::from(gba[1]) << 8) | (u32::from(gba[2]) << 16);
             let ex = (p & 0xfff) as f32 / 2047.5 - 1.0;
