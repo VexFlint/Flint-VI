@@ -2,7 +2,7 @@
 
 **Flint** (`Flint-VI`) é uma camada de compatibilidade e tradução para rodar o título de Xbox Series nativamente no Windows e no Linux (via Proton/vkd3d-proton), com tema visual roxo (`flint`) e o emblema **V** mantido em roxo.
 
-Pastas de dados (`~/.local/share/larp` no Linux e `data/` no Windows) e o prefixo Wine/Proton permanecem inalterados para preservar saves, caches de shader e configurações existentes.
+Uma instalação nova guarda os dados em `~/.local/share/flint` no Linux e na pasta do usuário no Windows. Quem já tinha saves em `~/.local/share/larp` ou em `data/` ao lado do programa continua usando essas pastas; nada é movido.
 
 ---
 
