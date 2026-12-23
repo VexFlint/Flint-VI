@@ -8,7 +8,9 @@
 //! from the previous version), flushed to disk, and one directory rename
 //! commits it (`v<N>`); the highest committed version is the container.
 //! A crash leaves the old version or the new one, never a mix; leftovers
-//! are removed on sight. Deleting a container renames it away first.
+//! are removed on sight. Deleting a container renames it away first. A
+//! container without a complete version left is kept as `.damaged` when the
+//! title next saves to or deletes it, and the slot starts empty.
 //!
 //! Names are exact: a version's `manifest` holds the container's name, its
 //! display name and the blob names (blob `i` is the file `i`), so case,
@@ -174,18 +176,39 @@ struct Summary {
     bytes: u64,
 }
 
+/// Every committed version of a container is incomplete. A type of its own:
+/// linked records and the host's read errors can be `InvalidData` too, and
+/// say nothing about the save itself.
+#[derive(Debug)]
+struct Damaged;
+
+impl std::fmt::Display for Damaged {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("no complete committed save version")
+    }
+}
+
+impl std::error::Error for Damaged {}
+
+fn is_damaged(e: &std::io::Error) -> bool {
+    e.get_ref().is_some_and(|e| e.is::<Damaged>())
+}
+
 /// VIctory's recovery rule: establish a readable version before pruning
 /// any older one. A broken newer directory keeps its number, not its priority.
 fn current(dir: &Path) -> std::io::Result<Option<Version>> {
     let mut committed = Vec::new();
     let mut highest = 0;
+    let mut link = false;
     for entry in std::fs::read_dir(dir)? {
         let entry = entry?;
         let file = entry.file_name();
         let file = file.to_string_lossy();
         if let Some(n) = version_number(&file) {
             highest = highest.max(n);
-            if entry.file_type()?.is_dir() { committed.push(n); }
+            let kind = entry.file_type()?;
+            if kind.is_dir() { committed.push(n); }
+            link |= kind.is_symlink();
         } else if file.strip_suffix(".new").and_then(version_number).is_some() {
             let _ = std::fs::remove_dir_all(entry.path());
         }
@@ -201,8 +224,12 @@ fn current(dir: &Path) -> std::io::Result<Option<Version>> {
         }
         return Ok(Some(Version { dir: path, highest, name, display, blobs, blob_sizes }));
     }
-    if highest == 0 { Ok(None) } else {
-        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "no complete committed save version"))
+    if highest == 0 {
+        Ok(None)
+    } else if link {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, "linked save version"))
+    } else {
+        Err(std::io::Error::new(std::io::ErrorKind::InvalidData, Damaged))
     }
 }
 
@@ -494,6 +521,11 @@ impl Update {
         let mut current = match current(&self.dir) {
             Ok(v) => v,
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => None,
+            // Discovery already shows this slot as empty: let it be used again.
+            Err(e) if is_damaged(&e) => match quarantine_damaged(&self.dir) {
+                Ok(()) => None,
+                Err(e) => return io_error!("quarantine_update_base", e),
+            },
             Err(e) => return io_error!("load_update_base", e),
         };
         // A temporary failure at provider open must not let a partial update
@@ -971,6 +1003,105 @@ mod legacy_tests {
         assert!(!old.exists());
     }
 
+    fn save_update(dir: &Path, data: &[u8]) -> Update {
+        Update { dir: dir.to_owned(), name: "slot".into(), display: None,
+            changes: vec![("save".into(), Some(data.to_vec()))] }
+    }
+
+    /// A committed version that lost one of its two blobs.
+    fn damage(dir: &Path, kept: &[u8]) {
+        commit(dir, 3, "slot", "", &[("other", Source::Data(b"lost")), ("save", Source::Data(kept))]).unwrap();
+        fs::remove_file(dir.join("v3/0")).unwrap();
+        assert!(is_damaged(&current(dir).err().unwrap()));
+    }
+
+    #[test]
+    fn a_damaged_container_is_kept_aside_and_its_slot_saves_again() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        for (backup, kept) in [("damaged", b"first"), ("damaged.1", b"again")] {
+            damage(&dir, kept);
+            assert_eq!(save_update(&dir, b"new").submit(), S_OK);
+            assert_eq!(read(&Container { name: "slot".into(), dir: dir.clone() }, None).unwrap(),
+                [("save".to_string(), b"new".to_vec())]);
+            assert_eq!(fs::read(dir.with_extension(backup).join("v3/1")).unwrap(), kept);
+            assert_eq!(containers(root), [("slot".to_owned(), dir.clone())]);
+            assert_eq!(delete(root, "slot"), S_OK);
+        }
+        // Neither the later damage nor the deletes touched the first backup.
+        assert_eq!(fs::read(dir.with_extension("damaged").join("v3/1")).unwrap(), b"first");
+        assert!(containers(root).is_empty());
+    }
+
+    #[test]
+    fn deleting_a_damaged_container_keeps_it_recoverable() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        damage(&dir, b"kept");
+        for _ in 0..2 {
+            assert_eq!(delete(root, "slot"), S_OK);
+            assert!(!dir.exists() && containers(root).is_empty());
+            assert_eq!(fs::read(dir.with_extension("damaged").join("v3/1")).unwrap(), b"kept");
+        }
+        assert_eq!(save_update(&dir, b"new").submit(), S_OK);
+    }
+
+    #[test]
+    fn a_record_that_cannot_be_judged_is_not_damage() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        // `InvalidData` as well, but not a version found incomplete.
+        fs::create_dir_all(dir.join("v1/manifest")).unwrap();
+        let e = current(&dir).err().unwrap();
+        assert!(e.kind() == std::io::ErrorKind::InvalidData && !is_damaged(&e));
+        assert_eq!(save_update(&dir, b"new").submit(), NO_ACCESS);
+        assert_eq!(delete(root, "slot"), NO_ACCESS);
+        assert!(dir.join("v1/manifest").is_dir() && !dir.with_extension("damaged").exists());
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn a_locked_manifest_is_not_damage() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        commit(&dir, 1, "slot", "", &[("save", Source::Data(b"good"))]).unwrap();
+        let lock = fs::OpenOptions::new().read(true).share_mode(0).open(dir.join("v1/manifest")).unwrap();
+        assert_eq!(save_update(&dir, b"new").submit(), NO_ACCESS);
+        assert_eq!(delete(root, "slot"), NO_ACCESS);
+        drop(lock);
+        assert!(!dir.with_extension("damaged").exists());
+        assert_eq!(read(&Container { name: "slot".into(), dir: dir.clone() }, None).unwrap(),
+            [("save".to_string(), b"good".to_vec())]);
+        assert_eq!(save_update(&dir, b"new").submit(), S_OK);
+    }
+
+    /// Its target may be on a drive that is only away for now.
+    #[cfg(windows)]
+    #[test]
+    fn a_linked_version_is_not_damage() {
+        let fixture = Fixture::new();
+        let root = &fixture.0;
+        let dir = container_dir(root, "slot");
+        let target = root.join("elsewhere.kept");
+        fs::create_dir_all(&dir).unwrap();
+        fs::create_dir(&target).unwrap();
+        // A junction, unlike a symbolic link, needs no privilege.
+        let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"])
+            .arg(dir.join("v1")).arg(&target).output().unwrap();
+        assert!(made.status.success(), "{made:?}");
+        assert!(linked(&fs::symlink_metadata(dir.join("v1")).unwrap()));
+        let e = current(&dir).err().unwrap();
+        assert!(e.kind() == std::io::ErrorKind::InvalidData && !is_damaged(&e));
+        assert_eq!(save_update(&dir, b"new").submit(), NO_ACCESS);
+        assert_eq!(delete(root, "slot"), NO_ACCESS);
+        assert!(dir.exists() && !dir.with_extension("damaged").exists());
+    }
+
     #[test]
     fn copied_blob_survives_removal_of_its_source() {
         let fixture = Fixture::new();
@@ -1015,7 +1146,6 @@ fn legacy_dir(root: &Path, name: &str) -> std::io::Result<Option<PathBuf>> {
 /// This happens first: a failed rename cannot lose the committed version.
 fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<()> {
     use std::fs;
-    use std::io::ErrorKind;
 
     let Some(old) = legacy_dir(root, name)? else {
         return Ok(());
@@ -1030,33 +1160,48 @@ fn quarantine_legacy(root: &Path, name: &str, dir: &Path) -> std::io::Result<()>
     if !has_blob {
         return Ok(()); // Leave a folder with only unrelated files in place.
     }
-    let mut backup = dir.with_extension("legacy");
+    fs::rename(&old, unused_sibling(dir, "legacy")?)
+}
+
+/// Keeps a container without a complete version under a name both save
+/// scanners ignore. Its blobs may still be recoverable: never remove it.
+fn quarantine_damaged(dir: &Path) -> std::io::Result<()> {
+    std::fs::rename(dir, unused_sibling(dir, "damaged")?)?;
+    save_warning!("quarantine_damaged", "no_complete_version");
+    Ok(())
+}
+
+/// The first of `dir`.`extension`, `.1`, `.2`... that does not exist yet.
+fn unused_sibling(dir: &Path, extension: &str) -> std::io::Result<PathBuf> {
+    let mut path = dir.with_extension(extension);
     let mut suffix = 0_u64;
     loop {
-        match fs::symlink_metadata(&backup) {
-            Err(e) if e.kind() == ErrorKind::NotFound => break,
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(path),
             Err(e) => return Err(e),
             Ok(_) => {
                 suffix += 1;
-                backup = dir.with_extension(format!("legacy.{suffix}"));
+                path = dir.with_extension(format!("{extension}.{suffix}"));
             }
         }
     }
-    fs::rename(&old, &backup)?;
-    Ok(())
 }
 
 /// Deletes a container: renamed away (one step), then removed.
 fn delete(root: &Path, name: &str) -> HRESULT {
     let _saves = saves_lock();
     let dir = container_dir(root, name);
-    let committed = match current_named(&dir, name) {
-        Ok(version) => version.is_some(),
+    let (committed, damaged) = match current_named(&dir, name) {
+        Ok(version) => (version.is_some(), false),
+        Err(e) if is_damaged(&e) => (false, true),
         Err(e) => return io_error!("load_delete_base", e),
     };
     // A legacy-only slot may have failed to migrate at provider open.
     if let Err(e) = quarantine_legacy(root, name, &dir) {
         return io_error!("quarantine_legacy", e);
+    }
+    if damaged && let Err(e) = quarantine_damaged(&dir) {
+        return io_error!("quarantine_deleted", e);
     }
     if !committed {
         return S_OK;

@@ -395,6 +395,60 @@ fn reflection_quality_waits_for_restart_in_both_directions() {
     std::fs::remove_dir(root).unwrap();
 }
 
+/// Resets `key` from another choice in F10: the file says `default`, and this
+/// run gets the value the next start gives.
+fn reset_gives_the_value_of_the_next_start(key: &str, other: &str, expected: f64) {
+    use crate::settings::load;
+    use std::sync::atomic::Ordering;
+    let path = std::env::temp_dir().join(format!("larp-reset-{key}-{}.ini", std::process::id()));
+    std::fs::write(&path, format!("[picture]\n{key} = {other}\n")).unwrap();
+    load(path.clone());
+    {
+        let mut guard = state();
+        let s = guard.as_mut().unwrap();
+        s.live = true;
+        let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
+        assert_ne!(s.opts[i].written(), Some(expected));
+        change(s, i, None);
+        let opt = &s.opts[i];
+        let given = if opt.def.target.in_block() {
+            assert!(QUEUED.swap(false, Ordering::AcqRel));
+            opt.queued.unwrap()
+        } else {
+            opt.running
+        };
+        assert_eq!(given.map(|i| opt.def.choices[i].value), Some(expected));
+    }
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[picture]\n{key} = default\n"));
+    load(path.clone());
+    let written = state().as_ref().unwrap().opts.iter().find(|o| o.def.key == key).unwrap().written();
+    assert_eq!(written, Some(expected));
+
+    // The same value named in the file: a reset still saves `default`.
+    let named = if key == "frame_rate" { expected.to_string() } else { "1 level down".into() };
+    std::fs::write(&path, format!("[picture]\n{key} = {named}\n")).unwrap();
+    load(path.clone());
+    let mut guard = state();
+    let s = guard.as_mut().unwrap();
+    let i = s.opts.iter().position(|o| o.def.key == key).unwrap();
+    change(s, i, None);
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), format!("[picture]\n{key} = default\n"));
+    std::fs::remove_file(path).unwrap();
+}
+
+#[test]
+fn reset_frame_rate_gives_the_normal_default() {
+    if !isolated(&[("LARP_LIGHT_MODE", "0"), ("LARP_FRAME_RATE", "")]) { return }
+    reset_gives_the_value_of_the_next_start("frame_rate", "60", 120.0);
+}
+
+#[test]
+fn reset_gives_the_light_defaults_in_light_mode() {
+    if !isolated(&[("LARP_LIGHT_MODE", "1"), ("LARP_FRAME_RATE", "")]) { return }
+    reset_gives_the_value_of_the_next_start("frame_rate", "60", 30.0);
+    reset_gives_the_value_of_the_next_start("texture_detail", "full", 1.0);
+}
+
 #[test]
 fn upscaler_mode_default_resets_without_baking_in_the_profile() {
     use crate::console::{self, Console};

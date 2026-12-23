@@ -29,6 +29,12 @@ fn entry(line: &str) -> Option<(&str, &str)> {
     Some((key.trim(), value.trim()))
 }
 
+/// The comment behind a `key = value` line's value, with the space before it.
+fn note(line: &str) -> &str {
+    let Some((_, rest)) = line.split_once('=') else { return "" };
+    rest.find([';', '#']).map_or("", |at| &rest[rest[..at].trim_end().len()..])
+}
+
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
@@ -69,7 +75,7 @@ impl File {
         })
     }
 
-    /// `key = value` in place of the key's last line; a key the file does
+    /// `key = value` in place of the key's last line, whose comment stays; a key the file does
     /// not have goes at the end of its section, a section it does not have
     /// at the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
@@ -79,7 +85,7 @@ impl File {
             .iter()
             .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
         {
-            self.lines[i] = line;
+            self.lines[i] = line + note(&self.lines[i]);
             return;
         }
         let header = format!("[{}]", section(page));

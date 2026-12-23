@@ -2,7 +2,7 @@
 //! as the file, independent of the display order and the currently visible rows.
 
 use super::*;
-use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choice, scaled_default};
+use crate::settings::{Pick, QUEUED, draw_scale_value, ours, save_choice, scaled_default, soft_default};
 use larp_game::settings::{Setting, Target, When};
 use larp_overlay::settings::Control;
 
@@ -168,21 +168,24 @@ pub(super) fn first_person(s: &mut State) {
 }
 
 /// The file's value of option `o` becomes `to`: written to the file at
-/// once, and given to the title at once or at the next start.
-pub(super) fn change(s: &mut State, o: usize, to: Pick) {
+/// once, and given to the title at once or at the next start. `default` is
+/// saved as such, and stands for the same value as at the next start.
+pub(super) fn change(s: &mut State, o: usize, asked: Pick) {
     let opt = &mut s.opts[o];
-    if opt.env.is_some() || to.is_some_and(|i| hidden(opt.def, i)) {
+    if opt.env.is_some() || asked.is_some_and(|i| hidden(opt.def, i)) {
         return;
     }
     s.menu.status = None;
-    if opt.wanted == to {
+    let to = asked.or_else(|| soft_default(opt.def));
+    // With a soft default in place the file may still name that value itself.
+    if opt.wanted == to && asked == to {
         if previews(opt.def) {
             ours(opt.def, opt.written());
         }
         return;
     }
     let (was, def) = (opt.text(opt.wanted), opt.def);
-    let text = to.map_or("default", |i| def.choices[i].text);
+    let text = asked.map_or("default", |i| def.choices[i].text);
     if let Err(e) = save_choice(&s.path, &mut s.file, def, text) {
         // Roll back any live preview to the last saved choice.
         if previews(def) {
@@ -196,7 +199,7 @@ pub(super) fn change(s: &mut State, o: usize, to: Pick) {
     let report = framegen::report(s, def.key);
     let opt = &mut s.opts[o];
     let label = catalog::words(def.key).label;
-    let value = to.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
+    let value = asked.map_or_else(|| "Default".into(), |i| catalog::choice(def.key, def.choices[i].text));
     let later = matches!(opt.when(s.live), When::Start(_)) && to != opt.running;
     let suffix = match &report.tag {
         Some(tag) => format!(" ({tag})"),
