@@ -57,11 +57,12 @@ test('changing Default forks on launch or INI edits, leaving global settings and
 
 test('opening a stored profile lists the settings this version skipped', async () => {
   const app = fixture()
+  app.t = (text, value) => text.replace('{0}', value)
   const settings = { panel_position: 'top-right', later_setting: 'on', gamma: 'default' }
   app.config.profiles.Next = { launch: {}, settings }
   app.invoke = async (command, args) => [{ ...args.config, activeProfile: 'Next' }, { panel_position: 'top-right' }]
   await app.editProfile({ kind: 'select', name: 'Next' })
-  assert.equal(app.notice, 'Skipped settings this version does not accept: {0}.')
+  assert.equal(app.notice, 'Skipped settings this version does not accept: later_setting = on.')
   delete settings.later_setting
   await app.editProfile({ kind: 'select', name: 'Next' })
   assert.equal(app.notice, undefined)

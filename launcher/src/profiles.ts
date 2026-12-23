@@ -102,9 +102,10 @@ function profileError(error: unknown): string {
   }
 }
 
-/** Entries of a stored profile that did not reach settings.ini after opening it. */
+/** Entries of a stored profile that did not reach settings.ini after opening it, with their values to restore them by hand. */
 function skippedSettings(stored: Values | undefined, applied: Values): string[] {
   return Object.keys(stored ?? {}).filter(key => stored![key] !== 'default' && applied[key] !== stored![key])
+    .map(key => `${key} = ${stored![key]}`)
 }
 
 type ProfileOperation = ProfileAction | { kind: 'export'; path: string }
