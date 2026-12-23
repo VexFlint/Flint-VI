@@ -56,7 +56,7 @@ fn fake_package(command: &mut Command, root: &Path) {
 printf '%s\n' "$@" > "$RECORD"
 if [[ $1 == cmd && $2 == /c ]]; then batch=${3#Z:}; cp "${batch//\\//}" "$RECORD.cmd"; fi
 printf '%s\n' "$PWD" "$WINEPREFIX" "$LARP_FSR_PATH" "$LARP_FRAME_RATE" "$LARP_UPSCALER_SCALE" "$LARP_FRAME_GENERATION" "$VKD3D_CONFIG" "$LARP_PIPELINE_WORKERS" "$LARP_GAME_DIR" "$LARP_LINUX_DATA" > "$RECORD.env"
-if [[ -f $RECORD.legacy ]] && grep -q -e '--prepare-shaders' "$RECORD.cmd"; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
+if [[ -f $RECORD.legacy ]] && grep -q '"prepare-shaders"' "$RECORD.cmd"; then echo "unrecognized subcommand 'prepare-shaders'" >&2; exit 2; fi
 echo 'prepared 2/2 shaders (2 cached, 0 newly translated, 3 pipelines, 0 skipped)'
 "#).unwrap();
         fs::set_permissions(runner, fs::Permissions::from_mode(0o755)).unwrap();
@@ -232,13 +232,11 @@ fn native_argv_environment_checks_and_fallback() {
                 let t = batch(&root);
                 assert_eq!(t[0], mapped(&c.paths.larp_exe));
                 if kind == Kind::Shaders {
-                    assert_eq!(t[1], "run");
-                    assert_eq!(t[2], mapped(&ctx.game));
-                    assert_eq!(
-                        &t[3..7],
-                        ["--execute", "--prepare-shaders", "--console", "series-s"]
-                    );
-                    assert_eq!(t[7..], *prepare_args(mode));
+                    // The core's own subcommand and the game folder, never a started game.
+                    assert_eq!(t[1], "prepare-shaders");
+                    assert_eq!(t[2], mapped(ctx.game.parent().unwrap()));
+                    assert_eq!(&t[3..5], ["--console", "series-s"]);
+                    assert_eq!(t[5..], *prepare_args(mode));
                     let report = RunReport {
                         exit: out.status,
                         // run.sh pipes the runner's stderr into its own stdout.
@@ -266,7 +264,7 @@ fn native_argv_environment_checks_and_fallback() {
                                 .success()
                         );
                         let t = batch(&root);
-                        assert!(t.contains(&"--translate".to_owned()), "{t:?}");
+                        assert_eq!(t[1], "translate", "{t:?}");
                         assert!(!t.contains(&"--console".to_owned()), "{t:?}");
                     }
                     fs::remove_file(legacy).unwrap();
