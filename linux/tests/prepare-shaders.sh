@@ -19,7 +19,10 @@ cat > "$tmp/stubs/umu-run" <<'STUB'
 file="${3#Z:}"
 cp "${file//\\//}" "$KEEP"
 STUB
-printf '#!/usr/bin/env bash\ntouch "$KEEP.gamescope"\n' > "$tmp/stubs/gamescope"
+cat > "$tmp/stubs/gamescope" <<'STUB'
+#!/usr/bin/env bash
+touch "$KEEP.gamescope"
+STUB
 chmod +x "$tmp/stubs/umu-run" "$tmp/stubs/gamescope"
 
 win="Z:${tmp//\//\\}"
