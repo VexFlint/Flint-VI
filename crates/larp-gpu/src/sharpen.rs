@@ -965,17 +965,27 @@ impl Pass {
     }
 }
 
+/// The upscaler whose picture our filter sharpens, or what the menu says
+/// where it does not.
+fn sharpened_upscaler(upscaler: u32, mode: Mode) -> Result<&'static str, &'static str> {
+    match upscaler {
+        crate::dlss::DLSS => Ok("DLSS"),
+        crate::dlss::FSR if mode == Mode::Nis => Ok("FSR"),
+        crate::dlss::FSR => Err("FSR's own sharpening (RCAS)."),
+        crate::dlss::XESS => Err("XeSS's picture is not sharpened."),
+        _ => Err("The title's own upscaler is not sharpened."),
+    }
+}
+
 /// For the settings menu: which sharpener runs, or why none.
 pub fn status() -> String {
     let mode = mode();
     if strength() <= 0.0 {
         return format!("Off (filter: {}).", mode.label());
     }
-    let backend = match crate::dlss::upscaler() {
-        crate::dlss::DLSS => "DLSS",
-        crate::dlss::FSR if mode == Mode::Nis => "FSR",
-        crate::dlss::FSR => return "FSR's own sharpening (RCAS).".to_owned(),
-        _ => return "The title's own upscaler is not sharpened.".to_owned(),
+    let backend = match sharpened_upscaler(crate::dlss::upscaler(), mode) {
+        Ok(backend) => backend,
+        Err(why) => return why.to_owned(),
     };
     if let Some(why) = GIVEN_UP[mode as usize].get() {
         let fallback = if backend == "FSR" { " Using FSR's own RCAS." } else { "" };
@@ -1099,6 +1109,17 @@ mod tests {
         assert_eq!(mode(), Mode::Nis);
         ask_mode(0);
         assert_eq!(mode(), Mode::Rcas);
+    }
+
+    #[test]
+    fn the_status_names_the_upscaler_that_is_not_sharpened() {
+        use crate::dlss::{DLSS, FSR, OWN, XESS};
+        for mode in [Mode::Rcas, Mode::Cas, Mode::Nis] {
+            assert_eq!(sharpened_upscaler(DLSS, mode), Ok("DLSS"));
+            assert_eq!(sharpened_upscaler(FSR, mode).is_ok(), mode == Mode::Nis);
+            assert_eq!(sharpened_upscaler(XESS, mode), Err("XeSS's picture is not sharpened."));
+            assert_eq!(sharpened_upscaler(OWN, mode), Err("The title's own upscaler is not sharpened."));
+        }
     }
 
     #[test]
