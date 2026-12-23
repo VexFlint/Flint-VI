@@ -21,7 +21,7 @@ Details in item 2b below, kept for the record.
 ### 2. AMD Ray Regeneration (FSR Redstone denoiser)
 
 Status: **v0.5.2 ships reflections only (step 3A) behind the "Ray Regeneration (AMD)" option.** GI and distant
-shadows (step 4) move to v0.5.3. Image quality of the A/B was not judged; turning the option off live was not tested.
+shadows (step 4) are for a later version. Image quality of the A/B was not judged; turning the option off live was not tested.
 
 What is already known:
 
@@ -74,7 +74,7 @@ Steps, in order (each one has its check):
       (2026-12-20, GE-Proton11-17): runtime 1.2.1 loaded, context at `1280x720`, denoiser applied on 1,712 of 1,713
       and later 1,929 of 1,929 candidate frames, no fallback, no error. Image quality **not judged** (camera and FSR
       differed between shots); cost estimate ~1-2 real FPS from a few screenshots, not a measurement.
-- [ ] Step 4 (GI and distant shadows): **moved to v0.5.3.**
+- [ ] Step 4 (GI and distant shadows): **for a later version.**
 - [x] F10 / launcher option "Ray Regeneration (AMD)", shown only on RDNA 4, off by default (`ray_regeneration` in
       `settings.ini`, F10 Experimental, launcher Graphics → Experimental). Checked: Wine `settings::` and `rr::`, launcher
       Rust 389 OK, launcher JS `pnpm test` 327 OK, `pnpm build` and Linux `flint-launcher` release build OK. On Linux the

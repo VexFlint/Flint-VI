@@ -3,10 +3,10 @@
 [![CI](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml/badge.svg)](https://github.com/VexFlint/Flint-VI/actions/workflows/ci.yml)
 [![License: GPL-3.0-or-later](https://img.shields.io/badge/license-GPL--3.0--or--later-blue.svg)](LICENSE)
 
-**Flint-VI** runs an Xbox Series title on a PC from files you supply. Download it, open **Flint-Launcher**, choose your game folder and press **Play**. It works on **Windows** (native D3D12) and on **Linux** (Proton), and is built and tested on an AMD Radeon RX 9070 XT. It is a fork of [larpcity/larp](https://github.com/larpcity/larp), an open-source compatibility layer.
+**Flint-VI** runs an Xbox Series title on a PC from files you supply. Download it, open **Flint-Launcher**, choose your game folder and press **Play**. It works on **Windows** (native D3D12) and on **Linux** (Proton). It is developed on Linux with an AMD Radeon RX 9070 XT; Windows and NVIDIA are tested by players. The engine is based on **VODKA v0.8.1** (`skuza-oss/vodka`), which builds on [larpcity/larp](https://github.com/larpcity/larp).
 
 > [!IMPORTANT]
-> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries (the Windows release zip adds only the publishers' own unmodified AMD FSR, Intel XeSS and SDL3 binaries, with their licences, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); NVIDIA and Microsoft files are downloaded from their publishers on your say-so). You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
+> **No proprietary or copyrighted files are included.** This repository contains only open-source code. It hosts no game files, assets, keys, cracks, Windows/Xbox system DLLs or proprietary GPU vendor binaries (the Windows release zip adds only the publishers' own unmodified AMD FSR, Intel XeSS and SDL3 binaries, with their licences, see [THIRD-PARTY-NOTICES.md](THIRD-PARTY-NOTICES.md); other runtimes are downloaded from their publishers on your say-so). You need your own copy of the game. Not affiliated with or endorsed by the game's developer or publisher.
 
 ## Download
 
@@ -30,11 +30,13 @@ From the **[Releases page](https://github.com/VexFlint/Flint-VI/releases)**:
 
 ## Linux (Proton): quick start
 
-Reference machine: CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, `Proton - Experimental`.
+Reference machine: CachyOS (`ntsync`), Ryzen 7 5700X3D, Radeon RX 9070 XT 16 GB (RADV), 64 GB DDR4, `GE-Proton11-17`.
 
-1. Install **Proton - Experimental** in Steam, and WebKitGTK 4.1 from your distribution (`webkit2gtk-4.1` on Arch, `libwebkit2gtk-4.1-0` on Ubuntu).
+1. Install a Proton, `umu-launcher` (the `umu-run` command) and WebKitGTK 4.1 (`webkit2gtk-4.1` on Arch, `libwebkit2gtk-4.1-0` on Ubuntu).
+   - **AMD:** **GE-Proton 11-16 or newer**. It is picked first, because it can run FSR 4; Proton - Experimental runs FSR 3.1 only.
+   - **NVIDIA:** **Proton - Experimental**, from Steam.
 2. Extract the whole zip and run `./flint-launcher`.
-3. Choose your game folder and press **Play**.
+3. Choose your game folder and press **Play**. **Prepare shaders** first is optional: it compiles them before the game opens instead of while you play.
 
 The terminal scripts do the same without the launcher:
 
@@ -43,6 +45,7 @@ The terminal scripts do the same without the launcher:
 ./linux/run.sh               # normal mode (or --hd / --2k / --4k)
 ./linux/run.sh --light       # light mode (alias: --leve)
 ./linux/run.sh --4gb         # 4 GB card mode (720p)
+./linux/run.sh --prepare-shaders -- --pipelines   # compile the shaders without starting the game
 ./linux/update.sh            # update in place (--check to check only)
 ```
 
@@ -52,14 +55,14 @@ The terminal scripts do the same without the launcher:
 
 | Page | What it is for |
 |---|---|
-| **Play** | Start and stop the game |
+| **Play** | Start and stop the game, and prepare its shaders beforehand |
 | **Settings** | Graphics, upscaling, frame generation, controls and folders |
 | **Saves** | Back up saves and import them from an older install |
 | **Mods** | The mods in your mods folder |
 | **System** | PC checks, optional downloads (**Runtimes**), and **Logs** |
 
 - **Updates:** the launcher tells you when a new version is out and checks the download by SHA-256. **Other versions**, in the version menu, goes back to an older one (v0.5.0 or newer). Saves, settings and the shader cache stay.
-- **Optional downloads** (NVIDIA DLSS and Streamline, Microsoft DirectX 12 Agility SDK) are in **System → Runtimes**. They come from their publishers and are checked by SHA-256.
+- **Optional downloads** (NVIDIA DLSS and Streamline, AMD Ray Regeneration, Microsoft DirectX 12 Agility SDK) are in **System → Runtimes**. They come from their publishers and are checked by SHA-256.
 
 ### Settings for smaller cards
 
@@ -81,12 +84,21 @@ Flint-Launcher reads the card's VRAM and the PC's RAM. A new install with a smal
 | `F10` | Settings: upscaler, frame generation, Series S / X console, graphics, language, controls |
 | `F9` | Performance overlay |
 | `F7` | First-person camera |
+| `F8` | Vehicle camera auto-center |
 | `Alt+Enter` | Fullscreen |
-| Pause menu → **Exit game** | Closes the game cleanly. Alt+F4 can make the next start run in safe mode |
+| Pause menu → **Exit Game** | Closes the game |
 
 Keyboard, mouse and pad work together. Button prompts follow the last device used (keys, Xbox or PlayStation). DualSense and DualShock 4 work over USB and Bluetooth without extra files.
 
-The game's own frame cap is 30 FPS; raise it in `F10` if your card has room. With frame generation 2x the screen then shows twice that.
+The frame-rate cap starts at **120** (30 in Light mode). A lower cap in `F10` often feels steadier. Frame generation multiplies it: a cap of 30 with 2x shows as 60.
+
+### HDR
+
+Turn HDR on in your system's display settings first, then in **Settings → Display → Brightness and HDR**, and start the game again. **Peak brightness**, **Picture brightness** and **Black level** are the values of the game's own HDR page: if you move them there, the game keeps its value and ours is dropped.
+
+- **Linux (not tested yet):** it needs an HDR desktop, a recent GE-Proton (on NVIDIA too: set `PROTONPATH`) and `PROTON_ENABLE_WAYLAND=1`. Do not set `DXVK_HDR` or `PROTON_ENABLE_HDR`.
+- **A grey, washed-out picture** means the display refused HDR10; `F10` says so. Turn HDR off and restart.
+- What is still missing is in [docs/TODO.md](docs/TODO.md), section 8.
 
 ## Troubleshooting
 
@@ -95,29 +107,25 @@ The game's own frame cap is 30 FPS; raise it in `F10` if your card has room. Wit
 | The launcher cannot find `flint-vi.exe` | The zip was not fully extracted. Extract the whole zip and open the launcher from the extracted folder. |
 | `MSVCP140.dll` / `VCRUNTIME140.dll` missing | Install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). It is not in the zip. |
 | Input does nothing at startup | Shaders are still compiling: wait for the bar at the top. For a DualSense, close Steam and DS4Windows. |
-| Low detail and slow streaming right after a crash | Flint-VI starts in **safe mode** after a run that did not exit cleanly (lower memory budgets, no frame generation). Close the game normally once and start it again. |
 | Textures or models arrive late | Keep the game on an internal SSD; USB drives stream too slowly. |
 | Laptop or PC with integrated graphics | In **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe` and set it to **High performance**. |
 | NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile` (sets the NVIDIA driver shader heap). |
+| Linux: `umu-run` is missing | Install `umu-launcher` from your distribution, then run `./linux/setup.sh --check`. |
 | Linux: the scripts and the launcher show different saves | An install from before the `flint` folders keeps using `~/.local/share/larp`. Import those saves in the launcher (**Saves**), or keep using the scripts. |
 
 ## Reporting bugs
 
 Get the log from the launcher (**System → Logs → Open Logs Folder**). The Linux scripts write `play.log` in `~/.local/share/flint` (or `larp`, for an older install). Check the log for personal data before sharing it, then open an issue on **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)** with your GPU, driver version, CPU and RAM. For security issues, see **[SECURITY.md](SECURITY.md)**.
 
-## What Flint-VI adds over upstream `larp`
+## What Flint-VI adds to VODKA
 
-- **Flint-Launcher** for Windows and Linux, with updates and rollback, and recommended settings by VRAM and RAM.
-- **Light mode (Linux scripts):** `--light` starts Series S at 1080p with `F10` defaults you can still change, and never overwrites the settings of your normal mode.
-- **"Exit game" in the pause menu,** so that closing the game does not cause a safe-mode start.
-- **Windows on AMD Radeon RX 9000:** the shadow ray-query shaders keep the form AMD's Windows compiler (`amdxc64`) accepts; upstream's rewrite in larpcity/larp#6234 removes the device with `ParseAddress` on RDNA 4.
-- **Safe settings changes at startup:** an upscaler change waits for the game's render phases, so a yes to the recommended settings in the first seconds no longer crashes the game.
-- **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title. Each checks its prologue bytes first; a function `larp` already patches is left alone.
-- **`F9` panel scale under gamescope:** the panel stays legible at `4K -> 1080p` supersampling.
-- **`LARP_FSR_VERSION`** pins the AMD FSR upscaler to an offered version (`4.1`, `3.1.6`...).
-- **`linux/run.sh`:** `--hd`, `--2k`, `--4k` with display-aware `gamescope` supersampling, Proton `SDL3.dll` detection for DualSense, `Proton-CachyOS` lookup, and RDNA 4 defaults.
+- **Flint-Launcher** for Windows and Linux: updates and rollback from inside it, recommended settings by VRAM and RAM, and no automatic downloads.
+- **Ray Regeneration (AMD), experimental:** AMD's denoiser for ray-traced reflections, on Radeon RX 9000 cards. Off by default, in **Settings → Graphics → Experimental** and `F10`.
+- **Linux scripts:** `--hd`, `--2k` and `--4k` (with `gamescope` when the screen is smaller), `--light` and `--4gb`, shader preparation, Proton selection by card, and Proton's `SDL3.dll` for controllers.
+- **Light mode (Linux scripts)** starts Series S at 1080p with `F10` defaults you can still change, and never overwrites the settings of your normal mode.
+- **"Exit Game" in the pause menu.**
 
-Everything else comes from upstream `larp`, merged regularly. The engine's internals (architecture, shader cache, testing) are under [docs/development/](docs/development/architecture.md).
+Everything else comes from VODKA and `larp`. The engine's internals (architecture, shader cache, testing) are under [docs/development/](docs/development/architecture.md); what is planned and what is still untested is in [docs/TODO.md](docs/TODO.md).
 
 ## What is in the Windows zip
 
@@ -132,7 +140,7 @@ Everything else comes from upstream `larp`, merged regularly. The engine's inter
 | `scripts\get-runtimes.ps1` | The optional downloads from a terminal, including DLSS INT8, MFG Unlocker, Frame Warp and Neural Rendering |
 | `licenses\`, `THIRD-PARTY-NOTICES.md` | Licence texts and notices for everything above |
 
-**Not in the zip:** `bin\D3D12\`, `bin\dlss\` and `bin\streamline\` (optional downloads in **System → Runtimes**) and the Visual C++ runtime. A new install keeps saves and settings in your Windows user folder; one that began with the old `.bat` files keeps `data\`, `cache\` and `logs\` beside the launcher. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository holds none of them. See [the licence review](docs/development/runtime-licence-review.md), which is a maintainer's reading and not legal advice.
+**Not in the zip:** `bin\D3D12\`, `bin\dlss\`, `bin\streamline\` and the AMD Ray Regeneration DLL (optional downloads in **System → Runtimes**), and the Visual C++ runtime. A new install keeps saves and settings in your Windows user folder; one that began with the old `.bat` files keeps `data\`, `cache\` and `logs\` beside the launcher. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository holds none of them. See [the licence review](docs/development/runtime-licence-review.md), which is a maintainer's reading and not legal advice.
 
 ## Building from source
 
@@ -204,13 +212,17 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules and CI checks.
 ## Credits, Contributors & License
 
 ### Upstream Foundations
+- **VODKA (`skuza-oss/vodka`, v0.8.1, `GPL-3.0-or-later`)** — the engine base since Flint-VI v0.5: `F10` overlay, parallel pipeline builds, VRAM compaction and the launcher Flint-Launcher grew from.
+- **LARP ([larpcity/larp](https://github.com/larpcity/larp), `GPL-3.0-or-later`)** — the HLE, GPU and shader translation design under VODKA and earlier Flint-VI versions.
+- **vodka-rdna (`VGLALALA/vodka-rdna`, `GPL-3.0-or-later`)** — reference for AMD RDNA and RADV tuning.
+- **VI-Ultrawide (`outcome`)** — ultrawide and custom resolutions, see `crates/larp-ultrawide/CREDITS.txt`.
 - **CNF (`larp` commit `1c2a608`, `GPL-3.0-or-later`)** — original `larp` base preserved untouched on the [`stock-original`](https://github.com/larpcity/larp/tree/stock-original) branch.
 - **VIctory** by Marvisak and contributors (`GPL-3.0-or-later`); the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 - **[Darner](https://github.com/tyr0nsur/Darner)** and contributors (`GPL-3.0-or-later`) for DualSense HID, button prompts, `nv-profile`, HDR10, exposure, AMD `amdxc64` fixes, phone audio, direct mouse camera, and Z-ROX controller hold.
 - **XCL** by ivall and contributors (`GPL-2.0-only`) as behavioral reference; the upstream repository currently answers with a DMCA takedown notice (HTTP 451).
 
 ### Community Contributors & Maintainers
-Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made LarpCity possible:
+Huge thanks to everyone whose PRs, debugging, DRED/RGD captures, and hardware testing made `larp` possible:
 - **Core Reviewers, GPU, Shaders, Memory & Stability:** `@vanya890`, `@ZerefDragnee1l`, `@Kal0s-design`, `@weidana678-star`, `@snakeed`, `@erdtreefaithful`, `@yyc160`, `@kadiratesdev`, `@ambrosia-works`, `@Lakanya`, `@smacket-dev`, `@prikhi`, `@SteamEngineAmur`, `@ExzoTikStyle`, `@unluckiestly`, `@mikakod`, `@az1111mb`, `@HolyRoses`, `@DriifterSelf`, `@Logan1h`, `@iws322112`, `@rtho782`, `@kirksw`, `@talfour`, `@Sans0001010`, `@owsware`, `@Bud-Open`, **Mitto** (`drawn-pipelines.txt` hot-PSO residency design).
 - **AMD RDNA Debugging, Live-Quads Breakthrough & Community Forks:** `@Dyll-Dot`, `@Skilletz-ttv`, `@Spo7ty`, `@iceboerg00` (`larp-amd`), `@Bov3rs` (`larp-amd`), `@Zelbrad` (`VIda-LARP`), `@StormicK` (`larp-amd-linux`), `@MrStuffnStuff` (`larp-amd-linux`, repository unavailable (HTTP 404)).
 - **Linux / SteamOS / Proton:** `@cadae`, `@r32601366`.
