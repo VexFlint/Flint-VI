@@ -98,7 +98,7 @@ function fields(keys: string[], filtering = false): string {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
-      if (key === 'panel_scale' && !state.config.launch.perfOverlay) return ''
+      if ((key === 'panel_scale' || key === 'panel_position') && !state.config.launch.perfOverlay) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
       if (key === 'ray_regeneration' && !state.hardwarePending && !isRdna4Gpu() && settingValue('ray_regeneration') !== 'on') return ''
     }

@@ -119,9 +119,10 @@ test('both curve controls select Linear for missing and explicit linear values',
   }
 })
 
-test('percentage sliders round-trip all runtime choices, including irregular steps and 100% defaults', () => {
+test('percentage sliders round-trip all runtime choices, including irregular steps and defaults', () => {
   assert.deepEqual([...percentageKeys].sort(), [
-    'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'panel_scale', 'right_stick_sensitivity', 'traffic_density',
+    'crowd_density', 'draw_scale', 'left_stick_sensitivity', 'menu_scale', 'overlay_opacity', 'panel_scale',
+    'right_stick_sensitivity', 'traffic_density',
   ])
   for (const key of percentageKeys) {
     const name = title.split('key: "' + key + '"')[1].match(/choices: (\w+)/)[1]
@@ -139,10 +140,11 @@ test('percentage sliders round-trip all runtime choices, including irregular ste
       assert.equal(slider.isDefault, false)
       assert.equal(slider.max, choices.length - 1)
     }
-    const auto = percentageSlider(choices, 'default')
-    assert.equal(auto.text, '100%')
+    const base = title.match(new RegExp('"' + key + '" => Some\\("([^"]+)"\\)'))?.[1]
+    const auto = percentageSlider(choices, 'default', base)
+    assert.equal(auto.text, key === 'overlay_opacity' ? '80%' : '100%')
     assert.equal(auto.isDefault, true)
-    assert.equal(auto.index, choices.indexOf('100%'))
+    assert.equal(auto.index, choices.indexOf(auto.text))
   }
 })
 
@@ -403,6 +405,11 @@ test('a malformed bindings file can be reset after confirmation, preserving the 
   state.confirmSection = async () => true
   await state.resetActiveSettingsTab({})
   assert.deepEqual(calls, [['Keybinds reset', true, 'broken']])
+})
+
+test('Auto shows the frame rate limit the game starts with', () => {
+  const engine = rust('../../crates/larp-hle/src/settings.rs').match(/NORMAL_DEFAULTS: .*\("frame_rate", "(\d+)"\)/)[1]
+  assert.ok(rust('../src/pages/settings/selector.ts').includes("t('Auto ({0})', " + engine + ')'))
 })
 
 test('picker labels reflect controller events and TAA flags, and preset help describes its scope', async () => {

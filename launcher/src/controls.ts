@@ -481,6 +481,9 @@ export const graphicsTabFields: string[] = [
   'perfOverlay',
   'panel_scale',
   'perf_alerts',
+  'panel_position',
+  'menu_scale',
+  'overlay_opacity',
   'hidePipelineBanner',
 ]
 
@@ -609,7 +612,7 @@ export const friendlyDescriptions: Record<string, string> = {
   taa: 'Smooths jagged edges over several frames.',
   motion_blur_limit: '',
   motion_blur_scale: '',
-  sync_interval: 'VSync frame divider (1 = full refresh rate, 2 = half).',
+  sync_interval: 'The game’s own frame divider. It only acts when the frame rate limit is off, and it does not change VSync.',
 }
 
 export const decorationResolution = {
@@ -877,7 +880,8 @@ export function renderDimensions(profile: string, resolution: string, mode: stri
 
 // Use the backend's discrete choices. Population steps are intentionally uneven.
 export const percentageKeys = new Set([
-  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'left_stick_sensitivity', 'right_stick_sensitivity',
+  'draw_scale', 'crowd_density', 'traffic_density', 'panel_scale', 'menu_scale', 'overlay_opacity',
+  'left_stick_sensitivity', 'right_stick_sensitivity',
 ])
 
 export function percentageSlider(choices: string[], value: string, fallback = '100%') {

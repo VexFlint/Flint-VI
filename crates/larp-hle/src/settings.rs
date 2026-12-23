@@ -68,18 +68,6 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
-fn definitions() -> impl Iterator<Item = &'static Setting> {
-    SETTINGS.iter().chain(panels::EXTRA)
-}
-
-fn layer_default(def: &Setting) -> Option<&'static str> {
-    match def.key {
-        "panel_position" => Some("top-left"),
-        "overlay_opacity" => Some("80%"),
-        _ => def.target.layer_default(),
-    }
-}
-
 impl Opt {
     /// The number this run writes, if any.
     fn written(&self) -> Option<f64> {
@@ -128,7 +116,7 @@ impl Opt {
                 let scale = larp_gpu::dlss::default_scale(crate::console::current());
                 format!("default ({})", self.number(f64::from(scale)))
             }
-            None if let Some(ours) = layer_default(self.def) => format!("default ({ours})"),
+            None if let Some(ours) = self.def.layer_default() => format!("default ({ours})"),
             None => match self.title {
                 Some(v) => format!("title ({})", self.number(v)),
                 None => "title".to_owned(),
@@ -729,7 +717,8 @@ fn options_with_aliases(
     path: &Path,
     file: &file::File,
 ) -> (Vec<Opt>, Vec<(&'static str, &'static str)>) {
-    let mut opts: Vec<Opt> = definitions()
+    let mut opts: Vec<Opt> = SETTINGS
+        .iter()
         .map(|def| Opt {
             def,
             wanted: None,

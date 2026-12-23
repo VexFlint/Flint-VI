@@ -400,6 +400,24 @@ test('Display groups the F9 size with its switch and translates both the label a
   }
 })
 
+test('the overlay settings and changed limit texts are translated in all 13 locales', async () => {
+  const title = read('../../crates/larp-game/src/settings.rs')
+  const keys = ['panel_position', 'menu_scale', 'overlay_opacity'].flatMap(key => {
+    assert.ok(groups.display.some(([, rows]) => rows.includes(key)), key)
+    const def = title.split('key: "' + key + '"')[1]
+    return [settingCopy[key].label, def.match(/about: "([^"]+)"/)[1]]
+  })
+  keys.push('Top-left', 'Top-right', 'Bottom-left', 'Bottom-right',
+    'Skipped settings this version does not accept: {0}.',
+    settingCopy.frame_rate.description, settingCopy.sync_interval.description, friendlyDescriptions.sync_interval,
+    settingCopy.dstorageCacheGb.description)
+  for (const code of languages) {
+    const catalog = (await import('../src/locales/' + code + '.ts')).default
+    for (const key of keys) assert.ok(catalog[key]?.trim() && catalog[key] !== key, code + ' missing ' + key)
+    assert.match(catalog[settingCopy.frame_rate.description], /2×.*30.*60/, code)
+  }
+})
+
 test('All three performance alert modes and the F11 hint are localized', async () => {
   const key = 'perf_alerts'
   const about = friendlyDescriptions[key]

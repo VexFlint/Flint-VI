@@ -272,7 +272,7 @@ mod tests {
     /// choice at that place: the tag follows the value.
     #[test]
     fn dlss_value_is_the_dlss_choice_of_the_upscaler_row() {
-        let def = crate::settings::definitions().find(|d| d.key == UPSCALER).expect("upscaler row");
+        let def = crate::settings::SETTINGS.iter().find(|d| d.key == UPSCALER).expect("upscaler row");
         let dlss = def.choices.iter().find(|c| c.text == "dlss").expect("dlss choice");
         assert!((dlss.value - DLSS).abs() < 1e-4);
         assert_eq!(def.choices.iter().filter(|c| (c.value - DLSS).abs() < 1e-4).count(), 1);

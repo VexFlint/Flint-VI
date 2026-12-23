@@ -128,6 +128,13 @@ fn launch_hint(key: &str, default: &Value) -> String {
     }
 }
 
+/// A setting a profile can hold.
+fn profile_setting(key: &str) -> Option<&'static settings::Setting> {
+    settings::SETTINGS
+        .iter()
+        .find(|s| !s.ini_only() && !settings::launch_only(s) && s.key == key)
+}
+
 fn setting_choices(key: &str) -> Option<String> {
     let setting = settings::SETTINGS
         .iter()
@@ -230,10 +237,7 @@ fn read_profile(path: &Path) -> Result<ProfileFile> {
     let mut values = Values::new();
     for (key, raw) in fields(settings, "settings")? {
         let path = format!("settings.{key}");
-        let Some(def) = settings::SETTINGS
-            .iter()
-            .find(|s| !s.ini_only() && !settings::launch_only(s) && s.key == key)
-        else {
+        let Some(def) = profile_setting(&key) else {
             bail!(field_error("unknown", &path, raw, ""));
         };
         let value = serde_json::from_str::<String>(raw)
@@ -390,7 +394,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
             None
         }
         Action::Select(name) => {
-            let selected = if name == "Default" {
+            let mut selected = if name == "Default" {
                 SettingsProfile::default()
             } else {
                 config
@@ -398,6 +402,12 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
                     .remove(&name)
                     .context("Profile not found.")?
             };
+            // Another version or a manual edit can leave settings this one does
+            // not accept. Skip them, or the profile could not be opened, renamed
+            // or deleted. The interface lists what was skipped.
+            selected.settings.retain(|key, value| {
+                profile_setting(key).is_some_and(|def| settings::valid_choice(def, value))
+            });
             switch(&mut config, name);
             Some(selected)
         }
@@ -414,10 +424,13 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         // Even a stale local snapshot cannot change or clear machine-local
         // paths, DLC ownership, language, mod, window or crash-diag choices.
         config.launch = selected.launch.with_local_from(&config.launch);
-        validate_selection(&config).context("invalid-profile")?;
+        if let Err(error) = validate_selection(&config) {
+            // Name the launch field and its accepted values, as an import does.
+            portable_launch(&serde_json::to_string(&config.launch)?)?;
+            return Err(error);
+        }
         let before = original.as_deref().unwrap_or_default();
-        let after =
-            settings::apply_profile(before, &selected.settings).context("invalid-profile")?;
+        let after = settings::apply_profile(before, &selected.settings)?;
         if before != after {
             let Some(path) = &path else {
                 bail!("profile-data")
@@ -681,6 +694,59 @@ mod tests {
         assert_eq!(
             settings::load(&loaded.paths.data_dir).unwrap()["frame_rate"],
             "60"
+        );
+    }
+
+    #[test]
+    fn a_stored_profile_opens_without_the_settings_this_version_lacks() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        let stored = Values::from(
+            [
+                ("panel_position", "top-right"),
+                ("overlay_opacity", "55%"),
+                ("frame_rate", "61"),
+                ("resolution", "1280x720"),
+                ("from_a_later_version", "on"),
+            ]
+            .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        config.profiles.insert(
+            "Edited".into(),
+            SettingsProfile { settings: stored, ..Default::default() },
+        );
+        let (config, values) = edit(base, config, Action::Select("Edited".into())).unwrap();
+        let kept = Values::from(
+            [("panel_position", "top-right"), ("overlay_opacity", "55%")]
+                .map(|(key, value)| (key.to_owned(), value.to_owned())),
+        );
+        assert_eq!(values, kept);
+
+        // The overlay settings follow the profile and its exported file.
+        let file = base.join("Edited.json");
+        export(config.clone(), &file).unwrap();
+        let (config, values) = edit(base, config, Action::Select("Default".into())).unwrap();
+        assert!(values.is_empty());
+        assert_eq!(config.profiles["Edited"].settings, kept);
+        let (config, values) = edit(base, config, Action::Import(file)).unwrap();
+        assert_eq!((config.active_profile.as_str(), values), ("Edited (2)", kept));
+        let (config, _) = edit(base, config, Action::Select("Edited".into())).unwrap();
+        edit(base, config, Action::Delete).unwrap();
+    }
+
+    #[test]
+    fn a_stored_profile_with_a_bad_launch_option_names_the_field() {
+        let root = tempfile::tempdir().unwrap();
+        let mut config = Config::default();
+        let mut stored = SettingsProfile::default();
+        stored.launch.rt = "software".into();
+        config.profiles.insert("Old".into(), stored);
+        let error = edit(root.path(), config, Action::Select("Old".into())).unwrap_err();
+        assert_eq!(
+            error.to_string(),
+            r#"profile-field:["invalid","launch.rt","\"software\"","\"hardware\""]"#
         );
     }
 

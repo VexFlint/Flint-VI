@@ -94,7 +94,7 @@ pub enum Target {
     CrowdDensity,
     /// Live road & parked vehicle traffic density multiplier (`larp_hle::population`).
     TrafficDensity,
-    /// F9 performance overlay size relative to the monitor's text scale.
+    /// Size, corner and opacity of the F9 and F10 overlays. The key says which.
     PanelScale,
     /// Live override of the launcher rain fix. Default follows LARP_RAIN_FIX.
     RainFix,
@@ -350,6 +350,16 @@ pub struct Setting {
 }
 
 impl Setting {
+    /// What the layer does with the option left at default
+    /// ([`Target::layer_default`]). The overlay options share one target.
+    pub fn layer_default(&self) -> Option<&'static str> {
+        match self.key {
+            "panel_position" => Some("top-left"),
+            "overlay_opacity" => Some("80%"),
+            _ => self.target.layer_default(),
+        }
+    }
+
     /// The launcher calls the profile-dependent upscaler default Auto.
     pub fn is_default_value(&self, value: &str) -> bool {
         value.eq_ignore_ascii_case("default")
@@ -415,6 +425,36 @@ const PANEL_SCALES: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
     c("200%", 2.0),
+];
+
+/// `panel_position`: the number is the index of `larp_gpu::overlay::PanelPosition`.
+const PANEL_POSITIONS: &[Choice] =
+    &[c("top-left", 0.0), c("top-right", 1.0), c("bottom-left", 2.0), c("bottom-right", 3.0)];
+const MENU_SCALES: &[Choice] = &[
+    c("75%", 0.75),
+    c("80%", 0.80),
+    c("85%", 0.85),
+    c("90%", 0.90),
+    c("95%", 0.95),
+    c("100%", 1.00),
+    c("105%", 1.05),
+    c("110%", 1.10),
+    c("115%", 1.15),
+];
+const OVERLAY_OPACITIES: &[Choice] = &[
+    c("40%", 0.40),
+    c("45%", 0.45),
+    c("50%", 0.50),
+    c("55%", 0.55),
+    c("60%", 0.60),
+    c("65%", 0.65),
+    c("70%", 0.70),
+    c("75%", 0.75),
+    c("80%", 0.80),
+    c("85%", 0.85),
+    c("90%", 0.90),
+    c("95%", 0.95),
+    c("100%", 1.00),
 ];
 
 /// `perf_alerts`, in the order the launcher and F10 offer them.
@@ -1005,6 +1045,36 @@ pub const SETTINGS: &[Setting] = &[
         choices: PERF_ALERTS,
         when: When::Now,
         env: None,
+    },
+    Setting {
+        key: "panel_position",
+        page: Page::Picture,
+        label: "Performance overlay position",
+        about: "Choose which corner of the screen shows F9.",
+        target: Target::PanelScale,
+        choices: PANEL_POSITIONS,
+        when: When::Now,
+        env: Some("LARP_PANEL_POSITION"),
+    },
+    Setting {
+        key: "menu_scale",
+        page: Page::Picture,
+        label: "Settings menu size",
+        about: "Resize the F10 menu and its text. The menu stays centered.",
+        target: Target::PanelScale,
+        choices: MENU_SCALES,
+        when: When::Now,
+        env: Some("LARP_MENU_SCALE"),
+    },
+    Setting {
+        key: "overlay_opacity",
+        page: Page::Picture,
+        label: "Overlay opacity",
+        about: "Lower values show more of the game behind F9, F10 and notices. Text stays solid.",
+        target: Target::PanelScale,
+        choices: OVERLAY_OPACITIES,
+        when: When::Now,
+        env: Some("LARP_OVERLAY_OPACITY"),
     },
     Setting {
         key: "left_stick_sensitivity",

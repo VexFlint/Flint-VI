@@ -3,7 +3,7 @@ use std::borrow::Cow;
 
 use larp_game::settings::Setting;
 use larp_gpu::HostMake;
-use crate::settings::definitions;
+use crate::settings::SETTINGS;
 
 use crate::modules::gameinput::mnk;
 
@@ -251,7 +251,8 @@ options! {
         "resolution" => row("Resolution (next start)",
             "Output size of the window and back buffers. Saved to settings.ini and applied the next time the game starts."),
         "frame_rate" => row("Frame rate limit",
-            "A steady lower limit can feel smoother than a higher frame rate that jumps around."),
+            "A steady lower limit can feel smoother than a higher frame rate that jumps around. \
+             Frame generation multiplies it: with 2x, a limit of 30 shows as 60."),
     }
     BRIGHTNESS("Brightness and HDR") {
         "gamma" => row("Gamma", "Higher values look darker.").slider().when(|v| v("hdr") == 0.0),
@@ -308,7 +309,7 @@ options! {
             "The most Frame Warp can turn the view in one frame. Above 1.9° the screen edges can blur.")
             .when(|v| v("frame_warp") > 0.0 && frame_warp_allowed(v)),
         "sync_interval" => row("Sync interval",
-            "How many display refreshes each frame lasts. Only sets the frame rate when the game's limit is zero."),
+            "The game's own frame divider. It only acts when the frame rate limit is off, and it does not change VSync."),
     }
     SHADOWS("Shadows and ray tracing") {
         "directional_shadow_quality" => row("Sun shadows", "Quality of the sun's shadows."),
@@ -447,7 +448,7 @@ pub(super) fn words(key: &str) -> Words {
     if let Some(e) = entry(key) {
         return e.words;
     }
-    match definitions().find(|s| s.key == key) {
+    match SETTINGS.iter().find(|s| s.key == key) {
         Some(s) => Words { label: s.label, about: s.about },
         None => Words { label: "", about: "" },
     }
@@ -575,7 +576,7 @@ mod tests {
 
     #[test]
     fn every_setting_and_control_appears_once_with_short_distinct_copy() {
-        let mut expected: Vec<_> = definitions()
+        let mut expected: Vec<_> = SETTINGS.iter()
             .filter(|s| !s.at_launch() && !s.ini_only())
             .map(|s| Item::Option(s.key))
             .collect();
@@ -609,14 +610,14 @@ mod tests {
 
     #[test]
     fn controls_match_the_actual_ranges() {
-        for def in definitions() {
+        for def in SETTINGS {
             if let [off, on] = def.choices && (off.text, on.text) == ("off", "on") {
                 assert_eq!(kind(def), Kind::Switch, "{}", def.key);
             } else if def.choices.iter().all(|c| c.text.ends_with('%')) {
                 assert_eq!(kind(def), Kind::Slider, "{}", def.key);
             }
         }
-        let control = |key: &str| kind(definitions().find(|s| s.key == key).unwrap());
+        let control = |key: &str| kind(SETTINGS.iter().find(|s| s.key == key).unwrap());
         assert_eq!(control("resolution"), Kind::Stepper);
         assert_eq!(control("rt_directional_shadows"), Kind::Stepper);
         assert_eq!(control("first_person_fov"), Kind::Slider);
@@ -627,13 +628,13 @@ mod tests {
 
     #[test]
     fn all_choices_are_reachable_and_right_increases_detail() {
-        for def in definitions() {
+        for def in SETTINGS {
             let mut indices = order(def);
             indices.sort_unstable();
             assert_eq!(indices, (0..def.choices.len()).collect::<Vec<_>>(), "{}", def.key);
         }
         let steps = |key: &str| {
-            let def = definitions().find(|s| s.key == key).unwrap();
+            let def = SETTINGS.iter().find(|s| s.key == key).unwrap();
             order(def).into_iter().map(|i| choice(key, def.choices[i].text)).collect::<Vec<_>>()
         };
         assert_eq!(steps("texture_detail"), ["Quarter", "Half", "Full"]);

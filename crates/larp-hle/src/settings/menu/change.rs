@@ -21,7 +21,7 @@ pub(super) fn default_value(s: &State, opt: &Opt) -> Option<f64> {
             Some(if on { 1.0 } else { 0.0 })
         }
         Target::OutputSize { .. } => opt.title.filter(|&v| v > 0.0),
-        _ => crate::settings::layer_default(def)
+        _ => def.layer_default()
             .and_then(|text| def.choices.iter().find(|c| c.text == text))
             .map(|c| c.value)
             .or_else(|| Some(scaled_default(def.key, opt.title?, draw_scale_value(&s.opts)))),
