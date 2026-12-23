@@ -155,7 +155,8 @@ To do:
 - [ ] Mark 4 GB cards as experimental in the README and the launcher.
 - [x] One-click presets in the launcher: **Recommended settings**, by VRAM and RAM, also applied to a new install.
 - [ ] Measure that preset (fps and VRAM) on real 4, 6 and 8 GB cards and on a PC with 16 GB of RAM.
-- [ ] `MINIMIZE_MEMORY` for bottom-level ray tracing structures on cards under 10 GB (from larp-donpollo): A/B VRAM and fps.
+- [ ] A/B `LARP_RT_MIN_MEMORY=1` (`MINIMIZE_MEMORY` on bottom-level ray tracing structures): VRAM and fps. Off by
+      default; turn it on under 10 GB of VRAM if it helps.
 - [ ] Still to test there: loading a save made on v0.5.0, autosave, phone screen blank, Jason's room,
       light and shadow flicker.
 
