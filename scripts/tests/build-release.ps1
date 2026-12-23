@@ -55,7 +55,7 @@ try {
     Set-FixtureFile 'crates/larp-overlay/assets/OFL.txt' $archivoLicense
     $nisLicense = [IO.File]::ReadAllText((Join-Path $PSScriptRoot '../../crates/larp-gpu/src/nis/LICENSE.txt'))
     Set-FixtureFile 'crates/larp-gpu/src/nis/LICENSE.txt' $nisLicense
-    $package = 'name = "larp-launcher"' + "`n" + 'version = "1.2.3"'
+    $package = 'name = "flint-launcher"' + "`n" + 'version = "1.2.3"'
     $lock = 'launcher/src-tauri/Cargo.lock'
     Set-FixtureFile 'launcher/src-tauri/Cargo.toml' "[package]`n$package"
     Set-FixtureFile $lock "version = 4`n[[package]]`n$package"
@@ -117,7 +117,7 @@ try {
     $id = 'VODKA-BUILD-ID:aaaaaaaaaaaa-20260101000000;'
     $runtime = 'target/x86_64-pc-windows-msvc/release/ManifestFixture.exe'
     Set-FixtureFile $runtime $id
-    Set-FixtureFile 'target/launcher/release/larp-launcher.exe' $id
+    Set-FixtureFile 'target/launcher/release/flint-launcher.exe' $id
     $native = Join-Path $target 'linux launcher'
     $header = [byte[]]::new(64)
     $header[0] = 127
@@ -448,8 +448,8 @@ public class ManifestFixture {
 
     Set-FixtureFile $lock ("[[package]]`n$package" -replace '1\.2\.3', '1.2.4')
     Assert-PackageFailure 'Versions disagree: .*Cargo\.lock=1\.2\.4'
-    Set-FixtureFile $lock ("[[package]]`n$package" -replace 'larp-launcher', 'other')
-    Assert-PackageFailure 'Expected one larp-launcher package'
+    Set-FixtureFile $lock ("[[package]]`n$package" -replace 'flint-launcher', 'other')
+    Assert-PackageFailure 'Expected one flint-launcher package'
     Set-FixtureFile $lock "[[package]]`n$package"
     Set-FixtureFile 'launcher/package.json' '{}'
     Assert-PackageFailure 'Versions disagree'

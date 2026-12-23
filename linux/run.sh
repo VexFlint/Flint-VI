@@ -237,12 +237,17 @@ fi
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
+launcher_saves="${XDG_DATA_HOME:-$HOME/.local/share}/flint/data"
+if [[ -z "${LARP_DATA_DIR:-}" && "$LARP_LINUX_DATA/data" != "$launcher_saves" ]] && larp_has_files "$launcher_saves"; then
+  printf 'note: this run uses the saves in %s; Flint-Launcher uses the ones in %s.\n' \
+    "$LARP_LINUX_DATA/data" "$launcher_saves" >&2
+fi
 export LARP_DATA_DIR="${LARP_DATA_DIR:-$(larp_to_wine_path "$LARP_LINUX_DATA/data")}"
 
 GAME_INPUT="${GAME_ARG:-${LARP_GAME_EXE:-}}"
 if [[ -z "$GAME_INPUT" ]]; then
   printf 'error: no game executable specified.\n' >&2
-  printf 'Pass /path/to/game_scarlett_master.exe or set LARP_GAME_EXE in ~/.config/larp/linux.env.\n' >&2
+  printf 'Pass /path/to/game_scarlett_master.exe or set LARP_GAME_EXE in ~/.config/flint/linux.env.\n' >&2
   exit 1
 fi
 

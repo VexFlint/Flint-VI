@@ -115,11 +115,11 @@ Settings → Launcher → "Launch overrides" and switches it to Inherit.
 
 ### 3. One set of data folders
 
-- [ ] `linux/run.sh` and `linux/setup.sh` still use `~/.local/share/larp` and `~/.cache/larp`; the launcher uses
-      `flint`. Saves end up in two places depending on how the game is started. Pick `flint` for both
-      (with the same import-and-backup the launcher already does).
-- [ ] Started from the launcher, `linux/run.sh:281` warns "Proton prefix ... is not initialized yet; run setup.sh
-      first", but `setup.sh` builds the prefix in the `larp` folder, not the `flint` one the launcher uses.
+- [x] `linux/run.sh` and `linux/setup.sh` use `~/.local/share/flint` and `~/.cache/flint`, as the launcher does. An
+      install that already has saves or a Proton prefix in `larp` stays there; nothing is moved.
+- [ ] Move an older `larp` install to `flint` on request, with the import and backup the launcher already has.
+- [ ] Started from the launcher, `linux/run.sh` warns "Proton prefix ... is not initialized yet; run setup.sh first".
+      The scripts' prefix is `flint/pfx`, the launcher's is `flint/proton`: use one.
 
 ### 4. Launcher follows the install
 

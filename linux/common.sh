@@ -65,11 +65,30 @@ larp_wine_dir_on_host() {
   fi
 }
 
+larp_has_files() {
+  [[ -d "$1" && -n "$(find -L "$1" -type f -print -quit 2>/dev/null)" ]]
+}
+
+# The folder name under the XDG data and cache directories: "flint", as in
+# Flint-Launcher. Earlier releases used "larp"; an install that has saves or a
+# Proton prefix there stays on it, also when the launcher has made its own
+# "flint" folder since, so that nobody's saves change under them. Nothing is
+# moved or copied.
+larp_dir_name() {
+  local older="${XDG_DATA_HOME:-$HOME/.local/share}/larp"
+  if larp_has_files "$older/data" || [[ -f "$older/pfx/pfx/system.reg" ]]; then
+    printf 'larp\n'
+  else
+    printf 'flint\n'
+  fi
+}
+
 # Sources linux.env (variables already set in the environment keep their
 # values), then sets LARP_LINUX_DATA and LARP_LINUX_CACHE where they are still
 # unset. One function, so that a `declare` in linux.env reaches the defaults.
 larp_load_dirs() {
-  local cfg="${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  local cfg
+  cfg="$(larp_config_file)"
   local -a saved_names=()
   local -A saved_vals=()
   local var
@@ -102,8 +121,10 @@ larp_load_dirs() {
     LARP_LINUX_DATA="${LARP_LINUX_DATA:-$LARP_HOME}"
     LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-$LARP_HOME/cache}"
   else
-    LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/larp}"
-    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}"
+    local name
+    name="$(larp_dir_name)"
+    LARP_LINUX_DATA="${LARP_LINUX_DATA:-${XDG_DATA_HOME:-$HOME/.local/share}/$name}"
+    LARP_LINUX_CACHE="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/$name}"
   fi
 }
 
@@ -1024,9 +1045,17 @@ larp_inhibit_idle_stop() {
   return 0
 }
 
-# The user's linux.env, where setup.sh saves the game's path.
+# The user's linux.env, where setup.sh saves the game's path. One left in the
+# older "larp" folder is still used while there is none in "flint".
 larp_config_file() {
-  printf '%s\n' "${LARP_LINUX_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/larp/linux.env}"
+  local config="${XDG_CONFIG_HOME:-$HOME/.config}"
+  if [[ -n "${LARP_LINUX_CONFIG:-}" ]]; then
+    printf '%s\n' "$LARP_LINUX_CONFIG"
+  elif [[ ! -f "$config/flint/linux.env" && -f "$config/larp/linux.env" ]]; then
+    printf '%s\n' "$config/larp/linux.env"
+  else
+    printf '%s\n' "$config/flint/linux.env"
+  fi
 }
 
 # Saves LARP_GAME_EXE (arg 1) in linux.env, replacing an earlier line. An
