@@ -34,8 +34,7 @@ Options:
   --no-shortcuts       Do not ask for the game folder or create desktop/menu shortcuts
 
 Run from a terminal, it also asks for the game folder (if not set yet), creates the
-"Flint-VI" shortcut, offers a "Flint-VI (Light)" one, and offers to start the game,
-as Install-Flint-VI.bat does on Windows.
+"Flint-VI" shortcut, offers a "Flint-VI (Light)" one, and offers to start the game.
   -h, --help           Show this help message
 EOF
 }
@@ -316,7 +315,7 @@ fi
 
 printf 'Setup complete.\n'
 
-# Like Install-Flint-VI.bat: the game folder, the shortcuts, and starting the
+# The game folder, the shortcuts, and starting the
 # game. Only from a terminal; a script or CI run gets none of it.
 ask_yes() {
   local answer

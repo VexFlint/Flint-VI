@@ -55,8 +55,8 @@ yet. `Cargo.lock` names every one of them.
 ## 3. NOT in the zip: you download these from their publishers
 
 These runtimes are never copied into our zip, because their licences ask for things we
-cannot promise (see `docs\development\runtime-licence-review.md`). `Get-Optional-Runtimes.bat`
-lists them, tells you where each file comes from and asks before it downloads anything.
+cannot promise (see `docs\development\runtime-licence-review.md`). Flint-Launcher
+(System → Runtimes) lists them and downloads one only when you ask for it.
 The download goes straight from the publisher to your PC, checked against a pinned SHA-256.
 Nothing downloaded is ever run. **By downloading and using them you accept the publisher's
 own licence, which is saved beside the files.**

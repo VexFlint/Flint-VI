@@ -634,7 +634,7 @@ fn vram_choices() -> Option<std::collections::BTreeMap<&'static str, String>> {
 }
 
 /// Soft defaults applied in memory when `LARP_LIGHT_MODE=1` (from
-/// `linux/run.sh --light` or `Play-Flint-VI-Light.bat`), only for options left
+/// `linux/run.sh --light`), only for options left
 /// at `default` in `settings.ini` and not pinned by an environment variable.
 ///
 /// Only proven `Page::Picture` options belong here, never `Page::Untested`

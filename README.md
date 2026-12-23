@@ -16,54 +16,46 @@ Get the latest build from the **[Releases page](https://github.com/VexFlint/Flin
 - **`Flint-VI-<version>-linux-proton.zip`**: the Linux / Proton package.
 - **`SHA256SUMS.txt`**: check the zip against it before extracting.
 
-## Launch modes: Normal, Light, and 4 GB
+## Settings for smaller cards: Light and 4 GB
 
-Both Windows and Linux ship with the same launch modes (installers offer desktop shortcuts for Normal and Light):
+| Mode | Who it's for | Windows (Flint-Launcher, Settings) | Linux scripts |
+|---|---|---|---|
+| **Normal** | 12+ GB GPUs (default) | Pick a quality preset | `./linux/run.sh` (or `--hd`, `--2k`, `--4k`) |
+| **Light** | 6–8 GB GPUs, 6-core CPUs | Console **Series S**, resolution **1920x1080**, textures **Half** ("1 level down" in `F10`), frame rate **30** | `./linux/run.sh --light` (or `--leve`) |
+| **4 GB** | 4 GB laptop GPUs (e.g. RTX 3050 4 GB) | As Light, at **1280x720**. The small card heap (32 MB) is automatic on cards under 10 GB | `./linux/run.sh --4gb` |
 
-| Mode | Who it's for | Windows | Linux | What it does |
-|---|---|---|---|---|
-| **Normal** | 12+ GB GPUs (default) | **Flint-VI** shortcut / `Play-Flint-VI.bat` | **Flint-VI** shortcut / `./linux/run.sh` | Uses your F10 console choice (Xbox Series X by default) and your own F10 settings. On Linux, pass `--hd`, `--2k`, or `--4k` for display-aware resolution/supersampling. |
-| **Light** | 6–8 GB GPUs, 6-core CPUs | **Flint-VI (Light)** shortcut / `Play-Flint-VI-Light.bat` | **Flint-VI (Light)** shortcut / `./linux/run.sh --light` (or `--leve`) | Pins **Xbox Series S** mode (the game's own native Lockhart low profile for shadows, RT, water, volumetrics, trees, and 0 HD vehicles) and **1080p** (unless overridden), plus **editable** F10 defaults: textures 1 level down and 30 fps cap. |
-| **4 GB** | 4 GB laptop GPUs (e.g. RTX 3050 4 GB) | `Play-Flint-VI-4GB.bat` | `./linux/run.sh --4gb` | Same as Light mode, at **720p** (`1280x720`) with the smallest card heap (`LARP_CARD_HEAP_MB=32`). Upscaler and frame generation stay free in F10. |
-
-- **Upscaler mode stays free in F10** in Light mode — pick Quality, Balanced, or Performance yourself.
-- Light defaults live in memory unless you edit a row in F10, so switching back to **Normal** keeps your normal `settings.ini` intact.
+- **Series S** is the game's own low profile (shadows, RT, water, volumetrics, trees, no HD vehicles).
+- The upscaler stays your choice in every mode.
 - Because the CPU is the main limit (~20–30 fps on most hardware), Light mode focuses on cutting VRAM use and keeping frame pacing steady.
 
 ## Windows: quick start
 
 1. **Extract the WHOLE zip** to a folder (for example `C:\Games\Flint-VI`). Do not run anything from inside the zip.
-2. **Double-click `Install-Flint-VI.bat`** (no Administrator needed). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Pick your game folder (the one with `game_scarlett_master.exe`). The installer puts a **Flint-VI** shortcut on the desktop and offers a **Flint-VI (Light)** shortcut too.
-3. **Start the game** from the **Flint-VI** or **Flint-VI (Light)** shortcut (or `Play-Flint-VI.bat` / `Play-Flint-VI-Light.bat`). The first start compiles shaders: wait for the bar at the top of the screen to finish before using the pad or keyboard.
-4. On a new install, Flint-VI offers **recommended settings** for your PC. Saying yes is safe at any time: frame generation changes at once, the upscaler change is taken once the game world is up.
-5. **Updating later:** close the game and double-click **`Update-Flint-VI.bat`**. It downloads and SHA-256-verifies the latest release while keeping your saves (`data\`), shader/pipeline cache (`cache\`), and `game-dir.txt` intact.
+2. **Double-click `Flint-Launcher.exe`** (no Administrator needed). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Pick your game folder (the one with `game_scarlett_master.exe`) when it asks.
+3. **Press Play.** The first start compiles shaders: wait for the bar at the top of the screen to finish before using the pad or keyboard.
+4. **Optional downloads** (NVIDIA DLSS and Streamline, Microsoft DirectX 12 Agility SDK) are in **System → Runtimes**. They come from their publishers and are checked by SHA-256.
+5. **Updating later:** the launcher tells you when a new version is out. **Other versions**, in the version menu, goes back to an older one (v0.5.0 or newer). Saves, settings and the shader cache stay.
 
-   > [!IMPORTANT]
-   > **Updated from an older version and want the Light shortcut? Run `Install-Flint-VI.bat` again after the update.** The updater replaces the files but does **not** create desktop shortcuts: only the installer does. Run it, keep your game folder, and answer **Y** to *"Create the Light shortcut too"*. Your saves and cache are not touched.
-
-`HOW-TO-PLAY-Windows.txt` in the zip has the same steps.
+> [!IMPORTANT]
+> **Coming from the old `.bat` files?** Keep the same folder and open `Flint-Launcher.exe`: it uses the `data\` and `cache\` folders beside it, so your saves are there. It asks for the game folder once. The old `.bat` files and desktop shortcuts are not removed for you; delete them when you like.
+> The in-app updater starts with the version that includes it. From v0.5.3 or older, download the zip once and extract it over the same folder.
 
 What the Windows package holds:
 
 | Path | What it is |
 |---|---|
-| `Install-Flint-VI.bat` | Picks the game folder (`game-dir.txt`), checks the runtimes, offers the optional downloads, creates desktop shortcuts (**Flint-VI** and optional **Flint-VI (Light)**) |
-| `Get-Optional-Runtimes.bat` | Shows what is not in the zip (NVIDIA DLSS + Streamline, Microsoft DirectX 12 Agility SDK), where it comes from and its licence, and downloads it only if you answer Y (pinned SHA-256, nothing is run). Asked once by `Play-Flint-VI.bat`; run it again any time |
-| `Play-Flint-VI.bat` | Starts the game in **Normal** mode; writes a log to `logs\` |
-| `Play-Flint-VI-Light.bat` | Starts the game in **Light** mode (Series S + 1080p + editable F10 light defaults) |
-| `Play-Flint-VI-4GB.bat` | Starts the game in **4 GB** mode (Series S + 720p + `LARP_CARD_HEAP_MB=32`) |
-| `Update-Flint-VI.bat` | Downloads and verifies the latest release in place while preserving saves, cache, and `game-dir.txt` |
+| `Flint-Launcher.exe` | Starts here: game folder, settings, optional downloads, updates, and Play |
 | `bin\flint-vi.exe` | Flint-VI itself |
 | `bin\shader-replace\` | Compiled replacement shaders |
 | `bin\fsr\` | AMD FidelityFX SDK 2.4.0 / FSR 4 (unmodified, signed) |
 | `bin\xess\` | Intel XeSS SDK 3.0.2 (unmodified, signed) |
 | `bin\SDL3.dll` | SDL3 3.4.20 (zlib licence, unmodified) |
 | `licenses\`, `THIRD-PARTY-NOTICES.md` | Licence texts and notices for everything above, and the terms that apply to the third-party binaries |
-| `bin\D3D12\`, `bin\dlss\`, `bin\streamline\` | **Not in the zip.** Optional downloads from Microsoft and NVIDIA via `Get-Optional-Runtimes.bat` (see the licence review in `docs/development/runtime-licence-review.md`) |
+| `bin\D3D12\`, `bin\dlss\`, `bin\streamline\` | **Not in the zip.** Optional downloads from Microsoft and NVIDIA, in the launcher under **System → Runtimes** (see the licence review in `docs/development/runtime-licence-review.md`) |
 
-The Microsoft Visual C++ runtime is not in the zip either: install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) from Microsoft (the installer tells you if it is missing).
+The Microsoft Visual C++ runtime is not in the zip either: install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe) from Microsoft.
 
-`cache\`, `data\` (settings and saves) and `logs\` are created next to the launchers on the first start. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository itself holds none of them. This is a maintainer's reading of the licences, not legal advice.
+`cache\`, `data\` (settings and saves) and `logs\` sit next to the launcher in an install that began with the old `.bat` files; a new install keeps them in your Windows user folder. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository itself holds none of them. This is a maintainer's reading of the licences, not legal advice.
 
 ### In game
 
@@ -97,16 +89,16 @@ From the extracted Linux package, or from a source checkout:
 > [!IMPORTANT]
 > **Updated from an older version and want the Light shortcut? Run `./linux/setup.sh` again after `./linux/update.sh`**, from a terminal. The updater replaces the files but does **not** create desktop shortcuts: only setup does. Answer **y** to *"Create the Light shortcut too?"*. Your saves, prefix and cache are not touched.
 
-In an interactive terminal, `./linux/setup.sh` mirrors `Install-Flint-VI.bat`: it asks for your game folder (`kdialog`/`zenity` or terminal prompt), saves it to `~/.config/larp/linux.env`, creates desktop & application-menu shortcuts (**Flint-VI** and optional **Flint-VI (Light)**), and offers to start the game (`--no-shortcuts` skips shortcuts).
+In an interactive terminal, `./linux/setup.sh` asks for your game folder (`kdialog`/`zenity` or terminal prompt), saves it to `~/.config/larp/linux.env`, creates desktop & application-menu shortcuts (**Flint-VI** and optional **Flint-VI (Light)**), and offers to start the game (`--no-shortcuts` skips shortcuts).
 
 The settings file is described in [linux/config.example.env](linux/config.example.env); `./linux/run.sh --help` lists the launch options.
 
 ## What Flint-VI adds over upstream `larp`
 
-- **Normal & Light modes (Windows + Linux 1-to-1):** `Play-Flint-VI-Light.bat` and `linux/run.sh --light|--leve` run Xbox Series S (native Lockhart low profile) + 1080p with editable F10 soft defaults (`LARP_LIGHT_MODE=1`: textures 1 level down, 30 fps cap) for 6–8 GB GPUs / 6-core CPUs, leaving the upscaler mode free in F10 and never overwriting your Normal `settings.ini`.
+- **Light mode (Linux scripts):** `linux/run.sh --light|--leve` runs Xbox Series S (native Lockhart low profile) + 1080p with editable F10 soft defaults (`LARP_LIGHT_MODE=1`: textures 1 level down, 30 fps cap) for 6–8 GB GPUs / 6-core CPUs, leaving the upscaler mode free in F10 and never overwriting your Normal `settings.ini`.
 - **Native "Exit game" in the pause menu:** closes the game cleanly from inside the pause menu instead of Alt+F4, preventing false safe-mode starts.
-- **In-place auto-updaters (Windows + Linux):** `Update-Flint-VI.bat` and `linux/update.sh` download and SHA-256-verify the latest GitHub release while preserving saves, shader/pipeline caches, and game path configuration.
-- **1-to-1 installers & desktop shortcuts:** `Install-Flint-VI.bat` (Windows) and `linux/setup.sh` (Linux) pick the game folder, verify/fetch runtimes (including NVIDIA DLSS + Frame Generation and AMD FSR on Linux), and create **Flint-VI** / **Flint-VI (Light)** shortcuts.
+- **In-app updates and rollback (Windows + Linux):** Flint-Launcher downloads and SHA-256-verifies GitHub releases while preserving saves, caches and settings; `linux/update.sh` does the update from a terminal.
+- **Linux setup script:** `linux/setup.sh` picks the game folder, verifies/fetches runtimes (including NVIDIA DLSS + Frame Generation and AMD FSR), and creates **Flint-VI** / **Flint-VI (Light)** shortcuts.
 - **Windows on AMD Radeon RX 9000:** the shadow ray-query shaders keep the form AMD's Windows compiler (`amdxc64`) accepts; upstream's rewrite in larpcity/larp#6234 removes the device with `ParseAddress` on RDNA 4.
 - **Safe settings changes at startup:** an upscaler change waits for the game's render phases, so a yes to the recommended settings in the first seconds no longer crashes the game.
 - **`larp-recomp` (`LARP_RECOMP=1` by default, `0` turns it off):** native Rust/AVX2 versions of 52 hot CPU routines of the title (`sync`, `lookup`, `alloc`, `lod`, SIMD `spatial` culling, `core_rt`, `jobs`, `stream_gc`). Each checks its prologue bytes first; a function `larp` already patches is left alone.
@@ -120,7 +112,7 @@ Everything else comes from upstream `larp`, merged regularly.
 
 | Symptom | What to do |
 |---|---|
-| The installer says `bin\flint-vi.exe was not found` | The zip was not fully extracted. Extract the whole zip and run the installer from the extracted folder. |
+| The launcher cannot find `flint-vi.exe` | The zip was not fully extracted. Extract the whole zip and open the launcher from the extracted folder. |
 | `MSVCP140.dll` / `VCRUNTIME140.dll` missing | The zip ships them in `bin\`. If they were removed, install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). |
 | Input does nothing at startup | Shaders are still compiling: wait for the bar at the top. For a DualSense, close Steam and DS4Windows. |
 | Low detail and slow streaming right after a crash | Flint-VI starts in **safe mode** after a run that did not exit cleanly (lower memory budgets, no frame generation). Close the game normally once and start it again. |
@@ -128,11 +120,11 @@ Everything else comes from upstream `larp`, merged regularly.
 | Laptop or PC with integrated graphics | In **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe` and set it to **High performance**. |
 | NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile` (sets the NVIDIA driver shader heap automatically). |
 
-Upstream's long user guides are not part of this tree. The Windows steps are in [HOW-TO-PLAY-Windows.txt](docs/launchers/HOW-TO-PLAY-Windows.txt); the engine's internals (architecture, shader cache, testing) are under [docs/development/](docs/development/architecture.md).
+Upstream's long user guides are not part of this tree. The engine's internals (architecture, shader cache, testing) are under [docs/development/](docs/development/architecture.md).
 
 ## Reporting bugs
 
-When the game closes with an error, `Play-Flint-VI.bat` prints the path to the timestamped log file in `logs\`. On Linux, logs are written to `~/.local/share/larp/play.log` (and you can also run with `PROTON_LOG=1`). Check the log for personal data before sharing it, then open an issue on **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)** with your GPU, driver version, CPU and RAM. For security issues, see **[SECURITY.md](SECURITY.md)**.
+When the game closes with an error, get the log from the launcher (**System → Logs → Open Logs Folder**). With the Linux scripts, logs are written to `~/.local/share/larp/play.log` (and you can also run with `PROTON_LOG=1`). Check the log for personal data before sharing it, then open an issue on **[GitHub Issues](https://github.com/VexFlint/Flint-VI/issues)** with your GPU, driver version, CPU and RAM. For security issues, see **[SECURITY.md](SECURITY.md)**.
 
 ## Building from source
 
@@ -150,10 +142,10 @@ To run it where it was built, give it each runtime piece:
 | Runtime piece | Where `flint-vi.exe` looks |
 |---|---|
 | Replacement shaders | `LARP_SHADER_REPLACE`, else `shader-replace\` beside the exe, else `target\shader-replace` |
-| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (optional download into `bin\D3D12\` by `Get-Optional-Runtimes.bat`, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
+| Agility SDK (D3D12 runtime) | `D3D12\D3D12Core.dll` beside the exe (optional download in the launcher, or the NuGet package [`Microsoft.Direct3D.D3D12` 1.620.2](https://www.nuget.org/packages/Microsoft.Direct3D.D3D12/1.620.2)) |
 | FSR | `LARP_FSR_PATH`, else `fsr\` beside the exe |
-| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (optional download into `bin\dlss\` by `Get-Optional-Runtimes.bat`) |
-| Streamline (DLSS frame generation, Reflex) | `streamline\` beside the exe (optional download into `bin\streamline\` by `Get-Optional-Runtimes.bat`) |
+| DLSS | `LARP_DLSS_PATH`, else `dlss\` beside the exe (optional download in the launcher) |
+| Streamline (DLSS frame generation, Reflex) | `streamline\` beside the exe (optional download in the launcher) |
 | XeSS | `LARP_XESS_PATH`, else `xess\` beside the exe (from the package's `bin\xess\`) |
 | SDL3 (optional: Switch Pro, 8BitDo, generic pads) | `LARP_SDL_PATH`'s folder, else `SDL3.dll` beside the exe (from the package's `bin\`) |
 | DLSS INT8, MFG Unlocker, Frame Warp, Neural Rendering | never in the zip: `scripts\get-runtimes.ps1 -Destination bin -Components All` downloads them from their publishers with pinned SHA-256 (Neural Rendering only when named: `DLSSNR` or `DLSSNRCOMPAT`) |
