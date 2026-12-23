@@ -4,14 +4,19 @@
 # the camera slowly around the player at the same speed every run, measures
 # a fixed window from larp's own 5-second frame reports and closes the game.
 #
-# Usage: linux/bench.sh [--label NAME] [--load-wait S] [--seconds S] [-- run.sh args...]
+# Usage: linux/bench.sh [--label NAME] [--menu-wait S] [--load-wait S] [--seconds S] [-- run.sh args...]
+#
+# The pad script's times count from the start of the game's process, and the
+# title may take no input until the pipelines queued at its start are made. So
+# the menu is given a fixed --menu-wait, and a run whose pipelines took longer
+# is refused, not measured: run it once more with warm caches, or raise it.
 #
 # What a run measures (summary.csv, one row per run):
 #   fps          frames / time over the window (from "times between presents")
 #   p99_ms       the median, over the window's reports, of each report's 99th percentile
 #   longest_ms   the longest frame in the window
 #   draws        draws per frame (the workload: a change that lowers it is not a speed-up)
-#   busy         how busy larp says the card was (percent)
+#   busy         how busy larp says the card was (percent; empty unless the build logs debug lines)
 #
 # Rules for comparing two builds or settings:
 #   run them interleaved (A B B A ...), at least 5 each, with the same save,
@@ -30,16 +35,18 @@ SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 REPO_ROOT="$(cd "$SCRIPT_DIR/.." && pwd)"
 
 label="run"
-load_wait=75     # seconds from "the title has its input" until the world is surely up
+menu_wait=120    # seconds from the process start until the menu surely takes input
+load_wait=75     # seconds from then until the world is surely up
 settle=15        # seconds of camera turning before the window opens
 seconds=60
 while [[ $# -gt 0 ]]; do
   case "$1" in
     --label) label="$2"; shift 2 ;;
+    --menu-wait) menu_wait="$2"; shift 2 ;;
     --load-wait) load_wait="$2"; shift 2 ;;
     --seconds) seconds="$2"; shift 2 ;;
     --) shift; break ;;
-    -h|--help) sed -n '2,25p' "$0"; exit 0 ;;
+    -h|--help) sed -n '2,31p' "$0"; exit 0 ;;
     *) break ;;
   esac
 done
@@ -58,9 +65,9 @@ mkdir -p "$out"
 # right stick held at a third to the right (the camera turns around the player).
 cat >"$out/input.txt" <<EOF
 # linux/bench.sh: menu, load, slow camera turn
-i5s press A
-i12s press A
-i${load_wait}s stick r 0.35 0
+$((menu_wait + 5))s press A
+$((menu_wait + 12))s press A
+$((menu_wait + load_wait))s stick r 0.35 0
 EOF
 export LARP_INPUT_SCRIPT="Z:${out//\//\\}\\input.txt"
 
@@ -94,15 +101,34 @@ stop() {
 }
 trap stop EXIT
 
-# Wait for the menu to take input (pipelines are made before: cold caches take long).
-t0=""
-for _ in $(seq 3600); do
-  line="$(grep -a -m1 'the title has its input' "$out/console.log" 2>/dev/null || true)"
-  if [[ -n "$line" ]]; then t0="${line%%Z *}"; break; fi
+# The game says when it took the pad script and how old its process was then:
+# the script's times count from the difference.
+line=""
+for _ in $(seq 600); do
+  if grep -aqE 'input script: (refused|not read)' "$out/console.log" 2>/dev/null; then
+    echo "bench: the game did not take the pad script:" >&2
+    grep -aE 'input script: (refused|not read)' "$out/console.log" >&2
+    exit 4
+  fi
+  line="$(grep -a -m1 'input script: played' "$out/console.log" 2>/dev/null || true)"
+  [[ -z "$line" ]] || break
   if ! kill -0 "$group" 2>/dev/null; then echo "bench: the game ended before its menu" >&2; exit 4; fi
   sleep 1
 done
-[[ -n "$t0" ]] || { echo "bench: no input after an hour" >&2; exit 4; }
+[[ "$line" =~ process_age_s=([0-9.]+) ]] || { echo "bench: the game did not take the pad script in ten minutes" >&2; exit 4; }
+age="${BASH_REMATCH[1]}"
+# When the menu is taken as ready: process start + menu_wait.
+t0="$(date -u -d "@$(LC_ALL=C awk -v at="$(date -d "${line%%Z *}Z" +%s.%N)" -v age="$age" -v wait="$menu_wait" \
+  'BEGIN { printf "%.6f", at - age + wait }')" +%Y-%m-%dT%H:%M:%S.%6N)"
+while [[ "$(date -u +%Y-%m-%dT%H:%M:%S.%6N)" < "$t0" ]]; do
+  if ! kill -0 "$group" 2>/dev/null; then echo "bench: the game ended before its menu" >&2; exit 4; fi
+  sleep 1
+done
+if ! grep -aq 'pipelines: startup queue drained' "$out/console.log"; then
+  echo "bench: pipelines were still being made ${menu_wait} s after the start, so the menu may not have taken the pad." >&2
+  echo "bench: let the game finish them once (start it normally), or pass a longer --menu-wait." >&2
+  exit 4
+fi
 if grep -aq 'SAFE MODE' "$out/console.log"; then echo "bench: the game started in safe mode, not measured" >&2; exit 5; fi
 
 from=$((load_wait + settle))
@@ -136,8 +162,9 @@ for line in lines:
         s = when(line)
         if a <= s <= b:
             draws.append(int(re.search(r"(\d+) draws/frame", line).group(1)))
-            m = re.search(r"about (\d+)% busy", line)
-            if m: busy.append(int(m.group(1)))
+    elif m := re.search(r"the card about (\d+)% busy", line):
+        if a <= when(line) <= b:
+            busy.append(int(m.group(1)))
 if not frames:
     sys.exit("bench: no frame reports in the window (did the save load? try --load-wait)")
 if draws and st.mean(draws) < 500:

@@ -18,7 +18,8 @@ Usage: linux/update.sh [options]
 Download and apply the latest Flint-VI Linux/Proton release in place, verifying
 SHA-256 against SHA256SUMS.txt. Preserves your saves, Proton prefix, shader/
 pipeline caches and linux.env (the flint or larp folders in ~/.local/share,
-~/.cache and ~/.config).
+~/.cache and ~/.config), and every file of yours in this folder: bin/bindings.ini,
+bin/mods, and the DLLs you added (bin/dlss, bin/fsr, ...).
 
 Options:
   --check    Check if a newer release is available without modifying files
@@ -99,7 +100,8 @@ ZIP_NAME="Flint-VI-${LATEST}-linux-proton.zip"
 BASE_URL="https://github.com/$GITHUB_REPO/releases/download/$LATEST"
 
 TMP_DIR="$(mktemp -d)"
-trap 'rm -rf "$TMP_DIR"' EXIT
+STAGE_DIR="$REPO_ROOT/.flint-update"
+trap 'rm -rf "$TMP_DIR" "$STAGE_DIR"' EXIT
 
 printf 'Downloading %s...\n' "$ZIP_NAME"
 curl -fsSL --retry 3 "$BASE_URL/$ZIP_NAME" -o "$TMP_DIR/$ZIP_NAME"
@@ -139,19 +141,43 @@ if [[ -z "$PKG_ROOT" || ! -f "$PKG_ROOT/bin/flint-vi.exe" ]]; then
 fi
 
 printf 'Applying update in %s (preserving saves, caches, and config)...\n' "$REPO_ROOT"
-for dir in bin docs linux; do
-  if [[ -d "$PKG_ROOT/$dir" ]]; then
-    rm -rf "${REPO_ROOT:?}/$dir"
-    cp -r "$PKG_ROOT/$dir" "$REPO_ROOT/$dir"
-  fi
+# Everything the package ships is copied beside the install first, then each
+# file is renamed over its older self. No folder is ever removed or missing, so
+# the user's own files stay, a running flint-launcher can be replaced, and an
+# update cut short at any point is finished by running this script again:
+# VERSION changes last.
+rm -rf "$STAGE_DIR"
+cp -r "$PKG_ROOT" "$STAGE_DIR"
+chmod +x "$STAGE_DIR/linux/"*.sh "$STAGE_DIR/flint-launcher" 2>/dev/null || true
+mapfile -d '' -t dirs < <(find "$STAGE_DIR" -mindepth 1 -type d -printf '%P\0')
+for dir in "${dirs[@]}"; do
+  mkdir -p "$REPO_ROOT/$dir"
 done
-for file in LICENSE README.md VERSION; do
-  if [[ -f "$PKG_ROOT/$file" ]]; then
-    cp -f "$PKG_ROOT/$file" "$REPO_ROOT/$file"
-  fi
+mapfile -d '' -t files < <(find "$STAGE_DIR" -type f ! -path '*/.flint-update/VERSION' -printf '%P\0')
+for file in "${files[@]}"; do
+  mv -fT "$STAGE_DIR/$file" "$REPO_ROOT/$file"
 done
-chmod +x "$REPO_ROOT/linux/"*.sh 2>/dev/null || true
+
+# Replacement shaders an earlier release shipped and this one does not: the
+# game would still load them. They are set aside, not deleted, because one the
+# user made has the same kind of name.
+SHADERS="bin/shader-replace"
+RETIRED="bin/shader-replace-retired"
+if [[ -n "$(find "$PKG_ROOT/$SHADERS" -name '*.dxil' -print -quit 2>/dev/null)" ]]; then
+  mapfile -d '' -t files < <(find "$REPO_ROOT/$SHADERS" -type f -printf '%P\0')
+  for file in "${files[@]}"; do
+    if [[ ! -e "$PKG_ROOT/$SHADERS/$file" && "${file##*/}" =~ ^[0-9a-f]{16}\.(compute|pixel|vertex|mesh)\. ]]; then
+      mkdir -p "$(dirname "$REPO_ROOT/$RETIRED/$file")"
+      mv -fT "$REPO_ROOT/$SHADERS/$file" "$REPO_ROOT/$RETIRED/$file"
+      printf 'Set aside a replacement shader this release does not ship: %s\n' "$RETIRED/$file"
+    fi
+  done
+fi
+
+if [[ -f "$STAGE_DIR/VERSION" ]]; then
+  mv -fT "$STAGE_DIR/VERSION" "$REPO_ROOT/VERSION"
+fi
 
 printf '\nUpdated Flint-VI: %s -> %s\n' "$CURRENT" "$LATEST"
-printf 'Preserved: saves, Proton prefix, shader/pipeline caches and linux.env.\n'
+printf 'Preserved: saves, Proton prefix, shader/pipeline caches, linux.env, and your files in bin (bindings.ini, mods, DLLs).\n'
 printf 'Note: if shaders changed in this release, flint-vi will recompile only what changed on next launch.\n'

@@ -16,6 +16,7 @@ SKIP_FSR=0
 SKIP_DLSS=0
 DLSS_SOURCE_ARG=""
 SHORTCUTS=1
+LAUNCH=1
 
 usage() {
   cat <<'EOF'
@@ -32,6 +33,7 @@ Options:
   --skip-fsr           AMD: do not fetch AMD's signed FidelityFX DLLs (FSR 4 upscaling and frame generation)
   --skip-dlss          NVIDIA: do not fetch NVIDIA's signed DLSS DLLs (DLSS upscaling and frame generation)
   --no-shortcuts       Do not ask for the game folder or create desktop/menu shortcuts
+  --no-launch          Do not offer to start the game at the end
 
 Run from a terminal, it also asks for the game folder (if not set yet), creates the
 "Flint-VI" shortcut, offers a "Flint-VI (Light)" one, and offers to start the game.
@@ -72,6 +74,10 @@ while [[ $# -gt 0 ]]; do
       ;;
     --no-shortcuts)
       SHORTCUTS=0
+      shift
+      ;;
+    --no-launch)
+      LAUNCH=0
       shift
       ;;
     -h|--help)
@@ -356,7 +362,7 @@ if [[ "$SHORTCUTS" -eq 1 && -t 0 && -t 1 ]]; then
     printf 'OK: %s/flint-vi-light.desktop\n' "$(larp_desktop_dir)"
   fi
 
-  if ask_yes $'\nOpen Flint-VI now?'; then
+  if [[ "$LAUNCH" -eq 1 ]] && ask_yes $'\nOpen Flint-VI now?'; then
     exec "$REPO_ROOT/linux/run.sh"
   fi
 fi

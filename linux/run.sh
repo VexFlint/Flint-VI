@@ -198,7 +198,14 @@ if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1
 fi
 
 if [[ "$RUN_SETUP" -eq 1 && "$PRINT_ENV" -eq 0 ]]; then
-  "$SCRIPT_DIR/setup.sh"
+  "$SCRIPT_DIR/setup.sh" --no-launch
+  # Setup may have saved the game's path in linux.env. A value already in the
+  # environment wins over that file, so one that leads to no game is dropped first.
+  if [[ ! -f "${LARP_GAME_EXE:-}" && ! -f "${LARP_GAME_EXE:-}/game_scarlett_master.exe" \
+    && ! -f "${LARP_GAME_EXE:-}/game/game_scarlett_master.exe" ]]; then
+    unset LARP_GAME_EXE
+  fi
+  larp_load_config "$REPO_ROOT"
 fi
 
 if [[ "$PRINT_ENV" -eq 0 ]] && ! command -v umu-run >/dev/null 2>&1; then
@@ -343,7 +350,8 @@ export LARP_DSTORAGE_WORKERS="${LARP_DSTORAGE_WORKERS:-$DSTORAGE_DEFAULT}"
 export LARP_DSTORAGE_CACHE_GB="${LARP_DSTORAGE_CACHE_GB:-64}"
 export LARP_PIPELINE_WAIT_MS="${LARP_PIPELINE_WAIT_MS:-8}"
 
-# Discover libraries without pinning the upscaler or its mode over settings.ini/F10.
+# Discover libraries without pinning the upscaler, its mode, frame generation or
+# Reflex: a variable set here overrides settings.ini and locks the F10 row.
 dlss_symlinks=()
 case "$GPU_VENDOR" in
   nvidia)
@@ -356,10 +364,8 @@ case "$GPU_VENDOR" in
 
     if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll" ]]; then
       export LARP_DLSS_PATH="${LARP_DLSS_PATH:-$(larp_to_wine_path "$LARP_LINUX_DLSS_DIR")}"
-      export LARP_REFLEX="${LARP_REFLEX:-boost}"
       dlss_symlinks+=("$LARP_LINUX_DLSS_DIR/nvngx_dlss.dll")
       if [[ -e "$LARP_LINUX_DLSS_DIR/nvngx_dlssg.dll" ]]; then
-        export LARP_FRAME_GENERATION="${LARP_FRAME_GENERATION:-2x}"
         # The generator is left unnamed on purpose: one named here is never
         # replaced when it fails, and DLSS's cannot generate on RTX 20/30 (it
         # needs an RTX 40 or newer card; NGX answers 0xBAD00001
@@ -463,22 +469,19 @@ mkdir -p "$(dirname "$LARP_LINUX_LOG")" "$LARP_LINUX_DATA/data" "$LARP_LINUX_CAC
 
 BATCH_ARGS=()
 for arg in "${RUN_ARGS[@]}"; do
-  # Quote any argument that contains spaces for cmd.exe.
-  if [[ "$arg" == *[[:space:]]* ]]; then
-    BATCH_ARGS+=("\"$arg\"")
-  else
-    BATCH_ARGS+=("$arg")
-  fi
+  BATCH_ARGS+=("$(larp_cmd_quote "$arg")")
 done
+BATCH_EXE="$(larp_cmd_quote "$LARP_EXE_WIN")"
+BATCH_LOG="$(larp_cmd_quote "$LOG_WIN")"
 
 BATCH_FILE="$(mktemp -p "$LARP_LINUX_CACHE" larp-launch.XXXXXX.cmd)"
 BATCH_WIN="$(larp_to_wine_path "$BATCH_FILE")"
 
 cat > "$BATCH_FILE" <<EOF
 @echo off
-"$LARP_EXE_WIN" ${BATCH_ARGS[*]} > "$LOG_WIN" 2>&1
+$BATCH_EXE ${BATCH_ARGS[*]} > $BATCH_LOG 2>&1
 set LARP_RC=%ERRORLEVEL%
-echo [larp exited with code %LARP_RC%] >> "$LOG_WIN"
+echo [larp exited with code %LARP_RC%] >> $BATCH_LOG
 exit /b %LARP_RC%
 EOF
 
