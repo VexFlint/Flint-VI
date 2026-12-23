@@ -5117,6 +5117,33 @@ mod compaction_tests {
     }
 }
 
+/// `LARP_RT_MIN_MEMORY=1` builds bottom-level structures with `MINIMIZE_MEMORY`: smaller results
+/// and scratch, for a slower build or trace. The idea is larp-donpollo 1.2.2's (after Kelvaroq).
+/// Off by default until measured here. Read once: a structure's prebuild, build and updates must
+/// all carry the same flags.
+fn min_memory() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| {
+        let on = std::env::var("LARP_RT_MIN_MEMORY").is_ok_and(|v| v.trim() == "1");
+        if on {
+            tracing::info!("ray tracing: bottom-level structures are built with MINIMIZE_MEMORY (LARP_RT_MIN_MEMORY)");
+        }
+        on
+    })
+}
+
+fn min_memory_flags(top: bool, flags: u32, on: bool) -> u32 {
+    if on && !top { flags | D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAG_MINIMIZE_MEMORY.0 as u32 } else { flags }
+}
+
+#[test]
+fn min_memory_only_marks_bottom_levels_and_keeps_the_other_flags() {
+    let flags = 0x05 | ALLOW_COMPACTION | PERFORM_UPDATE;
+    assert_eq!(min_memory_flags(false, flags, true), flags | 0x10);
+    assert_eq!(min_memory_flags(true, flags, true), flags);
+    assert_eq!(min_memory_flags(false, flags, false), flags);
+}
+
 /// D3D12 inputs of a structure: `count` instances at `instances` for a top level, `geometries`
 /// for a bottom level. The prebuild and the build make theirs here.
 fn host_inputs(
@@ -5132,7 +5159,9 @@ fn host_inputs(
         } else {
             D3D12_RAYTRACING_ACCELERATION_STRUCTURE_TYPE_BOTTOM_LEVEL
         },
-        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(fast_trace_flags(top, flags) as i32),
+        Flags: D3D12_RAYTRACING_ACCELERATION_STRUCTURE_BUILD_FLAGS(
+            min_memory_flags(top, fast_trace_flags(top, flags), min_memory()) as i32,
+        ),
         NumDescs: if top { count } else { geometries.len() as u32 },
         DescsLayout: D3D12_ELEMENTS_LAYOUT_ARRAY,
         Anonymous: if top {
