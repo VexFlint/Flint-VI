@@ -471,6 +471,14 @@ pub(crate) fn wine() -> bool {
     crate::host::on_wine()
 }
 
+/// What HDR output needs on this system beyond the display's own switch.
+/// `DXVK_HDR` and `PROTON_ENABLE_HDR` are not it: on XWayland they only make
+/// DXGI claim an HDR display the surface cannot serve.
+pub(crate) fn hdr_needs() -> Option<&'static str> {
+    crate::host::on_wine()
+        .then_some("On Linux it needs an HDR desktop, a recent GE-Proton and PROTON_ENABLE_WAYLAND=1.")
+}
+
 /// For wording only: the host device is on an RTX 50 GPU, which has every
 /// DLSS frame generation rate natively.
 pub(crate) fn blackwell_gpu() -> bool {

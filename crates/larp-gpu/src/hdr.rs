@@ -19,6 +19,11 @@ use windows::Win32::Graphics::Dxgi::{
 use windows::core::Interface;
 
 static HDR_ACTIVE: AtomicBool = AtomicBool::new(false);
+/// The title was told the display is HDR, but the swap chain did not take the
+/// HDR10 colour space: its PQ picture is shown as SDR, washed out.
+static HDR_REFUSED: AtomicBool = AtomicBool::new(false);
+/// The peak brightness in the title's settings, in nits, as `f32` bits (`0`: not known).
+static TITLE_PEAK: AtomicU32 = AtomicU32::new(0);
 /// Setting override from `settings.ini` (`0` = unset, `1` = off, `2` = on).
 static HDR_ASKED: AtomicU8 = AtomicU8::new(0);
 
@@ -50,12 +55,38 @@ pub fn hdr_active() -> bool {
     HDR_ACTIVE.load(Ordering::Relaxed)
 }
 
+/// Notes the peak brightness the title's settings hold.
+pub fn note_title_peak(nits: Option<f32>) {
+    let bits = nits.filter(|n| n.is_finite() && *n > 0.0).map_or(0, f32::to_bits);
+    TITLE_PEAK.store(bits, Ordering::Relaxed);
+}
+
+/// The luminance range, in nits, for frame generation on a PQ picture.
+pub(crate) fn frame_generation_range() -> [f32; 2] {
+    let title = f32::from_bits(TITLE_PEAK.load(Ordering::Relaxed));
+    luminance_range(display_info(), title)
+}
+
+/// AMD's optical flow scales the picture by the peak into 8 bits: 10000 nits
+/// leaves the dark parts a few steps, and a peak below the picture's overflows.
+/// So the larger of the display's and the title's, 1000 at least, and a quarter
+/// more, as the title was measured a little above its own setting.
+fn luminance_range(display: Option<[f32; 3]>, title: f32) -> [f32; 2] {
+    let Some([min, max, _]) = display else { return [0.0, 10000.0] };
+    [min, (max.max(title).max(1000.0) * 1.25).min(10000.0)]
+}
+
 /// Status string for the in-game F10 settings menu.
 pub fn status() -> String {
     if hdr_active() {
         format!("Active: HDR10 (paper white {:.0} nits).", paper_white())
+    } else if HDR_REFUSED.load(Ordering::Relaxed) {
+        "The display did not accept HDR10, so the picture looks washed out. Set HDR to off and restart.".into()
     } else if hdr_enabled() {
-        "Requested, but Windows HDR is off on this display (running SDR).".into()
+        match crate::vendor::hdr_needs() {
+            Some(needs) => format!("Requested, but the display does not report HDR (running SDR). {needs}"),
+            None => "Requested, but HDR is off in the display settings (running SDR).".into(),
+        }
     } else {
         String::new()
     }
@@ -201,8 +232,11 @@ pub fn display_info() -> Option<[f32; 3]> {
         if d.ColorSpace != DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020 {
             tracing::warn!(
                 color_space = d.ColorSpace.0,
-                "HDR: Windows display is not in HDR mode; falling back to SDR"
+                "HDR: the display is not in HDR mode; falling back to SDR"
             );
+            if let Some(needs) = crate::vendor::hdr_needs() {
+                tracing::warn!("HDR: {needs}");
+            }
             return None;
         }
         let override_max = std::env::var("LARP_HDR_MAX_NITS")
@@ -244,6 +278,7 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
     };
     let ok = unsafe { swap_chain.SetColorSpace1(cs) }.is_ok();
     HDR_ACTIVE.store(want_hdr && ok, Ordering::Relaxed);
+    HDR_REFUSED.store(want_hdr && !ok, Ordering::Relaxed);
     if want_hdr {
         if ok {
             if let (Some(info), Ok(sc4)) = (display_info(), swap_chain.cast::<IDXGISwapChain4>()) {
@@ -265,7 +300,13 @@ pub(crate) fn apply_swap_chain(swap_chain: &IDXGISwapChain3, format: DXGI_FORMAT
                 "swap chain: HDR10 (DXGI_COLOR_SPACE_RGB_FULL_G2084_NONE_P2020) active"
             );
         } else {
-            tracing::warn!("swap chain: SetColorSpace1(HDR10) failed; presenting SDR");
+            tracing::warn!(
+                "swap chain: SetColorSpace1(HDR10) failed, but the title was told the display is HDR: \
+                 the picture will look washed out; set hdr = off and restart"
+            );
+            if let Some(needs) = crate::vendor::hdr_needs() {
+                tracing::warn!("HDR: DXVK_HDR or PROTON_ENABLE_HDR can cause this on XWayland. {needs}");
+            }
         }
     }
 }
@@ -310,6 +351,15 @@ mod tests {
         assert_eq!(pick_output(&[false, true, true], |&h| h), Some(1));
         assert_eq!(pick_output(&[false, false], |&h| h), Some(0));
         assert_eq!(pick_output::<bool>(&[], |&h| h), None);
+    }
+
+    #[test]
+    fn frame_generation_range_covers_the_picture() {
+        assert_eq!(luminance_range(None, 1000.0), [0.0, 10000.0]);
+        assert_eq!(luminance_range(Some([0.01, 450.0, 400.0]), 0.0), [0.01, 1250.0]);
+        assert_eq!(luminance_range(Some([0.01, 1600.0, 400.0]), 1000.0), [0.01, 2000.0]);
+        assert_eq!(luminance_range(Some([0.01, 450.0, 400.0]), 4000.0), [0.01, 5000.0]);
+        assert_eq!(luminance_range(Some([0.01, 450.0, 400.0]), 10000.0), [0.01, 10000.0]);
     }
 
     #[test]

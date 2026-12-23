@@ -491,6 +491,12 @@ const DENSITY_SCALE: &[Choice] = &[
     c("125%", 1.25),
     c("150%", 1.50),
 ];
+/// The byte beside the title's HDR peak brightness (+0x484) that says the
+/// player has set it. While it is 0 the title's HDR page, when opened, puts
+/// the default peak (+0x478) into the settings and shows that; the page
+/// raises it when its slider leaves the default (build 1.0.2.1, page open at
+/// +0x2391F30, page store at +0x2393C10).
+pub const HDR_PEAK_CHOSEN_AT: usize = 0x480;
 /// Nits for the title's HDR peak brightness.
 const HDR_PEAKS: &[Choice] = numbers![
     400, 500, 600, 700, 800, 900, 1000, 1100, 1200, 1300, 1400, 1500, 1600, 1700, 1800, 1900, 2000,

@@ -179,7 +179,7 @@ fn hdr(picture: DXGI_FORMAT) -> bool {
 
 fn transfer_and_luminance(picture: DXGI_FORMAT) -> (u32, [f32; 2]) {
     if picture == DXGI_FORMAT_R10G10B10A2_UNORM && crate::hdr::hdr_active() {
-        (TRANSFER_PQ, [0.0, 10000.0])
+        (TRANSFER_PQ, crate::hdr::frame_generation_range())
     } else if picture == DXGI_FORMAT_R16G16B16A16_FLOAT {
         (TRANSFER_SCRGB, [0.0, 80.0])
     } else {

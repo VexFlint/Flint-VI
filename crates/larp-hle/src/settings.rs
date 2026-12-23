@@ -35,7 +35,7 @@ use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};
 
 use larp_game::hooks::SettingsManager;
-use larp_game::settings::{BLOCK_SIZE, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
+use larp_game::settings::{BLOCK_SIZE, HDR_PEAK_CHOSEN_AT, Kind, SETTINGS, ScreenEffect, Setting, Target, When, size, size_of};
 
 #[cfg(test)]
 pub(crate) use menu::first_binding_row;
@@ -431,7 +431,7 @@ fn ours_status(def: &Setting) -> String {
         if def.key == "hdr_peak_brightness"
             && let Some([_, peak, _]) = larp_gpu::hdr::display_info()
         {
-            return format!("HDR10 display peak used by the game is {peak:.0} nits.");
+            return format!("Your display reports a peak of {peak:.0} nits.");
         }
     }
     match def.target {
@@ -1156,6 +1156,15 @@ unsafe fn apply_draw_scale(block: *mut u8, opts: &[Opt], scale: Option<f64>) {
 /// `block` must be the title's settings block, [`BLOCK_SIZE`] bytes,
 /// writable, and not read by another thread meanwhile.
 pub unsafe fn applying(block: *mut u8) {
+    // SAFETY: the caller's.
+    unsafe { apply_to(block, hdr_page_changes_count()) };
+}
+
+/// [`applying`], with whether a new HDR value of the title's is the player's.
+///
+/// # Safety
+/// As [`applying`].
+unsafe fn apply_to(block: *mut u8, page_changes: bool) {
     // Vibration & Haptics Strength, confirmed at all 11 positions in
     // 1.0.2.1. The title copies this u32 at +0x1d708fe. Observe it even
     // when no launcher settings override is active.
@@ -1167,6 +1176,7 @@ pub unsafe fn applying(block: *mut u8) {
     let first = !s.applied;
     s.applied = true;
     let draw_scale = draw_scale_value(&s.opts);
+    let mut left_to_title = Vec::new();
     let mut ours = Vec::new();
     for o in &mut s.opts {
         // SAFETY: the caller's block.
@@ -1190,12 +1200,25 @@ pub unsafe fn applying(block: *mut u8) {
                     o.title = Some(was);
                 }
             }
+            Some(v) if page_changes && o.queued.is_none() && hdr_page_changed(o.def.key, was, v) => {
+                // The player moved the slider of the title's own HDR page:
+                // putting ours back would undo it under their hand.
+                o.title = Some(was);
+                o.running = None;
+                o.wanted = None;
+                left_to_title.push((o.def, was));
+            }
             Some(v) => {
                 if first {
                     o.title = Some(was);
                 }
                 // SAFETY: as above, and writable (the caller).
                 unsafe { put(block, o.def.target, v) };
+                if o.def.key == "hdr_peak_brightness" {
+                    // Or the title's HDR page opens on its default instead.
+                    // SAFETY: as above; a byte inside the block.
+                    unsafe { write(block, HDR_PEAK_CHOSEN_AT, Kind::Bool, 1.0) };
+                }
                 if first {
                     ours.push(format!(
                         "{} {} (the title's {})",
@@ -1212,8 +1235,18 @@ pub unsafe fn applying(block: *mut u8) {
             }
         }
     }
+    for (def, value) in left_to_title {
+        println!("settings       {} is {value} from the title's HDR page: ours is left out from here on", def.key);
+        // The title saves its own value; ours must not cover it at the next start.
+        if let Err(e) = save_choice(&s.path, &mut s.file, def, "default") {
+            tracing::warn!(path = %s.path.display(), %e, "settings: the title's HDR choice not noted in the file");
+        }
+    }
     if let Some(o) = s.opts.iter().find(|o| o.def.key == "frame_rate") {
         note_frame_cap(o.written().or(o.title));
+    }
+    if let Some(o) = s.opts.iter().find(|o| o.def.key == "hdr_peak_brightness") {
+        larp_gpu::hdr::note_title_peak(o.written().or(o.title).map(|v| v as f32));
     }
     if let Some(scale) = draw_scale {
         // SAFETY: `block` is writable (`BLOCK_SIZE` bytes) per caller contract.
@@ -1733,6 +1766,19 @@ unsafe fn hdr_step(manager: usize) {
 /// The black level one step off, within 0 to 100.
 fn stepped(level: u32) -> u32 {
     if level < 100 { level + 1 } else { level - 1 }
+}
+
+/// Whether a new HDR value in a block of the title's is the player's. Its boot
+/// and the loading of its saved settings bring old values too, so only once
+/// the HDR refresh is over, which waits for the world to draw.
+fn hdr_page_changes_count() -> bool {
+    larp_gpu::hdr::hdr_active() && hdr_refresh_enabled() && HDR_STEP.load(Ordering::Acquire) == STEP_DONE
+}
+
+/// Whether the title's block (`was`) differs from ours (`put`) in a value its
+/// HDR page sets.
+fn hdr_page_changed(key: &str, was: f64, put: f64) -> bool {
+    matches!(key, "hdr_peak_brightness" | "hdr_black_level" | "hdr_brightness") && was != put
 }
 
 /// Where the title's settings block holds its HDR black level.
