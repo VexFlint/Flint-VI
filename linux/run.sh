@@ -18,6 +18,7 @@ GAME_ARG=""
 PASS_ARGS=()
 LIGHT=0
 FOURGB=0
+ACTION="run"
 
 usage() {
   cat <<'EOF'
@@ -27,6 +28,9 @@ Launch an Xbox Series title via larp.exe inside Proton (umu-run).
 
 Options:
   --dry-run                Prepare without passing --execute to larp.exe
+  --prepare-shaders        Translate the game's shaders and warm their pipelines, without
+                           starting it (-- --pipelines, or -- --prepare-mode <mode>)
+  --translate              The same for larp builds without prepare-shaders
   --setup                  Run linux/setup.sh before launching
   --profile <name>         Binary profile: release (default), diag, or tracy
   --gpu <auto|nvidia|amd>  Override GPU vendor detection
@@ -76,6 +80,10 @@ while [[ $# -gt 0 ]]; do
   case "$1" in
     --dry-run)
       DRY_RUN=1
+      shift
+      ;;
+    --prepare-shaders|--translate)
+      ACTION="${1#--}"
       shift
       ;;
     --setup)
@@ -178,7 +186,7 @@ case "$PROFILE" in
     ;;
 esac
 
-if [[ "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
+if [[ "$ACTION" == "run" && "$DRY_RUN" -eq 0 && "$PRINT_ENV" -eq 0 && "${_LARP_IN_GAMESCOPE:-0}" != "1" && "${LARP_LINUX_GAMESCOPE:-auto}" != "0" ]] \
   && [[ "${LARP_RESOLUTION:-}" =~ ^([0-9]+)x([0-9]+)$ ]] \
   && command -v gamescope >/dev/null 2>&1; then
   TARGET_W="${BASH_REMATCH[1]}"
@@ -421,11 +429,19 @@ fi
 
 LARP_EXE_WIN="$(larp_to_wine_path "$LARP_EXE")"
 GAME_EXE_WIN="$(larp_to_wine_path "$GAME_EXE")"
+if [[ "$ACTION" != "run" ]]; then
+  # Keep the last run's play.log: it is what a report about the game needs.
+  LARP_LINUX_LOG="$(dirname "$LARP_LINUX_LOG")/prepare.log"
+fi
 LOG_WIN="$(larp_to_wine_path "$LARP_LINUX_LOG")"
 
-RUN_ARGS=("run" "$GAME_EXE_WIN")
-if [[ "$DRY_RUN" -eq 0 ]]; then
-  RUN_ARGS+=("--execute")
+if [[ "$ACTION" == "run" ]]; then
+  RUN_ARGS=("run" "$GAME_EXE_WIN")
+  if [[ "$DRY_RUN" -eq 0 ]]; then
+    RUN_ARGS+=("--execute")
+  fi
+else
+  RUN_ARGS=("$ACTION" "$(larp_to_wine_path "$GAME_DIR")")
 fi
 RUN_ARGS+=("${PASS_ARGS[@]}")
 
@@ -453,6 +469,7 @@ LARP_LIGHT_MODE:              ${LARP_LIGHT_MODE:-}
 LARP_CARD_HEAP_MB:            ${LARP_CARD_HEAP_MB:-}
 Light mode:                   $LIGHT
 4 GB mode:                    $FOURGB
+larp action:                  $ACTION
 larp args:                    ${PASS_ARGS[*]}
 LARP_DISPLAY_MODE:            ${LARP_DISPLAY_MODE:-}
 LARP_PRELOAD_THREADS:         ${LARP_PRELOAD_THREADS:-}
@@ -530,7 +547,9 @@ LARP_RC="$(sed -n 's/^\[larp exited with code \([0-9-]*\)\].*/\1/p' "$LARP_LINUX
 
 # A run that ended before its first frame (#4000): say what is known and which
 # Proton to try, whatever the exit status was.
-larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+if [[ "$ACTION" == "run" ]]; then
+  larp_no_first_frame_hint "$LARP_LINUX_LOG" "$PROTON_DIR"
+fi
 
 if [[ "$UMU_RC" -ne 0 ]]; then
   exit "$UMU_RC"
