@@ -230,7 +230,7 @@ impl Change<'_> {
 // A failed install or retired shader leaves a vacant path. Never overwrite
 // a file another process has put there in the meantime.
 #[cfg(windows)]
-fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
+pub(super) fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
     use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
     // SAFETY: both paths are owned, nul-terminated strings for the entire call.
     unsafe {
@@ -242,11 +242,10 @@ fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
     Ok(())
 }
 
+// Not a hard link: exFAT and FAT32 have none.
 #[cfg(not(windows))]
-fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
-    fs::hard_link(from, to)?;
-    fs::remove_file(from)?;
-    Ok(())
+pub(super) fn move_to_vacant(from: &Path, to: &Path) -> Result<()> {
+    Ok(crate::mods::rename_new(from, to)?)
 }
 
 struct Journal<'a> {
@@ -738,6 +737,21 @@ mod tests {
         assert!(!dest.exists());
         assert!(journal.restore(err).to_string().contains("Installing"));
         assert_eq!(fs::read(dest).unwrap(), b"original");
+    }
+
+    #[test]
+    fn moving_to_a_vacant_path_needs_no_hard_link_and_never_replaces() {
+        let root = tempfile::tempdir().unwrap();
+        let [from, to, taken] = ["from", "to", "taken"].map(|name| root.path().join(name));
+        // Linux refuses to hard link a folder, as exFAT and FAT32 do for every file.
+        fs::create_dir(&from).unwrap();
+        move_to_vacant(&from, &to).unwrap();
+        assert!(to.is_dir() && !from.exists());
+        fs::write(&from, b"new").unwrap();
+        fs::write(&taken, b"other").unwrap();
+        assert!(move_to_vacant(&from, &taken).is_err());
+        assert_eq!(fs::read(&from).unwrap(), b"new");
+        assert_eq!(fs::read(&taken).unwrap(), b"other");
     }
 
     #[test]

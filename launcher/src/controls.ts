@@ -201,12 +201,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'autoRuntimes',
-    label: 'Install runtimes automatically',
-    description: 'Downloads the components your GPU and settings need, such as DLSS or FSR Frame Generation, before you play.',
-    control: 'toggle',
-  },
-  {
     key: 'autoMinimize',
     label: 'Minimize Launcher While Playing',
     description: 'Restores the launcher when you quit the game.',

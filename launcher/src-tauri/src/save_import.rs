@@ -598,7 +598,9 @@ fn import_with_staging_hook(
         .map(str::to_owned)
         .unwrap_or_else(|| source.display().to_string());
     let backup = backup::install(&staged, &title, Reason::Import(name))?;
-    let settings = copy_settings(source, &title)?;
+    // The saves are already in place, so a settings.ini problem is only a note.
+    let settings = copy_settings(source, &title)
+        .unwrap_or_else(|error| format!(" settings.ini could not be copied ({error:#})."));
     let note = backup.as_ref().map_or_else(String::new, |b| {
         format!(
             " Your previous Flint saves were kept in {}.",
@@ -615,21 +617,22 @@ fn import_with_staging_hook(
 
 /// The game's `settings.ini` sits beside `saves` in the title folder. It is copied with the
 /// saves (never moved); one already in the destination is kept next to it as
-/// `settings.ini.before-import` first, so nothing is lost.
+/// `settings.ini.before-import` first (then `-2` and so on), so nothing is lost.
 fn copy_settings(source_data: &Path, title: &Path) -> Result<String> {
     let from = source_data.join(TITLE).join("settings.ini");
     if !data_file(&from) {
         return Ok(String::new());
     }
     let to = title.join("settings.ini");
+    let incoming = fs::read(&from)?;
     if to.try_exists()? {
-        if fs::read(&from)? == fs::read(&to)? {
+        if incoming == fs::read(&to)? {
             return Ok(String::new());
         }
-        fs::rename(&to, title.join("settings.ini.before-import"))
+        crate::settings::keep_copy(&to, "before-import")
             .context("Keeping the current settings.ini")?;
     }
-    fs::copy(&from, &to).context("Copying settings.ini")?;
+    crate::settings::atomic_write(&to, &incoming).context("Copying settings.ini")?;
     Ok(" settings.ini was copied too.".to_owned())
 }
 
@@ -1140,6 +1143,41 @@ mod tests {
         fs::write(&settings, b"mine\n").unwrap();
         assert!(!import_saves(&source, &current).unwrap().contains("settings.ini"));
         assert_eq!(fs::read(&settings).unwrap(), b"mine\n");
+    }
+
+    #[test]
+    fn repeated_imports_keep_every_previous_settings_ini() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let title = current.join(TITLE);
+        let settings = title.join("settings.ini");
+        write(&source.join(TITLE).join(LEGACY), b"story");
+        write(&settings, b"original\n");
+        for incoming in ["first\n", "second\n"] {
+            fs::write(source.join(TITLE).join("settings.ini"), incoming).unwrap();
+            import_saves(&source, &current).unwrap();
+            assert_eq!(fs::read_to_string(&settings).unwrap(), incoming);
+        }
+        let kept = |name| fs::read(title.join(name)).unwrap();
+        assert_eq!(kept("settings.ini.before-import"), b"original\n");
+        assert_eq!(kept("settings.ini.before-import-2"), b"first\n");
+    }
+
+    #[test]
+    fn a_settings_ini_problem_does_not_report_an_installed_import_as_failed() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let title = current.join(TITLE);
+        write(&source.join(TITLE).join(LEGACY), b"story");
+        write(&source.join(TITLE).join("settings.ini"), b"fps=60\n");
+        // A folder in its place cannot be read, kept or replaced.
+        fs::create_dir_all(title.join("settings.ini")).unwrap();
+        let message = import_saves(&source, &current).unwrap();
+        assert!(message.contains(" settings.ini could not be copied ("), "{message}");
+        assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"story");
+        assert!(title.join("settings.ini").is_dir());
     }
 
     #[test]

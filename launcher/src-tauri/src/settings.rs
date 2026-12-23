@@ -171,6 +171,34 @@ pub fn stage_write(path: &Path, data: &[u8]) -> Result<tempfile::NamedTempFile> 
     Ok(file)
 }
 
+/// Keep the contents of `path` beside it as `<name>.<suffix>`, then `<name>.<suffix>-2` and so
+/// on. An earlier copy is never replaced, and identical contents are not kept twice.
+pub(crate) fn keep_copy(path: &Path, suffix: &str) -> Result<std::path::PathBuf> {
+    let bytes = fs::read(path).with_context(|| format!("Reading {}", path.display()))?;
+    let mut name = path.file_name().context("Missing file name")?.to_owned();
+    name.push(format!(".{suffix}"));
+    let first = path.with_file_name(&name);
+    let mut copy = first.clone();
+    let mut index = 1;
+    loop {
+        match stage_write(&copy, &bytes)?.persist_noclobber(&copy) {
+            Ok(_) => return Ok(copy),
+            Err(error) if error.error.kind() == std::io::ErrorKind::AlreadyExists => {
+                if fs::read(&copy).is_ok_and(|kept| kept == bytes) {
+                    return Ok(copy);
+                }
+            }
+            Err(error) => {
+                return Err(error.error).with_context(|| format!("Writing {}", copy.display()));
+            }
+        }
+        index += 1;
+        let mut next = first.clone().into_os_string();
+        next.push(format!("-{index}"));
+        copy = next.into();
+    }
+}
+
 pub fn path(data_dir: &Path) -> std::path::PathBuf {
     data_dir.join("7952987A").join("settings.ini")
 }

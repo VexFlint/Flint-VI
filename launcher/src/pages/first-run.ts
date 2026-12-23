@@ -143,8 +143,10 @@ function savesStep(): string {
   }
   if (saves?.destination === dataDir) {
     const result = saves.result
+    // The saves are installed, but settings.ini may not have been copied with them.
+    const skipped = result?.message.match(/ settings\.ini could not be copied \(.+\)\.(?= Your previous Flint saves|$)/)?.[0] ?? ''
     const summary = result
-      ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '')
+      ? tx('Imported {0}.', slotCount(result.slots)) + (result.backupId ? ' ' + tx('A backup was kept.') : '') + esc(backendText(skipped))
       : tx('Skipped. Import later from Saves.')
     return step(3, 'done', title, `<small role="status">${summary}</small>`)
   }

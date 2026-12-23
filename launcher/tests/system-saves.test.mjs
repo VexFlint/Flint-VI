@@ -193,3 +193,15 @@ test('an install with no story saves is offered the fullest saves found elsewher
   assert.equal(s.earlierSavesOffer({ slots: 0 }, null, '/new/data'), undefined)
   assert.equal(s.earlierSavesOffer(undefined, [older], '/new/data'), undefined)
 })
+
+test('a graphics card is shown without its DRM node', () => {
+  const source = functions.find(n => n.name.text === 'compactGpuName')
+  const context = { state: {}, t: text => text }
+  runInNewContext(ts.transpileModule(source.getText(), {}).outputText, context)
+  for (const [gpu, shown] of [
+    ['card1 Radeon RX 9070 XT', 'Radeon RX 9070 XT'],
+    ['card0 AMD Radeon RX 6800, card1 AMD Radeon Graphics', 'Radeon RX 6800, AMD Radeon Graphics'],
+    ['card1 PCI 1002:7550', 'PCI 1002:7550'],
+    ['NVIDIA GeForce RTX 3070', 'RTX 3070'],
+  ]) assert.equal(context.compactGpuName(gpu), shown)
+})

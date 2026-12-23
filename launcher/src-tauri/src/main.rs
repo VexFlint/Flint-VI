@@ -27,7 +27,10 @@ mod tests_contract;
 use std::{
     fs,
     path::{Path, PathBuf},
-    sync::{Arc, Condvar, Mutex, MutexGuard},
+    sync::{
+        Arc, Condvar, Mutex, MutexGuard,
+        atomic::{AtomicBool, Ordering},
+    },
     time::{Duration, Instant},
 };
 
@@ -45,6 +48,8 @@ struct Launcher {
     auto_runtime: Arc<(Mutex<usize>, Condvar)>,
     pc_checks: Arc<Mutex<()>>,
     settings_io: Arc<Mutex<bool>>,
+    // The saved config could neither be read nor copied. Never replace it.
+    config_unsaved: Arc<AtomicBool>,
     session: Arc<Mutex<quick_play::Session>>,
     runner: process::Runner,
 }
@@ -58,6 +63,7 @@ impl Launcher {
             auto_runtime: Arc::default(),
             pc_checks: Arc::default(),
             settings_io: Arc::default(),
+            config_unsaved: Arc::default(),
             session: Arc::default(),
             runner: process::Runner::default(),
         }
@@ -157,10 +163,29 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
     };
     let config_path = state.base.join("launcher-config.json");
     let first_run = first_run::no_config(&config_path);
+    let mut unsaved = false;
     let (config, notice) = match Config::load(&state.base) {
         Ok(config) => (config, None),
-        Err(error) => (Config::initial(&state.base), Some(format!("{error:#}"))),
+        Err(error) => {
+            // The next edit saves these defaults over the original file.
+            let kept = if first_run {
+                String::new()
+            } else {
+                match settings::keep_copy(&config_path, "unreadable") {
+                    Ok(copy) => format!(
+                        "\nFlint started with the default settings. The original file was kept as {}.",
+                        copy.display()
+                    ),
+                    Err(_) => {
+                        unsaved = true;
+                        format!("\n{CONFIG_UNSAVED}")
+                    }
+                }
+            };
+            (Config::initial(&state.base), Some(format!("{error:#}{kept}")))
+        }
     };
+    state.config_unsaved.store(unsaved, Ordering::Relaxed);
     Ok(Bootstrap {
         platform: platform::capabilities(&state.base, &config),
         first_run: first_run && notice.is_none(),
@@ -174,6 +199,57 @@ fn load_when_available(state: &Launcher, waiting: impl FnOnce()) -> Reply<Bootst
         notice,
         startup_status: state.session.lock().unwrap().take_status(),
     })
+}
+
+const CONFIG_UNSAVED: &str = "Changes cannot be saved because the settings file could not be read or copied. Close other programs that use it, then restart Flint.";
+
+fn config_writable(state: &Launcher) -> Result<()> {
+    platform::ready(&state.base)?;
+    ensure!(!state.config_unsaved.load(Ordering::Relaxed), CONFIG_UNSAVED);
+    Ok(())
+}
+
+#[test]
+fn an_unreadable_config_is_kept_before_defaults_can_replace_it() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let path = state.base.join("launcher-config.json");
+    let copy = |name: &str| fs::read_to_string(state.base.join(name)).unwrap();
+    for (broken, name) in [
+        (r#"{"theme":{"preset":"ember"},}"#, "launcher-config.json.unreadable"),
+        (r#"{"launch":{"dsInput":"pad"}}"#, "launcher-config.json.unreadable-2"),
+    ] {
+        fs::write(&path, broken).unwrap();
+        // A reload keeps one copy of the same contents.
+        for _ in 0..2 {
+            let boot = load_bootstrap(&state).unwrap();
+            let notice = boot.notice.unwrap();
+            let kept = state.base.join(name);
+            assert!(notice.ends_with(&format!("kept as {}.", kept.display())), "{notice}");
+            assert_eq!(copy(name), broken);
+            assert!(!boot.first_run);
+        }
+        Config::default().save(&state.base).unwrap();
+        assert_eq!(copy(name), broken);
+    }
+    assert_eq!(copy("launcher-config.json.unreadable"), r#"{"theme":{"preset":"ember"},}"#);
+    assert_eq!(fs::read_dir(&state.base).unwrap().count(), 3);
+    assert!(load_bootstrap(&state).unwrap().notice.is_none());
+}
+
+#[test]
+fn a_config_that_cannot_be_copied_is_never_replaced() {
+    let temp = tempfile::tempdir().unwrap();
+    let state = Launcher::new(temp.path().to_owned());
+    let path = state.base.join("launcher-config.json");
+    fs::create_dir(&path).unwrap();
+    assert!(load_bootstrap(&state).unwrap().notice.unwrap().ends_with(CONFIG_UNSAVED));
+    // The file becomes readable again, but the launcher still holds defaults.
+    fs::remove_dir(&path).unwrap();
+    Config::default().save(&state.base).unwrap();
+    assert_eq!(config_writable(&state).unwrap_err().to_string(), CONFIG_UNSAVED);
+    load_bootstrap(&state).unwrap();
+    config_writable(&state).unwrap();
 }
 
 #[tauri::command]
@@ -356,7 +432,7 @@ fn save_config(
     config: Config,
 ) -> Reply<()> {
     let _lock = settings_write(&state.settings_io)?;
-    reply(platform::ready(&state.base).and_then(|_| config.save(&state.base)))?;
+    reply(config_writable(&state).and_then(|_| config.save(&state.base)))?;
     memory.set_enabled(config.remember_window_state);
     window_state::sync_windows_chrome(&app, &config.theme);
     Ok(())
@@ -372,7 +448,7 @@ fn edit_profile(
     if state.runner.busy() {
         return Err("profile-busy".into());
     }
-    reply(platform::ready(&state.base))?;
+    reply(config_writable(&state))?;
     profiles::edit(&state.base, config, action).map_err(|error| error.to_string())
 }
 

@@ -721,7 +721,7 @@ pub fn open_target(config: &Config, kind: &str) -> Result<PathBuf> {
 // std::fs::rename can overwrite a destination created between the check and the
 // move. Use the OS's no-replace operation even under the launcher's command lock.
 #[cfg(windows)]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::os::windows::ffi::OsStrExt;
     #[link(name = "kernel32")]
     unsafe extern "system" {
@@ -738,7 +738,7 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
 }
 
 #[cfg(target_os = "linux")]
-fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
     use std::{ffi::CString, os::unix::ffi::OsStrExt};
     unsafe extern "C" {
         fn renameat2(
@@ -749,17 +749,23 @@ fn rename_new(from: &Path, to: &Path) -> io::Result<()> {
             flags: u32,
         ) -> i32;
     }
-    let from = CString::new(from.as_os_str().as_bytes())?;
-    let to = CString::new(to.as_os_str().as_bytes())?;
+    let old = CString::new(from.as_os_str().as_bytes())?;
+    let new = CString::new(to.as_os_str().as_bytes())?;
     // SAFETY: live C strings, AT_FDCWD and RENAME_NOREPLACE.
-    if unsafe { renameat2(-100, from.as_ptr(), -100, to.as_ptr(), 1) } != 0 {
-        return Err(io::Error::last_os_error());
+    if unsafe { renameat2(-100, old.as_ptr(), -100, new.as_ptr(), 1) } == 0 {
+        return Ok(());
     }
-    Ok(())
+    let error = io::Error::last_os_error();
+    // Some filesystems reject the flag. A hard link cannot replace a file either.
+    if matches!(error.kind(), io::ErrorKind::InvalidInput | io::ErrorKind::Unsupported) {
+        fs::hard_link(from, to)?;
+        return fs::remove_file(from);
+    }
+    Err(error)
 }
 
 #[cfg(not(any(windows, target_os = "linux")))]
-fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
+pub(crate) fn rename_new(_: &Path, _: &Path) -> io::Result<()> {
     Err(io::ErrorKind::Unsupported.into())
 }
 

@@ -53,6 +53,10 @@ const formattedMessages: readonly [RegExp, string][] = [
   [/^No story saves in (.+)$/, 'No story saves in {0}'],
   [/^Cannot replace (.+)\. The active saves must be a regular directory\.$/, 'Cannot replace {0}. The active saves must be a regular directory.'],
   [/^Imported (\d+) save files\./, 'Imported {0} save files.'],
+  [/ settings\.ini could not be copied \((.+)\)\.(?= Your previous Flint saves|$)/, ' settings.ini could not be copied ({0}).'],
+  // These follow the load error on their own line.
+  [/^Flint started with the default settings\. The original file was kept as (.+)\.$/m, 'Flint started with the default settings. The original file was kept as {0}.'],
+  [/^Changes cannot be saved because the settings file could not be read or copied\. Close other programs that use it, then restart Flint\.$/m, 'Changes cannot be saved because the settings file could not be read or copied. Close other programs that use it, then restart Flint.'],
   [/ Your previous Flint saves were kept in (.+)\.$/, ' Your previous Flint saves were kept in {0}.'],
 ]
 

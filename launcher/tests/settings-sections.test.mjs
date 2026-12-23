@@ -4,7 +4,7 @@ import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
-import { launcherScript, statements } from './launcher-source.mjs'
+import { launcherScript, modules, statements } from './launcher-source.mjs'
 import {
   autoPadLayoutControl, dualsenseFields, friendlyDescriptions, launchFields, pathFields, percentageKeys, percentageSlider, segmentedTitleControls, sprintModeOptions,
 } from '../src/controls.ts'
@@ -343,7 +343,7 @@ test('section reset requires confirmation, cannot run through filters and only r
   assert.equal(state.config.launch.console, 'series-s')
 })
 
-test('the six settings tabs link to distinct subviews and expose automatic runtime installation', () => {
+test('the six settings tabs link to distinct subviews and never offer automatic runtime downloads', () => {
   const sections = settingsSections(definitions)
   assert.deepEqual(sections.filter(s => !parents[s.id]).map(s => s.label),
     ['Graphics', 'Display', 'Controls', 'Game', 'Launcher', 'Advanced'])
@@ -352,10 +352,12 @@ test('the six settings tabs link to distinct subviews and expose automatic runti
     assert.ok(sections.find(s => s.id === parent).keys.includes(link))
   }
   const launcher = sections.find(s => s.id === 'launcher')
-  assert.ok(launcher.keys.includes('autoRuntimes'))
-  const field = launchFields.find(field => field.key === 'autoRuntimes')
-  assert.equal(field.label, 'Install runtimes automatically')
-  assert.match(field.description, /before you play/)
+  assert.ok(launcher.keys.includes('autoMinimize'))
+  // Runtimes are only downloaded after a confirmation in System, so a switch would do nothing.
+  assert.ok(sections.every(s => !s.keys.includes('autoRuntimes')))
+  assert.ok(launchFields.every(field => field.key !== 'autoRuntimes'))
+  const rows = modules.find(file => file.fileName === 'pages/settings/rows.ts')
+  assert.doesNotMatch(rows.getText(), /autoRuntimes/)
 })
 
 test('resetting Controls saves mouse and keyboard preferences together and keeps custom keys', async () => {
