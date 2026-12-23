@@ -1,7 +1,7 @@
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
 import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
-import { applyGraphicsPreset, resetExperimental, undoGraphicsPreset } from './graphics-presets'
+import { applyFirstRunPreset, applyGraphicsPreset, applyRecommended, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
 import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
@@ -541,7 +541,10 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
   if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
-  if (kind === 'play') state.runtimeAuto?.beginPlay()
+  if (kind === 'play') {
+    applyFirstRunPreset()
+    state.runtimeAuto?.beginPlay()
+  }
   state.starting = true
   updateChrome()
 
@@ -824,6 +827,10 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'graphics-preset':
       clearTrimUndo()
       applyGraphicsPreset(triggerBtn?.dataset.profile ?? '')
+      break
+    case 'recommended-settings':
+      clearTrimUndo()
+      applyRecommended()
       break
     case 'undo-preset':
       undoGraphicsPreset()

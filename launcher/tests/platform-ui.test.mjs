@@ -32,7 +32,7 @@ function fixture() {
   const s = {
     calls, config, boot: { config, platform, appVersion: '1' }, t, structuredClone, icons: {},
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, savingCount: 0, configQueue: Promise.resolve(),
-    updateSyncPill() {}, flashSaved() {}, updateChrome() {}, redraw() {}, flushPendingWrites() {},
+    updateSyncPill() {}, flashSaved() {}, updateChrome() {}, applyFirstRunPreset() {}, redraw() {}, flushPendingWrites() {},
     reportSaveFailure(error) { calls.push(['failure', error]) },
     bindingDefaults: {}, definitions: new Map(), search: '', settingsTab: 'launcher', launchAfter: false, focusAfterStart: false,
     playWhenDone: () => false, updateTopbarLiveChip() {}, updateShaderDrawer() {}, renderPane() {},

@@ -153,8 +153,9 @@ To do:
 - [ ] A real 4 GB profile that lowers what the title loads and must keep, not only the cache.
 - [ ] Help text: `--stream-budget` is a target, not a ceiling (one test ended near 2.5 GB anyway).
 - [ ] Mark 4 GB cards as experimental in the README and the launcher.
-- [ ] One-click Light and 4 GB presets in the launcher. The `.bat` files that did it on Windows are gone; the README
-      lists the settings. The 32 MB card heap is already automatic on cards under 10 GB (`heaps.rs`, `heap_size_for`).
+- [x] One-click presets in the launcher: **Recommended settings**, by VRAM and RAM, also applied to a new install.
+- [ ] Measure that preset (fps and VRAM) on real 4, 6 and 8 GB cards and on a PC with 16 GB of RAM.
+- [ ] `MINIMIZE_MEMORY` for bottom-level ray tracing structures on cards under 10 GB (from larp-donpollo): A/B VRAM and fps.
 - [ ] Still to test there: loading a save made on v0.5.0, autosave, phone screen blank, Jason's room,
       light and shadow flicker.
 

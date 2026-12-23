@@ -165,12 +165,26 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
     inventory
 }
 
+/// MemTotal of /proc/meminfo, given in KiB.
+fn total_ram(meminfo: &str) -> Option<u64> {
+    let line = meminfo.lines().find_map(|line| line.strip_prefix("MemTotal:"))?;
+    line.split_whitespace().next()?.parse::<u64>().ok()?.checked_mul(1024)
+}
+
+#[test]
+fn total_ram_reads_only_memtotal() {
+    assert_eq!(total_ram("MemFree: 1 kB\nMemTotal:       16 kB\n"), Some(16 << 10));
+    assert_eq!(total_ram("MemTotal: many kB"), None);
+    assert_eq!(total_ram(""), None);
+}
+
 fn empty_hardware() -> Hardware {
     Hardware {
         arch: "unknown".into(),
         gpu: None,
         vendor_id: None,
         vram_bytes: None,
+        ram_bytes: None,
         display_width: None,
         display_height: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
@@ -212,6 +226,7 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
 #[cfg(target_os = "linux")]
 fn probe() -> (Hardware, Inventory) {
     let mut hardware = empty_hardware();
+    hardware.ram_bytes = fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(total_ram);
     let root = Path::new("/");
     let mut inventory = describe(&mut hardware, root, "");
     if inventory.has_nvidia {

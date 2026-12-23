@@ -39,7 +39,7 @@ function fixture(missing = ['dlss', 'streamline']) {
     })),
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, configQueue: Promise.resolve(), savingCount: 0,
     structuredClone, updateSyncPill() {}, pathsReady: () => true, flushPendingWrites: async () => {}, telemetry: {},
-    renderPane() {}, updateChrome() {}, drawRuntimeProgress() {}, updateQuickGraphics() {}, updateFactsBar() {},
+    renderPane() {}, updateChrome() {}, applyFirstRunPreset() {}, drawRuntimeProgress() {}, updateQuickGraphics() {}, updateFactsBar() {},
     getLanguage: () => 'en',
     t: (key, value) => value !== undefined ? key.replace('{0}', String(value)) : key,
     setNotice(text, error) {
