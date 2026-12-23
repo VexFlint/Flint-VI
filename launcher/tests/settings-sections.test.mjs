@@ -407,6 +407,11 @@ test('a malformed bindings file can be reset after confirmation, preserving the 
   assert.deepEqual(calls, [['Keybinds reset', true, 'broken']])
 })
 
+test('Auto shows the frame rate limit the game starts with', () => {
+  const engine = rust('../../crates/larp-hle/src/settings.rs').match(/NORMAL_DEFAULTS: .*\("frame_rate", "(\d+)"\)/)[1]
+  assert.ok(rust('../src/pages/settings/selector.ts').includes("t('Auto ({0})', " + engine + ')'))
+})
+
 test('picker labels reflect controller events and TAA flags, and preset help describes its scope', async () => {
   const { settingCopy } = await import('../src/pages/settings/copy.ts')
   assert.deepEqual(sprintModeOptions.map(({ value, label }) => [value, label]),

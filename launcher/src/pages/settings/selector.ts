@@ -110,7 +110,8 @@ function relabel(row: HTMLElement, key: string, items: HTMLButtonElement[]): voi
     prompts: ['Auto', 'Keyboard', 'Xbox', 'PlayStation'],
     vehicleAutoCenter: ['1.5 s', 'Off', 'Console'],
   }
-  if (key === 'frame_rate' && items.length) items[0].textContent = t('Auto ({0})', 60)
+  // NORMAL_DEFAULTS in larp-hle's settings.rs.
+  if (key === 'frame_rate' && items.length) items[0].textContent = t('Auto ({0})', 120)
   items.forEach((item, index) => {
     if (labels[key]?.[index]) item.textContent = t(labels[key][index])
   })
