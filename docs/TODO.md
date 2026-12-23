@@ -82,6 +82,13 @@ Steps, in order (each one has its check):
       from the libdrm model name (`RX 9xxx`, `AI PRO R9xxx`) that PR #40 shows instead (`5f57d893`). Seen live
       (2026-12-20): launcher shows it and saves `ray_regeneration = on`, F10 shows it on. **Not tested:** switching it
       off live in F10, other languages than pt-BR/English.
+- [x] Review of step 3A against AMD's docs and PengVIn (2026-12-23), fixed: specular albedo now integrates the BRDF
+      (AMD 5.5); a title frame is told by its camera, not by the present count (two frames shared a count in 79 of
+      1,778, so one was skipped); history resets after a skipped frame; rejected pixels keep the title's radiance;
+      0x7551 (Radeon AI PRO R9700) is accepted; the context is freed when turned off or given up; the F10 status says
+      when the game's denoiser is used. The jitter was measured and was already right (456 samples, error < 1e-4 px).
+      Live on RX 9070 XT (GE-Proton11-17): passes per frame 1.029 -> 0.999, no warning, off/on in F10 three times.
+      **Not tested:** Windows, a real 0x7551 card, a forced dispatch failure; image quality still has no A/B.
 - [ ] A/B on the same save and scene: screenshots, FPS and frametime (MangoHud, 3 runs each), VRAM, 0 crashes
       in 3 sessions. AMD quotes 3.7 to 7 ms per frame: check it fits. **Not done for v0.5.2** (only single screenshots
       with different camera/FSR).

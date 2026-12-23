@@ -46,7 +46,7 @@ const DISPATCH_RESET: u32 = 1 << 0;
 const DISPATCH_NON_ENCODED_ALBEDO: u32 = 1 << 1;
 
 const GROUP: u32 = 8;
-const PREPARE_CONSTANTS: u32 = 12;
+const PREPARE_CONSTANTS: u32 = 24;
 const PREPARE_SRVS: u32 = 7;
 const PREPARE_UAVS: u32 = 5;
 const COMPOSE_CONSTANTS: u32 = 4;
@@ -134,6 +134,9 @@ cbuffer Constants : register(b0) {
     float reset_flag;
     float _pad;
     float4 previous_z;
+    float4 camera_right;
+    float4 camera_up;
+    float4 camera_forward;
 };
 
 Texture2D<float4> radiance_in : register(t0);
@@ -209,9 +212,12 @@ void main(uint3 id : SV_DispatchThreadID) {
     uint bits = bytes.x | (bytes.y << 8) | (bytes.z << 16);
     float2 oct = float2((float)(bits & 4095u), (float)((bits >> 12) & 4095u)) / 4095.0;
 
+    float roughness = saturate(1.0 - material.r);
     float3 encoded = specular_in.Load(int3(q, 0)).rgb;
     float3 sq = encoded * encoded;
-    float3 spec_albedo = sq * (2.0 - sq);
+    float3 view_ray = normalize(xy.x * camera_right.xyz + xy.y * camera_up.xyz + camera_forward.xyz);
+    float n_dot_v = dot(normalize(oct24(material.gba)), -view_ray);
+    float3 spec_albedo = EnvBRDFApprox2(sq * (2.0 - sq), roughness * roughness, n_dot_v);
 
     int2 src = source_pixel(p, ray, z);
     bool valid = (ray != 0xffffffffu) && (src.x >= 0) && (z > 0.01) && (z < 5000.0);
@@ -228,7 +234,6 @@ void main(uint3 id : SV_DispatchThreadID) {
         dist = 0.0;
     }
 
-    float roughness = saturate(1.0 - material.r);
     float3 guide = float3(oct, roughness);
     float4 signal = float4(color, (isfinite(dist) && dist >= 0.0 && dist < 65504.0) ? dist : 65504.0);
 
@@ -260,6 +265,11 @@ void main(uint3 id : SV_DispatchThreadID) {
     noisy_uav[p] = signal;
 }
 "#;
+
+/// [`PREPARE_HLSL`] with the helpers it shares with DLSS Ray Reconstruction.
+fn prepare_hlsl() -> String {
+    format!("{}{PREPARE_HLSL}", super::convert::MATERIAL_HLSL)
+}
 
 const COMPOSE_HLSL: &str = r#"
 cbuffer Constants : register(b0) {
@@ -402,7 +412,7 @@ fn pipelines(device: &ID3D12Device) -> Result<&'static Pipelines, String> {
     PIPELINES
         .get_or_init(|| {
             Ok(Pipelines {
-                prepare: PassPipeline::new(device, PREPARE_HLSL, PREPARE_CONSTANTS, PREPARE_SRVS, PREPARE_UAVS)?,
+                prepare: PassPipeline::new(device, &prepare_hlsl(), PREPARE_CONSTANTS, PREPARE_SRVS, PREPARE_UAVS)?,
                 compose: PassPipeline::new(device, COMPOSE_HLSL, COMPOSE_CONSTANTS, COMPOSE_SRVS, COMPOSE_UAVS)?,
             })
         })
@@ -569,6 +579,14 @@ impl DenoiserContext {
         if ffx::device_removed() {
             return Err("host device removed".to_owned());
         }
+        // The textures first: one that fails must not leave a context behind.
+        let linear_depth = create_uav_texture(device, size, DXGI_FORMAT_R32_FLOAT)?;
+        let motion_vectors = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let normals = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let specular_albedo = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let noisy = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+        let filtered = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
+
         let mut backend = ffx::backend().ok_or("no host device")?;
         let mut desc = CreateDenoiser {
             header: Header { kind: CREATE_DENOISER, next: &mut backend.header },
@@ -585,13 +603,6 @@ impl DenoiserContext {
         if rc != ffx::OK || handle.is_null() {
             return Err(format!("ffxCreateContext(INDIRECT_SPECULAR, {}x{}) failed ({rc})", size[0], size[1]));
         }
-
-        let linear_depth = create_uav_texture(device, size, DXGI_FORMAT_R32_FLOAT)?;
-        let motion_vectors = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        let normals = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        let specular_albedo = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        let noisy = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
-        let filtered = create_uav_texture(device, size, DXGI_FORMAT_R16G16B16A16_FLOAT)?;
 
         tracing::info!(?size, "FSR Ray Regeneration: indirect specular context created");
         Ok(Self {
@@ -716,7 +727,9 @@ struct State {
 }
 
 static STATE: Mutex<State> = Mutex::new(State { ctx: None, frame_index: 0, prev_camera: None });
-static SEEN_THIS_FRAME: Mutex<(u64, Vec<usize>)> = Mutex::new((0, Vec::new()));
+/// Whether [`STATE`] holds a context, read without its lock.
+static CONTEXT_HELD: AtomicBool = AtomicBool::new(false);
+static PASSES: Mutex<Vec<Pass>> = Mutex::new(Vec::new());
 static PERMANENT_OFF: AtomicBool = AtomicBool::new(false);
 static RUNTIME_READY: OnceLock<Result<(), String>> = OnceLock::new();
 static LAST_DISABLE_REASON: Mutex<Option<String>> = Mutex::new(None);
@@ -727,6 +740,12 @@ static INTERVAL_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static INTERVAL_APPLIED: AtomicU64 = AtomicU64::new(0);
 static TOTAL_CANDIDATES: AtomicU64 = AtomicU64::new(0);
 static TOTAL_APPLIED: AtomicU64 = AtomicU64::new(0);
+/// The present count at the last reflection pass seen and the last denoised.
+static LAST_CANDIDATE: AtomicU64 = AtomicU64::new(0);
+static LAST_APPLIED: AtomicU64 = AtomicU64::new(0);
+static LAST_SKIP: Mutex<String> = Mutex::new(String::new());
+/// How many presented frames the F10 status looks back.
+const STATUS_FRAMES: u64 = 60;
 static COVERAGE_TIMER: Mutex<Option<Instant>> = Mutex::new(None);
 
 fn warn_once(reason: &str) {
@@ -743,8 +762,10 @@ fn disable_permanently(reason: &str) {
             *last = Some(reason.to_owned());
         }
     }
-    PERMANENT_OFF.store(true, Relaxed);
-    warn_once(reason);
+    // Not through `warn_once`: its cap must not hide the one line that matters.
+    if !PERMANENT_OFF.swap(true, Relaxed) {
+        tracing::warn!("FSR Ray Regeneration: {reason}; the title's denoiser is used for the rest of this run");
+    }
 }
 
 pub(super) fn status() -> String {
@@ -759,9 +780,24 @@ pub(super) fn status() -> String {
     if !super::fsr_rr_active() {
         return "Off (using the game's built-in denoisers).".to_owned();
     }
-    let applied = TOTAL_APPLIED.load(Relaxed);
-    if applied > 0 {
-        format!("Active (reflections: {applied} frames denoised).")
+    let now = crate::queue::presented();
+    let recent = |last: &AtomicU64| {
+        let at = last.load(Relaxed);
+        at != 0 && now.saturating_sub(at) <= STATUS_FRAMES
+    };
+    status_text(
+        recent(&LAST_APPLIED),
+        recent(&LAST_CANDIDATE),
+        TOTAL_APPLIED.load(Relaxed),
+        &LAST_SKIP.lock().unwrap_or_else(|e| e.into_inner()),
+    )
+}
+
+fn status_text(applied: bool, candidate: bool, total: u64, why: &str) -> String {
+    if applied {
+        format!("Active (reflections: {total} frames denoised).")
+    } else if candidate {
+        format!("On, but using the game's denoiser ({why}).")
     } else {
         "On (waiting for ray-traced reflection pass).".to_owned()
     }
@@ -793,20 +829,41 @@ fn ensure_runtime() -> Result<(), &'static str> {
     }
 }
 
-fn claim_frame_resource(frame: u64, resource: usize) -> bool {
-    let mut seen = SEEN_THIS_FRAME.lock().unwrap_or_else(|e| e.into_inner());
-    if seen.0 != frame {
-        seen.0 = frame;
-        seen.1.clear();
+/// The last title frame denoised on one `T1[8]` texture.
+struct Pass {
+    resource: usize,
+    count: u64,
+    camera: Vec<u32>,
+    filters: Vec<String>,
+}
+
+/// Whether this filter dispatch is the first of its title frame on `resource`.
+/// The present count alone cannot tell: the title records ahead of its present
+/// call, so two frames can share a count and one frame can straddle two. The
+/// camera constants name the frame (the projection jitter moves every frame);
+/// where they repeat, the same filter coming again after a present does.
+fn claim_pass(passes: &mut Vec<Pass>, count: u64, resource: usize, filter: &str, camera: &[u32]) -> bool {
+    if let Some(last) = passes.iter_mut().find(|p| p.resource == resource) {
+        let seen = last.filters.iter().any(|f| f == filter);
+        if last.camera == camera && (count == last.count || (count == last.count + 1 && !seen)) {
+            if !seen {
+                last.filters.push(filter.to_owned());
+            }
+            return false;
+        }
     }
-    if seen.1.contains(&resource) {
-        return false;
-    }
-    seen.1.push(resource);
+    // Textures the title no longer filters: their addresses may be reused.
+    passes.retain(|p| p.resource != resource && count.saturating_sub(p.count) <= 2);
+    passes.push(Pass { resource, count, camera: camera.to_vec(), filters: vec![filter.to_owned()] });
     true
 }
 
 fn note_coverage(applied: bool) {
+    let now = crate::queue::presented().max(1);
+    LAST_CANDIDATE.store(now, Relaxed);
+    if applied {
+        LAST_APPLIED.store(now, Relaxed);
+    }
     INTERVAL_CANDIDATES.fetch_add(1, Relaxed);
     TOTAL_CANDIDATES.fetch_add(1, Relaxed);
     if applied {
@@ -896,20 +953,50 @@ struct Outcome {
     applied: bool,
 }
 
+/// After a frame that was not denoised the history is a frame too old for the
+/// title's one-frame motion vectors: the next one starts from a reset.
+pub(crate) fn forget_history() {
+    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    state.prev_camera = None;
+    state.frame_index = 0;
+}
+
+/// Frees the context and its textures once the option is off or given up. Lists still in
+/// flight hold their own reference, so the last one to retire destroys it.
+pub(crate) fn release_if_held() {
+    if !CONTEXT_HELD.load(Relaxed) {
+        return;
+    }
+    let ctx = {
+        let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+        state.frame_index = 0;
+        state.prev_camera = None;
+        CONTEXT_HELD.store(false, Relaxed);
+        state.ctx.take()
+    };
+    if ctx.is_some() {
+        tracing::info!("FSR Ray Regeneration: context released");
+    }
+}
+
 /// Attempts to denoise indirect specular reflections (`T1[8]`) in-place before
 /// the title's `SpatialFilter*` pass. Returns `true` if GPU commands were recorded
 /// onto `list` (so caller must invalidate cached compute/heap state).
 pub(crate) fn try_denoise_reflections(
     list: &HostList,
+    filter: &str,
     slots: Slots,
     proj_words: &[u32],
     view_words: &[u32],
 ) -> bool {
     let frame = crate::queue::presented() + 1;
-    if !claim_frame_resource(frame, slots.radiance) {
+    let camera = [proj_words, view_words].concat();
+    if !claim_pass(&mut PASSES.lock().unwrap_or_else(|e| e.into_inner()), frame, slots.radiance, filter, &camera) {
         return false;
     }
     if ensure_runtime().is_err() {
+        // Off for the rest of the run: nothing will use the context again.
+        release_if_held();
         note_coverage(false);
         return false;
     }
@@ -925,6 +1012,8 @@ pub(crate) fn try_denoise_reflections(
         }
         Err(why) => {
             warn_once(&why);
+            *LAST_SKIP.lock().unwrap_or_else(|e| e.into_inner()) = why;
+            forget_history();
             note_coverage(false);
             false
         }
@@ -1004,7 +1093,7 @@ fn run_denoise(
     })?;
     let limit = super::fresh_frames();
     if !frame.saturating_sub(limit).le(&gb.frame) || gb.frame > frame {
-        return Err(format!("G-buffer stale (bound {}, current {})", gb.frame, frame));
+        return Err(format!("G-buffer not bound in the last {limit} frames"));
     }
     let (norm_slot, spec_slot) = match super::map() {
         Some(Ok(m)) => (m.normals, m.specular),
@@ -1035,7 +1124,10 @@ fn run_denoise(
         state.frame_index = 0;
         state.prev_camera = None;
         match DenoiserContext::create(&host.device, refl_size) {
-            Ok(ctx) => state.ctx = Some(Arc::new(ctx)),
+            Ok(ctx) => {
+                state.ctx = Some(Arc::new(ctx));
+                CONTEXT_HELD.store(true, Relaxed);
+            }
             Err(why) => {
                 disable_permanently(&why);
                 return Ok(Outcome { recorded: false, applied: false });
@@ -1111,7 +1203,9 @@ fn run_denoise(
         create_srv(&host.device, &ctx.noisy, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(13));
         create_srv(&host.device, &ctx.normals, DXGI_FORMAT_R16G16B16A16_FLOAT, cpu_at(14));
         create_srv(&host.device, rays_tex, DXGI_FORMAT_R32_UINT, cpu_at(15));
-        create_srv(&host.device, depth_tex, DXGI_FORMAT_R32_FLOAT, cpu_at(16));
+        // The prepared depth, not the title's: `prepare` marks a rejected pixel
+        // with z = 0, and `compose` must leave the title's radiance there.
+        create_srv(&host.device, &ctx.linear_depth, DXGI_FORMAT_R32_FLOAT, cpu_at(16));
         // compose UAV (u0)
         create_uav(&host.device, radiance_tex, DXGI_FORMAT_R11G11B10_FLOAT, cpu_at(17));
 
@@ -1135,6 +1229,18 @@ fn run_denoise(
         previous_z[1].to_bits(),
         previous_z[2].to_bits(),
         previous_z[3].to_bits(),
+        camera.right[0].to_bits(),
+        camera.right[1].to_bits(),
+        camera.right[2].to_bits(),
+        0,
+        camera.up[0].to_bits(),
+        camera.up[1].to_bits(),
+        camera.up[2].to_bits(),
+        0,
+        camera.forward[0].to_bits(),
+        camera.forward[1].to_bits(),
+        camera.forward[2].to_bits(),
+        0,
     ];
 
     // 1. Transition our 5 prepare targets: NON_PIXEL_SHADER_RESOURCE -> UNORDERED_ACCESS, dispatch prepare.
@@ -1251,7 +1357,7 @@ mod tests {
 
     #[test]
     fn prepare_and_compose_hlsl_compile_under_cs_5_1() {
-        let prep = crate::host::compile(PREPARE_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
+        let prep = crate::host::compile(&prepare_hlsl(), windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("FSR RR prepare HLSL must compile under cs_5_1");
         let comp = crate::host::compile(COMPOSE_HLSL, windows::core::s!("main"), windows::core::s!("cs_5_1"))
             .expect("FSR RR compose HLSL must compile under cs_5_1");
@@ -1390,10 +1496,25 @@ mod tests {
     }
 
     #[test]
-    fn claim_frame_resource_dedups_per_frame_and_resource() {
-        assert!(claim_frame_resource(500, 0xAAA0));
-        assert!(!claim_frame_resource(500, 0xAAA0));
-        assert!(claim_frame_resource(500, 0xBBB0));
-        assert!(claim_frame_resource(501, 0xAAA0));
+    fn a_title_frame_is_claimed_once_whatever_the_present_count_does() {
+        const STD: &str = REFLECTION_FILTER_HASHES[0];
+        const OTHER: &str = REFLECTION_FILTER_HASHES[1];
+        let mut passes = Vec::new();
+        let mut claim = |count, resource, filter, camera: u32| claim_pass(&mut passes, count, resource, filter, &[camera]);
+        assert!(claim(500, 0xA, STD, 1));
+        assert!(!claim(500, 0xA, OTHER, 1), "the frame's second filter");
+        assert!(claim(500, 0xA, STD, 2), "the next frame, recorded before the present");
+        assert!(!claim(501, 0xA, OTHER, 2), "the same frame after the present");
+        assert!(claim(502, 0xA, STD, 2), "a still camera without jitter: the filter comes again");
+        assert!(!claim(502, 0xA, OTHER, 2));
+        assert!(claim(502, 0xB, STD, 2), "another texture");
+        assert!(claim(503, 0xA, OTHER, 2), "a still camera with one filter a frame");
+    }
+
+    #[test]
+    fn status_tells_a_rejected_pass_from_a_missing_one() {
+        assert!(status_text(true, true, 7, "").starts_with("Active (reflections: 7"));
+        assert!(status_text(false, true, 7, "G-buffer missing").contains("game's denoiser (G-buffer missing)"));
+        assert!(status_text(false, false, 7, "old").starts_with("On (waiting"));
     }
 }

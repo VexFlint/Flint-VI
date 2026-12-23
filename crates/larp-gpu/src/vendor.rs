@@ -438,13 +438,21 @@ pub fn host_make() -> Option<HostMake> {
 
 /// Whether the chosen host adapter is an AMD RDNA 4 GPU.
 pub fn host_rdna4() -> bool {
-    selected() && policy().family == GpuFamily::Rdna4
+    selected() && rdna4()
 }
 
 /// The host policy is for an AMD RDNA 4 GPU: gate for AMD FSR Ray
 /// Regeneration (the denoiser only runs on RDNA 4).
 pub(crate) fn rdna4() -> bool {
-    policy().family == GpuFamily::Rdna4
+    let host = policy();
+    runs_ray_regeneration(host.vendor, host.device_id, host.family)
+}
+
+/// [`GpuFamily::Rdna4`], or 0x7551 (Radeon AI PRO R9700, the same Navi 48).
+/// That one stays out of the family: the family also picks the shader pass
+/// mask, which was only validated on the reported RX 9000 IDs.
+fn runs_ray_regeneration(vendor: Vendor, device: u32, family: GpuFamily) -> bool {
+    family == GpuFamily::Rdna4 || (vendor == Vendor::Amd && device == 0x7551)
 }
 
 /// For wording only: the host device is on an NVIDIA GPU.
@@ -789,6 +797,19 @@ mod tests {
             assert_eq!(family == Rdna2, emit::rdna2_device(id), "{id:#06x}");
             assert_eq!(family == Rdna4, matches!(id, 0x7550 | 0x7590), "{id:#06x}");
         }
+    }
+
+    #[test]
+    fn ray_regeneration_covers_navi_48_pro_without_changing_its_family() {
+        let runs = |vendor, id| runs_ray_regeneration(vendor, id, GpuFamily::detect(vendor, id, ""));
+        for id in [0x7550, 0x7551, 0x7590] {
+            assert!(runs(Vendor::Amd, id), "{id:#06x}");
+            assert!(!runs(Vendor::Nvidia, id), "{id:#06x}");
+        }
+        for id in [0x73df, 0x73f0, 0x744c, 0xffff] {
+            assert!(!runs(Vendor::Amd, id), "{id:#06x}");
+        }
+        assert_eq!(GpuFamily::detect(Vendor::Amd, 0x7551, ""), GpuFamily::Other);
     }
 
     #[test]
