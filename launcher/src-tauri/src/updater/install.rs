@@ -4,15 +4,41 @@ use super::*;
 
 pub(super) struct Package {
     entries: Vec<(PathBuf, Vec<u8>)>,
-    launcher: Option<Vec<u8>>,
-    vodka: bool,
+    launcher: Option<(PathBuf, Vec<u8>)>,
+    paired: bool,
+}
+
+fn is_launcher_entry(rel: &Path) -> bool {
+    rel == Path::new("Flint-Launcher.exe")
+        || rel == Path::new("flint-launcher")
+        || rel == Path::new("vodka-launcher.exe")
+}
+
+fn is_modern_core_entry(rel: &Path) -> bool {
+    rel == Path::new("bin/flint-vi.exe")
+        || rel == Path::new("flint-vi.exe")
+        || rel == Path::new("vodka.exe")
+}
+
+fn is_unix_executable_dest(root: &Path, dest: &Path, running: bool) -> bool {
+    if running {
+        return true;
+    }
+    let Ok(rel) = dest.strip_prefix(root) else {
+        return false;
+    };
+    if rel == Path::new("flint-launcher") || rel == Path::new("linux/screensaver-inhibit.py") {
+        return true;
+    }
+    rel.parent() == Some(Path::new("linux"))
+        && rel.extension().is_some_and(|ext| ext == "sh")
 }
 
 pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Package> {
     let mut archive = ZipArchive::new(archive_file).context("Opening downloaded ZIP archive")?;
     let mut entries: Vec<(PathBuf, Vec<u8>)> = Vec::new();
-    let mut launcher_bytes: Option<Vec<u8>> = None;
-    let mut installed_vodka_exe = false;
+    let mut launcher: Option<(PathBuf, Vec<u8>)> = None;
+    let mut core_rel: Option<PathBuf> = None;
 
     let mut paths = std::collections::HashSet::new();
     let mut remaining = MAX_RELEASE_ZIP;
@@ -46,61 +72,59 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
             rel.display()
         );
         remaining -= bytes.len() as u64;
-        if rel == Path::new("vodka.exe")
-            || rel == Path::new("larp.exe")
-            || rel == Path::new("vodka-launcher.exe")
-        {
+        if is_modern_core_entry(&rel) || rel == Path::new("larp.exe") || is_launcher_entry(&rel) {
             ensure!(
                 !bytes.is_empty(),
                 "Empty executable in update: {}",
                 rel.display()
             );
         }
-        if rel == Path::new("vodka-launcher.exe") {
-            launcher_bytes = Some(bytes);
+        if is_launcher_entry(&rel) {
+            ensure!(launcher.is_none(), "Duplicate launcher executable in archive");
+            launcher = Some((rel, bytes));
         } else {
-            if rel == Path::new("vodka.exe") {
-                installed_vodka_exe = true;
+            if is_modern_core_entry(&rel) {
+                ensure!(core_rel.is_none(), "Conflicting core executables in archive");
+                core_rel = Some(rel.clone());
             }
             entries.push((rel, bytes));
         }
     }
 
+    let installed_paired_core = core_rel.is_some();
     ensure!(
-        installed_vodka_exe
+        installed_paired_core
             || entries
                 .iter()
                 .any(|(path, _)| path == Path::new("larp.exe")),
         "Downloaded release archive is missing the core executable"
     );
     ensure!(
-        !installed_vodka_exe || launcher_bytes.is_some(),
-        "Downloaded Flint release is missing vodka-launcher.exe"
+        !installed_paired_core || launcher.is_some(),
+        "Downloaded Flint release is missing the launcher executable"
     );
 
-    // Replace vodka.exe first so if an external game process holds a lock we abort cleanly
-    // before touching shader-replace/ or the launcher executable.
-    let core = if installed_vodka_exe {
-        "vodka.exe"
-    } else {
-        "larp.exe"
-    };
-    entries.sort_by_key(|(rel, _)| rel != Path::new(core));
+    // Replace the core executable first so if an external game process holds a lock we abort
+    // cleanly before touching shader-replace/ or the launcher executable.
+    let primary_core = core_rel
+        .as_deref()
+        .unwrap_or_else(|| Path::new("larp.exe"));
+    entries.sort_by_key(|(rel, _)| rel.as_path() != primary_core);
 
     if let Some(tag) = rollback {
         ensure!(
-            installed_vodka_exe && !paths.contains("larp.exe"),
+            installed_paired_core && !paths.contains("larp.exe"),
             "This release predates paired Flint builds"
         );
-        let launcher = launcher_bytes
-            .as_deref()
+        let (_, launcher_bytes) = launcher
+            .as_ref()
             .context("Rollback requires a launcher")?;
-        history::verify_pair(tag, &entries[0].1, launcher)?;
+        history::verify_pair(tag, &entries[0].1, launcher_bytes)?;
     }
     Ok(Package {
         entries,
-        launcher: launcher_bytes,
-        vodka: installed_vodka_exe,
+        launcher,
+        paired: installed_paired_core,
     })
 }
 
@@ -165,7 +189,7 @@ impl Change<'_> {
         // overwritten or removed. Only discard bytes this update installed.
         let parent = self.dest.parent().context("Missing update directory")?;
         let holding = tempfile::Builder::new()
-            .prefix(".vodka-undo-")
+            .prefix(".flint-undo-")
             .tempdir_in(parent)?;
         let path = holding.path().join("installed");
         move_to_vacant(&self.dest, &path)?;
@@ -231,13 +255,30 @@ struct Journal<'a> {
     created: Vec<PathBuf>,
 }
 
+#[cfg(test)]
 fn stage(dest: &Path, bytes: &[u8]) -> Result<NamedTempFile> {
+    stage_with_mode(dest, bytes, false)
+}
+
+fn stage_with_mode(dest: &Path, bytes: &[u8], executable: bool) -> Result<NamedTempFile> {
     let mut file = NamedTempFile::new_in(dest.parent().context("Missing update directory")?)
         .with_context(|| format!("Staging {}", dest.display()))?;
     file.write_all(bytes)
         .and_then(|()| file.flush())
-        .and_then(|()| file.as_file().sync_all())
         .with_context(|| format!("Writing {}", dest.display()))?;
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        let mode = if executable { 0o755 } else { 0o644 };
+        file.as_file()
+            .set_permissions(fs::Permissions::from_mode(mode))
+            .with_context(|| format!("Setting permissions on {}", dest.display()))?;
+    }
+    #[cfg(not(unix))]
+    let _ = executable;
+    file.as_file()
+        .sync_all()
+        .with_context(|| format!("Syncing {}", dest.display()))?;
     Ok(file)
 }
 
@@ -250,7 +291,7 @@ fn retain_launcher(original: &Path, backups: &Path) -> Result<PathBuf> {
     } else {
         Some(
             tempfile::Builder::new()
-                .prefix(".vodka-restore-")
+                .prefix(".flint-restore-")
                 .tempdir_in(parent)?,
         )
     };
@@ -373,11 +414,20 @@ impl<'a> Journal<'a> {
     }
 
     fn retire_shaders(&mut self, root: &Path, package: &Package) -> Result<()> {
-        let existing = root.join("shader-replace");
+        let shader_rel = if package
+            .entries
+            .iter()
+            .any(|(path, _)| path.starts_with("bin/shader-replace"))
+        {
+            Path::new("bin/shader-replace")
+        } else {
+            Path::new("shader-replace")
+        };
+        let existing = root.join(shader_rel);
         let incoming: std::collections::HashSet<_> = package
             .entries
             .iter()
-            .filter(|(path, _)| path.parent() == Some(Path::new("shader-replace")))
+            .filter(|(path, _)| path.parent() == Some(shader_rel))
             .filter_map(|(path, _)| path.file_name()?.to_str().map(str::to_ascii_lowercase))
             .collect();
         if incoming.is_empty() || metadata(&existing)?.is_none() {
@@ -406,19 +456,39 @@ impl<'a> Journal<'a> {
     }
 }
 
-// Older packages always install vodka.exe. With a custom runner name they
-// would leave the configured runtime unchanged and downgrade only the launcher.
-// Read the saved path without Config::load, which may migrate and rewrite it.
+fn default_adjacent_core(current: &Path) -> PathBuf {
+    if let Some(dir) = current.parent() {
+        for candidate in [
+            dir.join("bin").join("flint-vi.exe"),
+            dir.join("flint-vi.exe"),
+            dir.join("vodka.exe"),
+        ] {
+            if candidate.is_file() {
+                return candidate;
+            }
+        }
+        if dir.join("bin").is_dir() {
+            return dir.join("bin").join("flint-vi.exe");
+        }
+    }
+    current.with_file_name("flint-vi.exe")
+}
+
+// Paired Flint releases install bin/flint-vi.exe (or legacy flat vodka.exe).
+// With a custom runner name they would leave the configured runtime unchanged
+// and downgrade only the launcher. Read the saved path without Config::load,
+// which may migrate and rewrite it.
 pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Result<PathBuf> {
     let core = if selected.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        default_adjacent_core(current)
     } else {
         selected.to_owned()
     };
     ensure!(
-        core.file_name()
-            .is_some_and(|n| n.eq_ignore_ascii_case("vodka.exe")),
-        "Select the Flint executable (vodka.exe)"
+        core.file_name().is_some_and(|n| {
+            n.eq_ignore_ascii_case("flint-vi.exe") || n.eq_ignore_ascii_case("vodka.exe")
+        }),
+        "Select the Flint executable (flint-vi.exe)"
     );
     crate::config::validate_path("larpExe", &core)?;
     let file = base.join("launcher-config.json");
@@ -439,7 +509,7 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
     // With no saved path only the adjacent runner is implied. In particular,
     // losing a previously verified external selection must cancel the install.
     let expected = if saved.as_os_str().is_empty() {
-        current.with_file_name("vodka.exe")
+        default_adjacent_core(current)
     } else {
         saved
     };
@@ -447,7 +517,7 @@ pub(super) fn rollback_root(base: &Path, current: &Path, selected: &Path) -> Res
         expected.is_absolute() && expected.canonicalize().ok() == Some(core.canonicalize()?),
         "The Flint path changed. Reopen the launcher before rolling back."
     );
-    Ok(core.parent().context("Missing Flint directory")?.to_owned())
+    install_root_from_core(&core).context("Missing Flint directory")
 }
 
 pub(super) fn apply(
@@ -458,7 +528,7 @@ pub(super) fn apply(
 ) -> Result<(Option<Vec<u8>>, bool)> {
     let mut journal = Journal {
         backups: tempfile::Builder::new()
-            .prefix(".vodka-restore-")
+            .prefix(".flint-restore-")
             .tempdir_in(root)?,
         changed: Vec::new(),
         created: Vec::new(),
@@ -470,18 +540,37 @@ pub(super) fn apply(
         for (rel, bytes) in &package.entries {
             journal.ensure_parent(root, rel)?;
             let dest = root.join(rel);
-            staged.push((stage(&dest, bytes)?, dest, bytes));
+            let exec = is_unix_executable_dest(root, &dest, false);
+            staged.push((stage_with_mode(&dest, bytes, exec)?, dest, bytes));
         }
-        let canonical = root.join("vodka-launcher.exe");
+        let default_launcher = if cfg!(target_os = "linux") {
+            "flint-launcher"
+        } else {
+            "Flint-Launcher.exe"
+        };
+        let canonical = root.join(
+            package
+                .launcher
+                .as_ref()
+                .map(|(rel, _)| rel.as_path())
+                .unwrap_or_else(|| Path::new(default_launcher)),
+        );
         let mut launchers = Vec::new();
         let mut target = current;
-        if let (Some(current), Some(bytes)) = (current, &package.launcher) {
+        if let (Some(current), Some((_, bytes))) = (current, &package.launcher) {
             if canonical != current
                 && fs::canonicalize(&canonical).ok() != Some(fs::canonicalize(current)?)
             {
-                launchers.push((stage(&canonical, bytes)?, canonical.as_path(), bytes, false));
+                let exec = is_unix_executable_dest(root, &canonical, false);
+                launchers.push((
+                    stage_with_mode(&canonical, bytes, exec)?,
+                    canonical.as_path(),
+                    bytes,
+                    false,
+                ));
             }
-            launchers.push((stage(current, bytes)?, current, bytes, true));
+            let exec = is_unix_executable_dest(root, current, true);
+            launchers.push((stage_with_mode(current, bytes, exec)?, current, bytes, true));
             target = Some(&canonical);
         }
 
@@ -500,7 +589,7 @@ pub(super) fn apply(
     if let Err(error) = result {
         return Err(journal.restore(error));
     }
-    Ok((package.launcher, package.vodka))
+    Ok((package.launcher.map(|(_, bytes)| bytes), package.paired))
 }
 
 #[cfg(test)]
@@ -517,8 +606,8 @@ mod tests {
                     b"new shader".to_vec(),
                 ),
             ],
-            launcher: Some(b"new launcher".to_vec()),
-            vodka: true,
+            launcher: Some(("vodka-launcher.exe".into(), b"new launcher".to_vec())),
+            paired: true,
         }
     }
 
@@ -697,7 +786,7 @@ mod tests {
                 entry
                     .file_name()
                     .to_string_lossy()
-                    .starts_with(".vodka-restore-")
+                    .starts_with(".flint-restore-")
             })
             .unwrap();
         assert!(
@@ -874,20 +963,25 @@ mod tests {
         let file = File::open(std::env::var_os("VODKA_TEST_RELEASE_ZIP").unwrap()).unwrap();
         let tag = std::env::var("VODKA_TEST_RELEASE_TAG").unwrap();
         let package = unpack(file, Some(&tag)).unwrap();
-        assert!(package.vodka && package.launcher.is_some());
+        assert!(package.paired && package.launcher.is_some());
         assert!(
             package
                 .entries
                 .iter()
-                .any(|(rel, _)| rel.starts_with("shader-replace"))
+                .any(|(rel, _)| rel.starts_with("bin/shader-replace") || rel.starts_with("shader-replace"))
         );
 
         // Exercise the actual replacement journal with release-sized files.
         // Keep the fixture hermetic: validate the launch target, never run it.
         let dir = tempfile::tempdir().unwrap();
         let root = dir.path();
-        let current = root.join("vodka-launcher.exe");
-        let core = root.join("vodka.exe");
+        let launcher_rel = package.launcher.as_ref().unwrap().0.clone();
+        let core_rel = package.entries[0].0.clone();
+        let current = root.join(&launcher_rel);
+        let core = root.join(&core_rel);
+        if let Some(parent) = core.parent() {
+            fs::create_dir_all(parent).unwrap();
+        }
         fs::write(&current, b"previous launcher").unwrap();
         fs::write(&core, b"previous runtime").unwrap();
         let config = root.join("launcher-config.json");
