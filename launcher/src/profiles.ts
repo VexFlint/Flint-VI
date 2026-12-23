@@ -102,6 +102,11 @@ function profileError(error: unknown): string {
   }
 }
 
+/** Entries of a stored profile that did not reach settings.ini after opening it. */
+function skippedSettings(stored: Values | undefined, applied: Values): string[] {
+  return Object.keys(stored ?? {}).filter(key => stored![key] !== 'default' && applied[key] !== stored![key])
+}
+
 type ProfileOperation = ProfileAction | { kind: 'export'; path: string }
 
 async function editProfile(action: ProfileOperation): Promise<void> {
@@ -134,6 +139,7 @@ async function editProfile(action: ProfileOperation): Promise<void> {
       setNotice(t('Profile exported.'))
       return
     }
+    const stored = action.kind === 'select' ? state.config.profiles[action.name]?.settings : undefined
     // Serialize profile mutations on configQueue so a concurrent theme click
     // cannot snapshot and overwrite the outgoing profile map.
     let result: [Config, Values] | undefined
@@ -151,7 +157,9 @@ async function editProfile(action: ProfileOperation): Promise<void> {
     state.settingsLoaded = true
     state.saveFlashText = ''
     clearTrimUndo(true)
-    setNotice()
+    const skipped = skippedSettings(stored, titleSettings)
+    if (skipped.length) setNotice(t('Skipped settings this version does not accept: {0}.', skipped.join(', ')), true)
+    else setNotice()
     views.renderPane()
   } catch (error) {
     setNotice(action.kind === 'export' ? t('Could not export the profile.') : profileError(error), true)

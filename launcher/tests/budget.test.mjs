@@ -171,7 +171,7 @@ const view = modules.find(file => file.fileName === 'vram-fit.ts')
 const presets = modules.find(file => file.fileName === 'graphics-presets.ts')
 const graphics = presets.statements.filter(node => !ts.isImportDeclaration(node))
 const profileHandlers = statements.filter(node => ts.isFunctionDeclaration(node) &&
-  ['profileEditBlocked', 'editProfile', 'profileError', 'isBusyProcess', 'applySetupFix', 'recommendedPreset'].includes(node.name?.text))
+  ['profileEditBlocked', 'editProfile', 'profileError', 'skippedSettings', 'isBusyProcess', 'applySetupFix', 'recommendedPreset'].includes(node.name?.text))
 const script = launcherScript([...view.statements.filter(node => !ts.isImportDeclaration(node)), ...graphics, ...profileHandlers]
   .map(node => node.getText().replace(/^export /, '')).join('\n'))
 
@@ -445,6 +445,7 @@ test('profile operations refresh fit and drop Trim Undo even for identical setti
     const app = fixture()
     app.handleFitAction('trim-fit')
     assert.match(app.renderFitHint(), /undo-fit/)
+    app.config.profiles = {}
     const next = { ...structuredClone(app.config), activeProfile: kind === 'delete' ? 'Default' : 'New' }
     const values = { ...app.values }
     const calls = []

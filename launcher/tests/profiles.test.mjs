@@ -5,7 +5,7 @@ import ts from 'typescript'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 const handlers = statements.filter(node => ts.isFunctionDeclaration(node) && [
-  'profileLabel', 'profileEditBlocked', 'profileError', 'isBusyProcess', 'editProfile', 'runProfileAction',
+  'profileLabel', 'profileEditBlocked', 'profileError', 'skippedSettings', 'isBusyProcess', 'editProfile', 'runProfileAction',
   'flushPendingWrites', 'forkDefaultProfile', 'saveConfig', 'isLaunchModified', 'flushSettingWrites',
   'reportSaveFailure',
 ].includes(node.name.text))
@@ -53,6 +53,18 @@ test('changing Default forks on launch or INI edits, leaving global settings and
   await app.editProfile({ kind: 'select', name: 'Next' })
   assert.deepEqual(app.calls, ['save_config', 'save_settings', 'edit_profile', 'clear', 'render'])
   assert.equal(app.config.activeProfile, 'Next')
+})
+
+test('opening a stored profile lists the settings this version skipped', async () => {
+  const app = fixture()
+  const settings = { panel_position: 'top-right', later_setting: 'on', gamma: 'default' }
+  app.config.profiles.Next = { launch: {}, settings }
+  app.invoke = async (command, args) => [{ ...args.config, activeProfile: 'Next' }, { panel_position: 'top-right' }]
+  await app.editProfile({ kind: 'select', name: 'Next' })
+  assert.equal(app.notice, 'Skipped settings this version does not accept: {0}.')
+  delete settings.later_setting
+  await app.editProfile({ kind: 'select', name: 'Next' })
+  assert.equal(app.notice, undefined)
 })
 
 test('a queued save failure aborts the switch and leaves the original selection and Undo intact', async () => {

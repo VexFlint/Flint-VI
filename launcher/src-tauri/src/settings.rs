@@ -10,7 +10,7 @@ use serde::Serialize;
 #[allow(dead_code)]
 #[path = "../../../crates/larp-game/src/settings.rs"]
 mod title;
-pub use title::{Page, SETTINGS};
+pub use title::{Page, SETTINGS, Setting};
 
 pub type Values = BTreeMap<String, String>;
 pub const DEFAULT: &str = "default";
@@ -56,7 +56,7 @@ pub fn definitions() -> Vec<Definition> {
             } else {
                 def.choices.iter().map(|choice| choice.text).collect()
             },
-            default_detail: def.target.layer_default(),
+            default_detail: def.layer_default(),
             advanced: def.page == Page::Untested,
             launch_only: launch_only(def),
         })

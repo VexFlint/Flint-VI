@@ -141,7 +141,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   frame_rate: {
     label: 'Frame rate limit',
-    description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load.',
+    description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load. Frame generation multiplies it: with 2×, a limit of 30 shows as 60.',
     impact: { CPU: 2 },
   },
   gamma: { label: 'Gamma', description: 'Adjusts mid-tone brightness in SDR. Higher values look darker.' },
@@ -159,6 +159,9 @@ export const settingCopy: Record<string, SettingCopy> = {
   perfOverlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
   perf_alerts: { label: 'Performance alerts' },
+  panel_position: { label: 'Performance overlay position' },
+  menu_scale: { label: 'Settings menu size' },
+  overlay_opacity: { label: 'Overlay opacity' },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
@@ -324,7 +327,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   dstorageCacheGb: {
     label: 'DirectStorage cache size',
-    description: 'Disk space for decompressed game data, which speeds up loading.',
+    description: 'Disk space for decompressed textures, which speeds up loading. Other game data can use up to 8 GB more.',
   },
   allowTearing: {
     label: 'Allow tearing',
@@ -333,7 +336,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   },
   sync_interval: {
     label: 'Sync interval',
-    description: 'With VSync on, 2 shows a new frame every second refresh. This only sets the frame rate when the limit is off.',
+    description: 'The game’s own frame divider. It only acts when the frame rate limit is off, and it does not change VSync.',
   },
   directional_shadow_quality: { label: 'Sun shadows' },
   global_illumination_quality: { label: 'Global illumination' },
