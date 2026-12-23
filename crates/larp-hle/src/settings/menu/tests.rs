@@ -395,6 +395,49 @@ fn reflection_quality_waits_for_restart_in_both_directions() {
     std::fs::remove_dir(root).unwrap();
 }
 
+/// The title's own HDR page and ours show and change the same values.
+#[test]
+fn hdr_values_agree_with_the_titles_own_page() {
+    use crate::settings::{BLOCK_SIZE, HDR_PEAK_CHOSEN_AT, apply_to, load};
+
+    if !isolated(&[]) { return }
+    let root = std::env::temp_dir().join(format!("larp-hdr-page-{}", std::process::id()));
+    std::fs::create_dir(&root).unwrap();
+    let path = root.join("settings.ini");
+    let apply = |peak: u32, black: u32, player: bool| {
+        let mut block = [0u8; BLOCK_SIZE];
+        block[0x484..0x488].copy_from_slice(&peak.to_le_bytes());
+        block[0x488..0x48c].copy_from_slice(&black.to_le_bytes());
+        // SAFETY: this test owns a complete, writable settings block.
+        unsafe { apply_to(block.as_mut_ptr(), player) };
+        let at = |i: usize| u32::from_le_bytes(block[i..i + 4].try_into().unwrap());
+        (at(0x484), at(0x488), block[HDR_PEAK_CHOSEN_AT])
+    };
+
+    // Nothing of ours: the title's values and its mark stay as they are.
+    std::fs::write(&path, "[picture]\nhdr_peak_brightness = default\n").unwrap();
+    load(path.clone());
+    assert_eq!(apply(1000, 50, false), (1000, 50, 0));
+    assert_eq!(apply(1370, 50, true), (1370, 50, 0));
+
+    // Ours goes in marked as chosen, or the page would open on its default.
+    std::fs::write(&path, "[picture]\nhdr_peak_brightness = 800\nhdr_black_level = 30\n").unwrap();
+    load(path.clone());
+    assert_eq!(apply(1000, 50, false), (800, 30, 1));
+    // The title loading its saved settings is not the player's change.
+    assert_eq!(apply(1000, 50, false), (800, 30, 1));
+    assert_eq!(apply(800, 30, true), (800, 30, 1));
+    // The page's slider: that value stays, the other option is still ours.
+    assert_eq!(apply(1370, 30, true).0, 1370);
+    assert_eq!(apply(1370, 30, true).0, 1370);
+    assert_eq!(
+        std::fs::read_to_string(&path).unwrap(),
+        "[picture]\nhdr_peak_brightness = default\nhdr_black_level = 30\n"
+    );
+    std::fs::remove_file(path).unwrap();
+    std::fs::remove_dir(root).unwrap();
+}
+
 /// Resets `key` from another choice in F10: the file says `default`, and this
 /// run gets the value the next start gives.
 fn reset_gives_the_value_of_the_next_start(key: &str, other: &str, expected: f64) {
