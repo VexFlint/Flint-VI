@@ -13,10 +13,11 @@
 //! it had compiled (two runs compiled the same 2,500 one after
 //! the other).
 //!
-//! - An entry is `blobs/<first two hex digits>/<the rest>` beside the
-//!   library's file: a header of ours (a tag, the blob's length and a hash
-//!   of it), then the host's blob. A file that is short, of another tag or
-//!   whose hash does not match is counted as damaged and taken as absent.
+//! - An entry is `<folder>/<first two hex digits>/<the rest>` beside the
+//!   library's file, the folder being the host's own ([`host_key`]): a
+//!   header of ours (a tag, the blob's length and a hash of it), then the
+//!   host's blob. A file that is short, of another tag or whose hash does
+//!   not match is counted as damaged and taken as absent.
 //! - Entries are written by sharded workers (at the compiling workers'
 //!   priority while the title is held for its pipelines, below normal in
 //!   play), to a temporary name and renamed when complete: a
@@ -34,8 +35,9 @@
 //!   (`E_INVALIDARG`): vkd3d-proton's `d3d12_cached_pipeline_state_validate`.
 //!   The pipeline is then created without it, the code counted, and the
 //!   entry replaced.
-//!   Under vkd3d-proton each such host has a folder of its own
-//!   ([`vkd3d_host`]), so only a blob it finds damaged is refused there.
+//!   Each such host has a folder of its own ([`host_key`]), so a blob
+//!   counted as on disk is one this host made. The folders of hosts not
+//!   used lately are deleted after the startup ([`trim_folders`]).
 //! - Under vkd3d-proton a pipeline made without a library has a
 //!   `VkPipelineCache` of its own, and its blob holds that cache's data and
 //!   the pipeline's SPIR-V, while vkd3d-proton keeps no cache of its own
@@ -55,9 +57,14 @@ use std::sync::{Arc, Condvar, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
+use windows::Win32::Graphics::Dxgi::{
+    CreateDXGIFactory2, DXGI_ADAPTER_DESC1, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIDevice, IDXGIFactory4,
+};
+use windows::core::Interface;
 
-/// The cache's folder for pipelines: the entries in `blobs/` under it, the
-/// lists of the title's creations (`super::created`) beside them.
+/// The cache's folder for pipelines: the entries in a folder under it
+/// ([`entries`]), the lists of the title's creations (`super::created`)
+/// beside them.
 static DIR: OnceLock<PathBuf> = OnceLock::new();
 
 /// Keeps compiled pipelines and the lists of the title's creations in
@@ -73,8 +80,8 @@ pub(crate) fn dir() -> Option<&'static PathBuf> {
 
 /// The entries' folder: one of its own with the GPU capture library in
 /// the process, which the host takes no other run's pipelines with
-/// (`crate::pix`), and under vkd3d-proton one for each host the blobs are
-/// made for ([`vkd3d_host`]).
+/// (`crate::pix`), else one for each host the blobs are made for
+/// ([`host_key`]), and `blobs` if the host does not say what it is.
 fn entries() -> Option<&'static Path> {
     static ENTRIES: OnceLock<PathBuf> = OnceLock::new();
     let dir = DIR.get()?;
@@ -83,7 +90,7 @@ fn entries() -> Option<&'static Path> {
             .get_or_init(|| {
                 if crate::pix::capturing() {
                     dir.join("blobs-pix")
-                } else if let Some(host) = vkd3d_host() {
+                } else if let Some(host) = host_key() {
                     dir.join(format!("blobs-{host}"))
                 } else {
                     dir.join("blobs")
@@ -93,14 +100,14 @@ fn entries() -> Option<&'static Path> {
     )
 }
 
-/// Under vkd3d-proton, what it takes a cached blob by, as 16 hex digits:
+/// What the host takes a cached blob by, as 16 hex digits. On Windows the
+/// adapter and its driver's version ([`native_host`]). Under vkd3d-proton
 /// a hash of the blob header's version, vendor and device, its build, its
 /// shader interface key and the driver's cache UUID
 /// (`struct vkd3d_pipeline_blob`, `d3d12_cached_pipeline_state_validate`:
 /// a blob that differs in one of them is refused), read from the blob of
-/// a pipeline of our own (`crate::indirect::own_pipeline`). `None` on
-/// Windows, where a blob's layout is the driver's own, and if that
-/// pipeline or its blob is not to be had.
+/// a pipeline of our own (`crate::indirect::own_pipeline`). `None` if what
+/// it is read from is not to be had.
 ///
 /// The entries of each such host are in a folder of their own, so a run
 /// of one neither is refused the other's nor writes its own over them:
@@ -110,11 +117,11 @@ fn entries() -> Option<&'static Path> {
 /// 818 compute pipelines of one run were refused the blobs an earlier run
 /// of another interface key had written under their names, and compiled
 /// for 5 s each at the load.
-fn vkd3d_host() -> Option<&'static str> {
+fn host_key() -> Option<&'static str> {
     static HOST: OnceLock<Option<String>> = OnceLock::new();
     HOST.get_or_init(|| {
         if !crate::host::on_wine() {
-            return None;
+            return native_host();
         }
         let Some(pso) = crate::indirect::own_pipeline() else {
             tracing::warn!("pipeline blobs: no pipeline of ours to read the host from, the entries are in `blobs`");
@@ -133,10 +140,8 @@ fn vkd3d_host() -> Option<&'static str> {
             tracing::warn!("pipeline blobs: no cached blob of our own pipeline to read the host from, the entries are in `blobs`");
             return None;
         };
-        // FNV-1a, 64 bits.
-        let hash = header.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
         let word = |at: usize| u64::from_le_bytes(header[at..at + 8].try_into().unwrap_or_default());
-        let host = format!("{hash:016x}");
+        let host = folder_key(&header);
         tracing::info!(
             folder = %format!("blobs-{host}"),
             build = %format!("{:x}", word(12)),
@@ -147,6 +152,48 @@ fn vkd3d_host() -> Option<&'static str> {
         Some(host)
     })
     .as_deref()
+}
+
+/// 64-bit FNV-1a of `parts`, as 16 hex digits.
+fn folder_key(parts: &[u8]) -> String {
+    let hash = parts.iter().fold(0xcbf2_9ce4_8422_2325_u64, |h, &b| (h ^ u64::from(b)).wrapping_mul(0x0100_0000_01b3));
+    format!("{hash:016x}")
+}
+
+/// On Windows a blob is the driver's own and is refused by another adapter
+/// or driver version, which its file's name does not tell. `None` if the
+/// version is not to be had: the entries are then in `blobs`, and one that
+/// is refused is replaced when it is loaded.
+fn native_host() -> Option<String> {
+    let device = &crate::host::host()?.device;
+    // SAFETY: plain queries on live objects.
+    let read = unsafe {
+        CreateDXGIFactory2::<IDXGIFactory4>(DXGI_CREATE_FACTORY_FLAGS(0))
+            .and_then(|f| f.EnumAdapterByLuid::<IDXGIAdapter1>(device.GetAdapterLuid()))
+            .and_then(|a| Ok((a.GetDesc1()?, a.CheckInterfaceSupport(&IDXGIDevice::IID)?)))
+    };
+    let host = match &read {
+        Ok((desc, umd)) => native_key(desc, *umd),
+        Err(_) => None,
+    };
+    match &host {
+        Some(host) => tracing::info!(
+            folder = %format!("blobs-{host}"),
+            "pipeline blobs: this host's entries (the adapter and its driver's version)"
+        ),
+        None => tracing::warn!(
+            error = ?read.err(),
+            "pipeline blobs: the driver's version is not to be had, the entries are in `blobs`"
+        ),
+    }
+    host
+}
+
+/// The adapter and its driver's version as a folder's key; `None` for the
+/// version 0, which tells no driver from another.
+fn native_key(desc: &DXGI_ADAPTER_DESC1, umd: i64) -> Option<String> {
+    let adapter = [desc.VendorId, desc.DeviceId, desc.SubSysId, desc.Revision].map(u32::to_le_bytes);
+    (umd != 0).then(|| folder_key(&[adapter.as_flattened(), &umd.to_le_bytes()].concat()))
 }
 
 /// Appends the title's creations the list on disk lacks
@@ -166,6 +213,105 @@ pub(crate) fn save_created() {
         Some(Err(e)) => tracing::warn!(error = %e, "pipeline warm manifest: not saved"),
         None => {}
     }
+}
+
+/// Host folders kept beside the current one, for a return to an earlier
+/// driver or `VKD3D_CONFIG`; each can hold several GB.
+const KEEP_FOLDERS: usize = 2;
+/// The file in a host's folder rewritten by each run that uses it, once its
+/// startup is over.
+const LAST_USED: &str = "last-used";
+/// After the name of a folder being deleted, so one a run left half
+/// deleted is neither loaded from nor counted as used. Not a suffix a
+/// player's own copy of a folder would have (`blobs.old`).
+const DOOMED: &str = ".larp-deleting";
+
+/// Whether `name` is a host's folder as [`entries`] names them; never
+/// `blobs-pix`.
+fn is_host_folder(name: &str) -> bool {
+    name == "blobs"
+        || name
+            .strip_prefix("blobs-")
+            .is_some_and(|key| key.len() == 16 && key.bytes().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')))
+}
+
+/// A folder itself, not a link or junction to one. Asked of the listing:
+/// under Wine `symlink_metadata` takes a link of the Linux side for the
+/// folder it leads to.
+fn is_plain_dir(entry: &std::fs::DirEntry) -> bool {
+    entry.file_type().is_ok_and(|kind| kind.is_dir())
+}
+
+/// When a host's folder was last used: the newest time of it and of what is
+/// directly in it, which without a [`LAST_USED`] is the last entry written.
+fn last_used(folder: &Path) -> Option<std::time::SystemTime> {
+    let inside = std::fs::read_dir(folder).ok()?.flatten().filter_map(|e| e.metadata().ok()?.modified().ok());
+    inside.chain(std::fs::symlink_metadata(folder).ok()?.modified().ok()).max()
+}
+
+/// Marks `current` as used, then deletes the other hosts' folders beside it
+/// but the [`KEEP_FOLDERS`] last used. Best effort: a folder that another
+/// process has open is not renamed on Windows, and is kept.
+fn trim_folders(current: &Path) {
+    let (Some(dir), Some(own)) = (current.parent(), current.file_name().and_then(|n| n.to_str())) else { return };
+    if !is_host_folder(own) {
+        return;
+    }
+    // Not marked on a full disk, which is when the room is needed most.
+    let _ = std::fs::create_dir_all(current)
+        .and_then(|()| std::fs::write(current.join(LAST_USED), std::process::id().to_string()));
+    let Ok(folders) = std::fs::read_dir(dir) else { return };
+    let (mut others, mut doomed) = (Vec::new(), Vec::new());
+    for folder in folders.flatten() {
+        let (name, path) = (folder.file_name(), folder.path());
+        let Some(name) = name.to_str().filter(|_| is_plain_dir(&folder)) else { continue };
+        if name.strip_suffix(DOOMED).is_some_and(is_host_folder) {
+            doomed.push(path);
+        } else if name != own
+            && is_host_folder(name)
+            && let Some(used) = last_used(&path)
+        {
+            others.push((used, path));
+        }
+    }
+    others.sort_unstable();
+    others.reverse();
+    for (used, path) in others.into_iter().skip(KEEP_FOLDERS) {
+        let mut to = path.clone().into_os_string();
+        to.push(DOOMED);
+        // Another process may have begun to use it since.
+        if last_used(&path) == Some(used) && std::fs::rename(&path, &to).is_ok() {
+            doomed.push(to.into());
+        }
+    }
+    for folder in doomed {
+        match remove_folder(&folder) {
+            Ok(()) => tracing::info!(folder = %folder.display(), "pipeline blobs: an unused host's entries are deleted"),
+            Err(e) => tracing::debug!(error = %e, folder = %folder.display(), "pipeline blobs: a folder is not deleted"),
+        }
+    }
+}
+
+/// Deletes a host's folder by what this module and `super::manifest` write
+/// in it. Anything else in it is left, and the folder with it.
+fn remove_folder(folder: &Path) -> std::io::Result<()> {
+    for entry in std::fs::read_dir(folder)?.flatten() {
+        let (name, path) = (entry.file_name(), entry.path());
+        let Some(name) = name.to_str() else { continue };
+        if name == LAST_USED || name.starts_with("warm-manifest-v") {
+            let _ = std::fs::remove_file(path);
+        } else if parse_hex::<1>(name).is_some() && is_plain_dir(&entry) {
+            for file in std::fs::read_dir(&path).into_iter().flatten().flatten() {
+                // An entry, or what a killed run left of one (`<entry>.<process>.<n>.tmp`).
+                let name = file.file_name();
+                if name.to_str().and_then(|n| parse_hex::<15>(n.split('.').next()?)).is_some() {
+                    let _ = std::fs::remove_file(file.path());
+                }
+            }
+            let _ = std::fs::remove_dir(path);
+        }
+    }
+    std::fs::remove_dir(folder)
 }
 
 /// The option of vkd3d-proton's `VKD3D_CONFIG` that has it keep compiled
@@ -1273,6 +1419,17 @@ pub(super) fn startup_drained() {
         request_save();
     }
     report_cache_reuse("startup");
+    // On a thread of its own: gigabytes to delete must hold up neither the
+    // progress thread nor a writer.
+    static TRIM: std::sync::Once = std::sync::Once::new();
+    TRIM.call_once(|| {
+        let _ = std::thread::Builder::new().name("larp-pipeline-blobs-trim".into()).spawn(|| {
+            super::make::sync_worker_priority(false, &mut None);
+            if let Some(dir) = entries() {
+                trim_folders(dir);
+            }
+        });
+    });
 }
 
 fn request_save() {
@@ -1496,6 +1653,153 @@ mod tests {
         std::fs::remove_dir(path.parent().unwrap())?;
         std::fs::remove_dir(other_path.parent().unwrap())?;
         std::fs::remove_dir(root)
+    }
+
+    #[test]
+    fn a_native_folder_is_one_adapters_and_one_drivers() {
+        let desc = DXGI_ADAPTER_DESC1 { VendorId: 1, DeviceId: 2, SubSysId: 3, Revision: 4, ..Default::default() };
+        let umd = (32 << 48) | (16 << 16) | 1692;
+        let base = native_key(&desc, umd).unwrap();
+        assert!(is_host_folder(&format!("blobs-{base}")));
+        assert_eq!(native_key(&desc, umd).as_ref(), Some(&base), "the same at every start");
+        let mut seen = HashSet::from([base]);
+        for other in [
+            native_key(&desc, umd + 1),
+            native_key(&DXGI_ADAPTER_DESC1 { VendorId: 9, ..desc }, umd),
+            native_key(&DXGI_ADAPTER_DESC1 { DeviceId: 9, ..desc }, umd),
+            native_key(&DXGI_ADAPTER_DESC1 { SubSysId: 9, ..desc }, umd),
+            native_key(&DXGI_ADAPTER_DESC1 { Revision: 9, ..desc }, umd),
+        ] {
+            assert!(seen.insert(other.unwrap()));
+        }
+        // No version, no key: the entries stay in `blobs`.
+        assert_eq!(native_key(&desc, 0), None);
+    }
+
+    fn trim_fixture(label: &str) -> PathBuf {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("larp-blob-trim-{label}-{}-{nonce}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        root
+    }
+
+    /// A folder with one entry, what a killed run left of another and a
+    /// manifest, last used `age` hours ago.
+    fn used_folder(root: &Path, name: &str, age: u64) -> PathBuf {
+        let folder = root.join(name);
+        let bucket = folder.join("0a");
+        std::fs::create_dir_all(&bucket).unwrap();
+        let entry = bucket.join("0".repeat(30));
+        std::fs::write(&entry, b"entry").unwrap();
+        std::fs::write(entry.with_extension("12.3.tmp"), b"part").unwrap();
+        std::fs::write(folder.join("warm-manifest-v2-00.bin"), b"manifest").unwrap();
+        std::fs::write(folder.join(LAST_USED), b"1").unwrap();
+        set_age(&folder, age);
+        folder
+    }
+
+    fn set_age(folder: &Path, age: u64) {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_BACKUP_SEMANTICS;
+        let time = std::time::SystemTime::now() - Duration::from_secs(age * 3600);
+        let inside = std::fs::read_dir(folder).unwrap().map(|e| e.unwrap().path());
+        for path in inside.collect::<Vec<_>>().into_iter().chain([folder.to_owned()]) {
+            let mut open = std::fs::OpenOptions::new();
+            let file = open.write(true).custom_flags(FILE_FLAG_BACKUP_SEMANTICS).open(path).unwrap();
+            file.set_modified(time).unwrap();
+        }
+    }
+
+    #[test]
+    fn trimming_keeps_the_current_and_the_last_used_host_folders() {
+        let root = trim_fixture("hosts");
+        // The current one is the oldest: what a return to an old driver finds.
+        let current = used_folder(&root, "blobs-0000000000000001", 90);
+        let recent = used_folder(&root, "blobs-0000000000000002", 1);
+        let next = used_folder(&root, "blobs", 2);
+        let old = used_folder(&root, "blobs-0000000000000003", 3);
+        let older = used_folder(&root, "blobs-00000000000000ff", 4);
+        let half_deleted = used_folder(&root, "blobs-0000000000000004.larp-deleting", 0);
+        let not_ours = [
+            "blobs-pix", "blobs-00000000000000FF0", "blobs-000000000000000g", "blobs-0000000000000A05", "blobs-1",
+            "blobs-0000000000000005.bak", "blobs.old", "blobs-0000000000000007.old", "blobs2", "other",
+        ]
+        .map(|name| used_folder(&root, name, 99));
+        let file = root.join("blobs-0000000000000006");
+        std::fs::write(&file, b"a file").unwrap();
+
+        trim_folders(&current);
+        for kept in [&current, &recent, &next, &file].into_iter().chain(&not_ours) {
+            assert!(kept.exists(), "{}", kept.display());
+        }
+        assert!(current.join("0a").join("0".repeat(30)).is_file());
+        for gone in [&old, &older, &half_deleted] {
+            assert!(!gone.exists(), "{}", gone.display());
+            assert!(!gone.with_extension("larp-deleting").exists(), "{}", gone.display());
+        }
+        // The current one now counts as the last used.
+        assert!(last_used(&current) > last_used(&recent));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trimming_leaves_other_files_and_does_nothing_for_a_capture() {
+        let root = trim_fixture("others");
+        let folders: Vec<_> = (1..=4).map(|i| used_folder(&root, &format!("blobs-{i:016x}"), i)).collect();
+        let capture = used_folder(&root, "blobs-pix", 0);
+        trim_folders(&capture);
+        assert!(folders.iter().all(|f| f.exists()));
+
+        let note = folders[3].join("note.txt");
+        std::fs::write(&note, b"the user's").unwrap();
+        set_age(&folders[3], 9);
+        trim_folders(&folders[0]);
+        let doomed = root.join(format!("blobs-{:016x}.larp-deleting", 4));
+        assert_eq!(std::fs::read(doomed.join("note.txt")).unwrap(), b"the user's");
+        assert!(!doomed.join("0a").exists());
+        assert!(folders[..3].iter().all(|f| f.join("0a").exists()));
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trimming_goes_on_where_the_current_folder_cannot_be_marked() {
+        let root = trim_fixture("unmarked");
+        let folders: Vec<_> = (1..=4).map(|i| used_folder(&root, &format!("blobs-{i:016x}"), i)).collect();
+        // The mark's write fails, as on a full disk.
+        std::fs::remove_file(folders[3].join(LAST_USED)).unwrap();
+        std::fs::create_dir(folders[3].join(LAST_USED)).unwrap();
+        trim_folders(&folders[3]);
+        assert_eq!(folders.iter().map(|f| f.exists()).collect::<Vec<_>>(), [true, true, false, true]);
+        assert!(folders[3].join("0a").join("0".repeat(30)).is_file());
+        std::fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn trimming_never_follows_a_link() {
+        let root = trim_fixture("links");
+        let target = used_folder(&root, "target", 99);
+        let current = used_folder(&root, "blobs-0000000000000001", 0);
+        let kept = [2, 3].map(|i| used_folder(&root, &format!("blobs-{i:016x}"), 1));
+        let doomed = used_folder(&root, "blobs-0000000000000004.larp-deleting", 1);
+        // Needs a right or the developer mode, so not every machine can.
+        let linked = ["blobs-0000000000000005", "blobs-0000000000000006.larp-deleting", "blobs-0000000000000004.larp-deleting/0b"]
+            .map(|link| {
+                let leads_to = if link.ends_with("0b") { target.join("0a") } else { target.clone() };
+                std::os::windows::fs::symlink_dir(leads_to, root.join(link))
+            });
+        if linked.iter().any(|l| l.is_err()) {
+            eprintln!("no links here, only the plain folders are checked: {linked:?}");
+        }
+        trim_folders(&current);
+        for file in ["0a/000000000000000000000000000000", "warm-manifest-v2-00.bin", LAST_USED] {
+            assert!(target.join(file).is_file(), "{file}");
+        }
+        assert!(kept.iter().all(|f| f.exists()));
+        assert!(!doomed.join("0a").exists());
+        if linked.iter().all(|l| l.is_ok()) {
+            assert!(std::fs::read_link(root.join("blobs-0000000000000005")).is_ok());
+        }
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

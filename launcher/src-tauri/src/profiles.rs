@@ -333,6 +333,11 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
         }
     };
     config.profiles.remove("Default");
+    // F10 can change settings.ini while Default is active. Name those settings
+    // before another profile replaces them. Create keeps them in the new one.
+    if matches!(action, Action::Import(_) | Action::Select(_)) {
+        config.migrate_profiles();
+    }
     let selected = match action {
         Action::Import(path) => {
             let imported = read_profile(&path)?;
@@ -434,7 +439,7 @@ pub(crate) fn edit(base: &Path, mut config: Config, action: Action) -> Result<(C
     Ok((config, values))
 }
 
-pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
+pub(crate) fn export(mut config: Config, path: &Path) -> Result<()> {
     ensure!(
         path.is_absolute()
             && path
@@ -448,6 +453,8 @@ pub(crate) fn export(config: Config, path: &Path) -> Result<()> {
             .is_some_and(|name| name.eq_ignore_ascii_case("launcher-config.json")),
         "Choose a different name from launcher-config.json."
     );
+    // Export settings changed in game under Default, not the factory defaults.
+    config.migrate_profiles();
     let profile = if config.active_profile == "Default" {
         SettingsProfile::default()
     } else {
@@ -569,6 +576,45 @@ mod tests {
         assert!(values.is_empty());
         assert!(config.profiles["Copy"].launch.vsync);
         assert!(!config.profiles.contains_key("Default"));
+    }
+
+    #[test]
+    fn settings_changed_in_game_under_default_survive_a_switch_import_and_export() {
+        let root = tempfile::tempdir().unwrap();
+        let base = root.path();
+        let mut config = Config::default();
+        config.paths.data_dir = base.join("data");
+        config.profiles.insert("Other".into(), SettingsProfile::default());
+        config.profiles.insert("Profile 1".into(), SettingsProfile::default());
+        let path = settings::path(&config.paths.data_dir);
+        settings::atomic_write(&path, b"[picture]\nframe_rate = 60\n").unwrap();
+
+        let exported = base.join("Exported.json");
+        export(config.clone(), &exported).unwrap();
+        let file: Value = serde_json::from_slice(&fs::read(&exported).unwrap()).unwrap();
+        assert_eq!(file["name"], "Profile 2");
+        assert_eq!(file["settings"]["frame_rate"], "60");
+
+        // The import takes the name the kept settings would otherwise get.
+        let shared = base.join("Shared.json");
+        fs::write(&shared, r#"{"name":"Profile 2","launch":{},"settings":{}}"#).unwrap();
+        for (action, active) in [
+            (Action::Select("Other".into()), "Other"),
+            (Action::Import(shared), "Profile 2 (2)"),
+        ] {
+            settings::atomic_write(&path, b"[picture]\nframe_rate = 60\n").unwrap();
+            let (switched, values) = edit(base, config.clone(), action).unwrap();
+            assert_eq!(switched.active_profile, active);
+            assert!(values.is_empty());
+            assert_eq!(switched.profiles["Profile 2"].settings["frame_rate"], "60");
+            let (_, values) = edit(base, switched, Action::Select("Profile 2".into())).unwrap();
+            assert_eq!(values["frame_rate"], "60");
+        }
+
+        // An untouched Default does not leave a profile behind.
+        fs::remove_file(&path).unwrap();
+        let (switched, _) = edit(base, config, Action::Select("Other".into())).unwrap();
+        assert!(!switched.profiles.contains_key("Profile 2"));
     }
 
     #[test]

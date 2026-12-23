@@ -181,6 +181,9 @@ fn pipeline_keys() {
         "f99588b336a0e6b8f8b66db2048ef456994e962af844fb600fd60c07dd059fa1",
     );
     // Identical keys still miss if the host bucket or payload format moves.
+    // Moved on purpose for native Windows, from `blobs` to a folder for each
+    // adapter and driver: those caches are made once more. The folder under
+    // vkd3d-proton and the payload are as they were.
     pin(
         "pipeline blob directory and payload",
         [
@@ -191,7 +194,7 @@ fn pipeline_keys() {
             ),
             section(BLOBS, "const TAG:", "fn hex_pair("),
         ],
-        "5fd62137430a8b0d9804e5d61106493350da9db0e39b9e329d18a59fd6d8c074",
+        "4939276ad000c32e0dabcb63442acfd124f424cced3fce74183758bac60230df",
     );
 }
 

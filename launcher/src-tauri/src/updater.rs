@@ -744,20 +744,6 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     Ok(names)
 }
 
-// As in install::Journal, restoring must not clobber a file that arrived
-// during restart. Use a rename on Windows, including on non-NTFS volumes.
-fn restore_shader(saved: &Path, dest: &Path) -> Result<()> {
-    #[cfg(windows)]
-    {
-        use windows::{Win32::Storage::FileSystem::MoveFileW, core::HSTRING};
-        // SAFETY: both nul-terminated path strings live until the call returns.
-        unsafe { MoveFileW(&HSTRING::from(saved.as_os_str()), &HSTRING::from(dest.as_os_str())) }?;
-    }
-    #[cfg(not(windows))]
-    fs::hard_link(saved, dest)?;
-    Ok(())
-}
-
 // The installation journal has already retired known release files. Move
 // remaining pack-shaped files from other versions/forks out of the search
 // path, including a no-longer-shipped -Od variant. Keep unknown user files
@@ -825,7 +811,7 @@ fn restart_with_clean_pack(
         for rel in moved.into_iter().rev() {
             let saved = backup.path().join(rel);
             // Never overwrite an intervening file during recovery.
-            if restore_shader(&saved, &dir.join(rel)).is_err() {
+            if install::move_to_vacant(&saved, &dir.join(rel)).is_err() {
                 failed = true;
             }
         }

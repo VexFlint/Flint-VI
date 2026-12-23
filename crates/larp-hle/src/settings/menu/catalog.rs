@@ -186,10 +186,10 @@ options! {
             .when(|v| v("upscaler") > 0.0),
         "upscaler_sharpening" => row("Sharpness",
             "Raise it for crisper detail. Too high adds bright halos around edges.")
-            .slider().when(|v| v("upscaler") > 0.0),
+            .slider().when(|v| sharpened(v)),
         "upscaler_sharpener" => row("Sharpening filter",
             "RCAS and NIS work with DLSS and FSR. CAS needs DLSS.")
-            .when(|v| v("upscaler") > 0.0 && v("upscaler_sharpening") > 0.0),
+            .when(|v| sharpened(v) && v("upscaler_sharpening") > 0.0),
         "ray_reconstruction" => row("Ray Reconstruction",
             "Uses DLSS to clean up noise in ray-traced reflections and shadows. Uses more VRAM. Hidden with FSR or \
              XeSS upscaling, because it only works with DLSS.")
@@ -562,6 +562,12 @@ fn frame_warp_allowed(value: &dyn Fn(&str) -> f64) -> bool {
     value("frame_generation") == 0.0 || value("frame_generator") < 2.0
 }
 
+/// DLSS and FSR have a sharpening pass; XeSS has none.
+fn sharpened(value: &dyn Fn(&str) -> f64) -> bool {
+    let upscaler = value("upscaler");
+    upscaler > 0.0 && upscaler != 3.0
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -667,6 +673,7 @@ mod tests {
                 assert_eq!(shown, (value > 0.0) == shown_when_on, "{key} with {parent} = {value}");
             }
         }
+        assert!(!relevant("upscaler_sharpening", &|_| 3.0), "XeSS has no sharpening pass");
         for upscaler in [0.0, 1.0, 2.0, 3.0] {
             for strength in [0.0, 0.1] {
                 let shown = relevant("upscaler_sharpener", &|key| match key {
@@ -674,7 +681,7 @@ mod tests {
                     "upscaler_sharpening" => strength,
                     _ => panic!("unexpected dependency {key}"),
                 });
-                assert_eq!(shown, upscaler > 0.0 && strength > 0.0);
+                assert_eq!(shown, upscaler > 0.0 && upscaler < 3.0 && strength > 0.0);
             }
         }
     }

@@ -43,6 +43,30 @@ test('native shader warnings keep the affected paths and point to the localized 
   await setLanguage('en', null)
 })
 
+test('unreadable settings and a skipped settings.ini are explained in every language', async () => {
+  const load = 'Reading C:/Flint/launcher-config.json: trailing comma at line 3 column 1'
+  const copy = 'C:/Flint/launcher-config.json.unreadable-2'
+  const kept = 'Flint started with the default settings. The original file was kept as ' + copy + '.'
+  const unsaved = 'Changes cannot be saved because the settings file could not be read or copied. Close other programs that use it, then restart Flint.'
+  const saved = 'Your previous Flint saves were kept in D:/saves-backup-1.'
+  const skipped = ' settings.ini could not be copied (Copying settings.ini: denied (os error 5)).'
+  for (const lang of languages) {
+    await setLanguage(lang, null)
+    // main.ts adds the config path on the last line of the startup notice.
+    const [error, reason, path] = backendText([load, kept, 'C:/Flint/launcher-config.json'].join('\n')).split('\n')
+    assert.equal(error, load, lang)
+    assert.ok(reason.includes(copy) && !reason.includes('The original file'), lang)
+    assert.equal(path, 'C:/Flint/launcher-config.json', lang)
+    assert.equal(backendText(load + '\n' + unsaved + '\nC:/x'), load + '\n' + t(unsaved) + '\nC:/x', lang)
+    assert.notEqual(t(unsaved), unsaved, lang)
+    const imported = backendText('Imported 3 save files.' + skipped + ' ' + saved)
+    assert.ok(imported.includes('Copying settings.ini: denied (os error 5)'), lang)
+    assert.ok(imported.includes('D:/saves-backup-1'), lang)
+    assert.doesNotMatch(imported, /could not be copied|Your previous|Imported/, lang)
+  }
+  await setLanguage('en', null)
+})
+
 test('Windows display language, regional aliases and manual overrides', async () => {
   for (const [tag, expected] of [
     ['ar-SA', 'ar'], ['es_MX', 'es'], ['pt-PT', 'pt-BR'], ['zh-SG', 'zh-CN'],
@@ -104,6 +128,7 @@ test('FSR offers NIS on Radeon and RTX without changing the saved DLSS filter', 
     for (const up of ['fsr', 'default', 'off', 'xess']) {
       values.upscaler = up
       assert.equal(context.getFieldDimState(key).disabled, ['off', 'xess'].includes(up))
+      assert.equal(!!context.getFieldDimState('upscaler_sharpening')?.disabled, ['off', 'xess'].includes(up))
       const render = value => context.renderSegmentedHtml('setting', key, value, segmentedTitleControls[key])
       assert.match(render('nis'), /data-seg-value="nis"\s+aria-checked="true"/)
       if (up === 'fsr' || !nvidia) {

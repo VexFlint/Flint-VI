@@ -41,6 +41,15 @@ larp_to_wine_path() {
   printf 'Z:%s\n' "${abs//\//\\}"
 }
 
+# One argument as a line of a .cmd file needs it: quoted, so that & ^ | < > are
+# plain characters, with % doubled (quotes do not stop its expansion) and
+# trailing backslashes doubled (one before the closing quote would escape it).
+larp_cmd_quote() {
+  local arg="${1//%/%%}" slashes
+  slashes="${arg##*[!\\]}"
+  printf '"%s%s"\n' "$arg" "$slashes"
+}
+
 # An existing directory behind an absolute Wine drive path, for the archive mount.
 larp_wine_dir_on_host() {
   local path="$1" prefix="$2" drive devices root tail

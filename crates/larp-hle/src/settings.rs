@@ -658,6 +658,15 @@ fn apply_light_defaults(opts: &mut [Opt]) -> Vec<String> {
     apply_defaults(opts, LIGHT_DEFAULTS)
 }
 
+/// What `default` stands for in this run where one of the tables above has
+/// the option; `None`, the title's own (or the layer's), for the others.
+fn soft_default(def: &Setting) -> Pick {
+    let light = larp_core::switch::on("LARP_LIGHT_MODE");
+    let table = if light { LIGHT_DEFAULTS } else { NORMAL_DEFAULTS };
+    let &(_, value) = table.iter().find(|(key, _)| *key == def.key)?;
+    parse(def, value)?
+}
+
 fn apply_defaults(opts: &mut [Opt], table: &[(&str, &str)]) -> Vec<String> {
     let mut applied = Vec::new();
     for &(key, value) in table {
@@ -2258,6 +2267,22 @@ mod tests {
         assert_eq!(file.text(), "\u{feff}[picture]\r\na = 1\r\nb = 2\r\n");
         assert_eq!(file::File::parse("\u{feff}; comment\n").strays().count(), 0);
         assert_eq!(file::File::parse("plain = text\n").text(), "plain = text\n");
+    }
+
+    #[test]
+    fn a_changed_value_keeps_the_comment_behind_it() {
+        use larp_game::settings::Page;
+        for (line, changed) in [
+            ("hdr = on  ; my note # more", "hdr = off  ; my note # more"),
+            ("hdr=on#tight", "hdr = off#tight"),
+            ("hdr = ; none yet", "hdr = off ; none yet"),
+            ("hdr = on  ", "hdr = off"),
+        ] {
+            let mut file = file::File::parse(&format!("[picture]\n{line}\n"));
+            file.set("hdr", "off", Page::Picture);
+            assert_eq!(file.text(), format!("[picture]\n{changed}\n"));
+            assert_eq!(file.entries().next().unwrap().value, "off");
+        }
     }
 
     #[test]

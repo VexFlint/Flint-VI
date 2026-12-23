@@ -97,6 +97,8 @@ function formatTimestamp(): string {
 function compactGpuName(gpu: string | null | undefined): string {
   if (!gpu) return state.hardwarePending ? t('Detecting…') : t('No GPU reported')
   return gpu
+    // Linux names each card by its DRM node.
+    .replace(/\bcard\d+\s+/g, '')
     .replace(/\bNVIDIA\s+GeForce\s+/i, '')
     .replace(/\bAMD\s+Radeon\s+/i, 'Radeon ')
     .replace(/\bIntel\(R\)\s+/i, 'Intel ')
@@ -343,6 +345,10 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   if (key === 'upscaler_mode' || key === 'upscaler_sharpening') {
     if (up === 'off') return { disabled: true, offHint: t('Choose DLSS, FSR or XeSS to adjust this.') }
+    // XeSS has no sharpening pass.
+    if (up === 'xess' && key === 'upscaler_sharpening') {
+      return { disabled: true, offHint: t('Only when Upscaler is set to DLSS, FSR or Auto.') }
+    }
   }
   // INT8 can supply DLSS frame generation independently of the upscaler.
   if (key === 'dlssInt8' && frameGenProvider(state.hardware?.arch, true, fg, gen) === 'int8') return { disabled: false }

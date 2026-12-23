@@ -1,4 +1,7 @@
 //! uw-options.ini: created once next to the dll, never overwritten. Empty or missing entries mean "off".
+use std::io::ErrorKind;
+use std::path::Path;
+
 use crate::sys::dll_dir;
 
 const INI_NAME: &str = "uw-options.ini";
@@ -180,11 +183,27 @@ fn number(text: &str, key: &str, lo: f64, hi: f64) -> Option<f64> {
     }
 }
 
-pub fn options() -> Options {
-    let path = dll_dir().join(INI_NAME);
-    let mut text = std::fs::read_to_string(&path).ok();
+/// The file's text; `None` only where there is no file. UTF-16 without a mark reads as UTF-8 with NUL bytes.
+fn read(path: &Path) -> std::io::Result<Option<String>> {
+    match std::fs::read_to_string(path) {
+        Ok(text) if text.contains('\0') => Err(std::io::Error::new(ErrorKind::InvalidData, "NUL bytes (expected UTF-8)")),
+        Ok(text) => Ok(Some(text)),
+        Err(e) if e.kind() == ErrorKind::NotFound => Ok(None),
+        Err(e) => Err(e),
+    }
+}
+
+/// The options file's text, created or topped up first. A file that is there but cannot be read is left alone.
+fn ini_text(path: &Path) -> String {
+    let mut text = match read(path) {
+        Ok(text) => text,
+        Err(e) => {
+            eprintln!("uw: cannot read {}: {e}; left as it is, using the defaults", path.display());
+            return missing(None);
+        }
+    };
     if let Some(migrated) = text.as_deref().and_then(migrate_disable_fsr) {
-        match std::fs::write(&path, &migrated) {
+        match std::fs::write(path, &migrated) {
             Ok(()) => eprintln!("uw: migrated disable_fsr to disable_upscaling in {}", path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
@@ -192,13 +211,17 @@ pub fn options() -> Options {
     }
     if !missing(text.as_deref()).is_empty() {
         let out = match &text { None => missing(None), Some(t) => top_up(t) };
-        match std::fs::write(&path, &out) {
+        match std::fs::write(path, &out) {
             Ok(()) => eprintln!("uw: {} {}", if text.is_none() { "created" } else { "added missing options to" }, path.display()),
             Err(e) => eprintln!("uw: cannot write {}: {e}", path.display()),
         }
         text = Some(out);
     }
-    let mut o = parse(&text.unwrap_or_default());
+    text.unwrap_or_default()
+}
+
+pub fn options() -> Options {
+    let mut o = parse(&ini_text(&dll_dir().join(INI_NAME)));
     if o.res.is_none() && o.auto_res {
         o.res = screen_size();
         match o.res {
@@ -315,6 +338,28 @@ mod tests {
             assert!(!migrated.contains("old desc"), "{migrated}");
             assert!(migrate_disable_fsr(&migrated).is_none());
         }
+    }
+
+    #[test]
+    fn a_file_that_cannot_be_read_is_never_overwritten() {
+        let unique = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos();
+        let root = std::env::temp_dir().join(format!("uw-options-{}-{unique}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let path = root.join(INI_NAME);
+        let utf16: Vec<u8> = "res_x = 3440\n".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        for bytes in [&b"// r\xe9solution\nres_x = 3440\nres_y = 1440\n"[..], &utf16] {
+            std::fs::write(&path, bytes).unwrap();
+            assert_eq!(ini_text(&path), missing(None));
+            assert_eq!(std::fs::read(&path).unwrap(), bytes);
+        }
+        std::fs::remove_file(&path).unwrap();
+        assert_eq!(ini_text(&path), missing(None), "a new file");
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), missing(None));
+        std::fs::write(&path, "res_x = 3440\nres_y = 1440\n").unwrap();
+        let text = ini_text(&path);
+        assert!(text.contains("res_x = 3440\nres_y = 1440\n") && missing(Some(&text)).is_empty());
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), text);
+        std::fs::remove_dir_all(root).unwrap();
     }
 
     #[test]

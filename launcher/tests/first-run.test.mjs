@@ -117,17 +117,24 @@ test('only a successful shared import for the current destination advances setup
   }
   await s.click('import', args)
   assert.match(s.renderFirstRunSetup(), /Save files changed/)
-  s.importSaveSource = async () => ({ slots: 2, backupId: null })
+  s.importSaveSource = async () => ({ slots: 2, backupId: null, message: 'Imported 3 save files. settings.ini was copied too.' })
   await s.click('import', args)
   assert.match(s.renderFirstRunSetup(), /Imported 2 slots./)
-  assert.doesNotMatch(s.renderFirstRunSetup(), /backup was kept|Save files changed/)
+  assert.doesNotMatch(s.renderFirstRunSetup(), /backup was kept|Save files changed|settings\.ini/)
+  // The saves are in place, but the player must still learn that settings.ini is not.
+  s.importSaveSource = async () => ({
+    slots: 2, backupId: 'backup',
+    message: 'Imported 3 save files. settings.ini could not be copied (Reading <x>: denied). Your previous Flint saves were kept in /b.',
+  })
+  await s.click('import', args)
+  assert.match(s.renderFirstRunSetup(), /A backup was kept\. settings\.ini could not be copied \(Reading &lt;x&gt;: denied\)\.<\/small>/)
   s.config.paths.dataDir = '/different'
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
   const deferred = Promise.withResolvers()
   s.importSaveSource = () => deferred.promise
   const done = s.click('import', { ...args, destination: '/different' })
   s.config.paths.dataDir = '/new'
-  deferred.resolve({ slots: 2, backupId: 'backup' })
+  deferred.resolve({ slots: 2, backupId: 'backup', message: 'Imported 3 save files.' })
   await done
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
 })

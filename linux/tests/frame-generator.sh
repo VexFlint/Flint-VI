@@ -1,5 +1,6 @@
 #!/usr/bin/env bash
-# The frame generator is left unnamed, so the layer picks the one the card can run: bash linux/tests/frame-generator.sh
+# The frame generator is left unnamed, so the layer picks the one the card can run,
+# and frame generation and Reflex are left to settings.ini and F10: bash linux/tests/frame-generator.sh
 set -euo pipefail
 
 linux_dir="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd -P)"
@@ -32,12 +33,15 @@ assert_value() {
   fi
 }
 
-# DLSS's frame generation library is there: frame generation is on, no generator is named.
+# DLSS's frame generation library is there: nothing is set, which would lock the F10 rows.
 defaults="$(print_env)"
-assert_value "$defaults" LARP_FRAME_GENERATION 2x
+assert_value "$defaults" LARP_FRAME_GENERATION ''
+assert_value "$defaults" LARP_REFLEX ''
 assert_value "$defaults" LARP_FRAME_GENERATOR ''
 
-# One the user names is kept.
+# What the user sets is kept.
+assert_value "$(print_env LARP_FRAME_GENERATION=3x)" LARP_FRAME_GENERATION 3x
+assert_value "$(print_env LARP_REFLEX=on)" LARP_REFLEX on
 assert_value "$(print_env LARP_FRAME_GENERATOR=fsr)" LARP_FRAME_GENERATOR fsr
 
 # Without the library nothing turns frame generation on.

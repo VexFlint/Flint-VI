@@ -629,9 +629,12 @@ jobs:
         with:
           tag_name: ${{ needs.build.outputs.tag }}
           name: Flint-VI ${{ needs.build.outputs.tag }}
+          # A tag that does not exist yet (manual run) is created on the commit that was
+          # built. Without this GitHub puts it on the default branch's head.
+          target_commitish: ${{ github.sha }}
           generate_release_notes: true
-          # A tag with -rc is a test build: published as a pre-release, not as Latest.
-          prerelease: ${{ contains(needs.build.outputs.tag, '-rc') }}
+          # A tag with a suffix (-rc1, -beta.1) is a test build: published as a pre-release, not as Latest.
+          prerelease: ${{ contains(needs.build.outputs.tag, '-') }}
           files: |
             dist/Flint-VI-*.zip
             dist/SHA256SUMS.txt
