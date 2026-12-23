@@ -17,7 +17,8 @@ Usage: linux/update.sh [options]
 
 Download and apply the latest Flint-VI Linux/Proton release in place, verifying
 SHA-256 against SHA256SUMS.txt. Preserves your saves, Proton prefix, shader/
-pipeline caches (~/.local/share/larp, ~/.cache/larp), and ~/.config/larp.
+pipeline caches and linux.env (the flint or larp folders in ~/.local/share,
+~/.cache and ~/.config).
 
 Options:
   --check    Check if a newer release is available without modifying files
@@ -152,5 +153,5 @@ done
 chmod +x "$REPO_ROOT/linux/"*.sh 2>/dev/null || true
 
 printf '\nUpdated Flint-VI: %s -> %s\n' "$CURRENT" "$LATEST"
-printf 'Preserved: saves & prefix (~/.local/share/larp), shader/pipeline cache (~/.cache/larp), and ~/.config/larp.\n'
+printf 'Preserved: saves, Proton prefix, shader/pipeline caches and linux.env.\n'
 printf 'Note: if shaders changed in this release, flint-vi will recompile only what changed on next launch.\n'

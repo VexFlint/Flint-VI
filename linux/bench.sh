@@ -76,7 +76,8 @@ exe="$REPO_ROOT/target/x86_64-pc-windows-msvc/release/flint-vi.exe"
 # start then runs in safe mode (Series S, windowed, its own pipeline cache).
 # This script ends the game by force on purpose: it removes the marker its own
 # run left, and refuses to start over one it did not leave.
-marker="${LARP_LINUX_CACHE:-${XDG_CACHE_HOME:-$HOME/.cache}/larp}/safe-mode.marker"
+# shellcheck source=/dev/null
+marker="$(source "$SCRIPT_DIR/common.sh" && larp_cache_dir "$REPO_ROOT")/safe-mode.marker"
 if [[ -e "$marker" ]]; then
   echo "bench: $marker exists: the last start did not exit cleanly, so this one would run in safe mode." >&2
   echo "bench: start the game once normally and quit from its menu, or remove the file if that run was a benchmark." >&2

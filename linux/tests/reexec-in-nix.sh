@@ -155,7 +155,7 @@ assert_eq "checkout: runs nix develop" "develop" "$(logged log-checkout subcomma
 assert_eq "checkout: only the flake's own files reach the store" \
   "./flake.lock ./flake.nix" "$(logged_files log-checkout)"
 assert_eq "checkout: the flake is kept under the default cache directory" \
-  "$WORK/cache/larp/nix-flake" "$(logged_base log-checkout)"
+  "$WORK/cache/flint/nix-flake" "$(logged_base log-checkout)"
 assert_eq "checkout: arguments and LARP_IN_NIX_SHELL are passed on" \
   "2|first arg|second|1" \
   "$(tr '\n' '|' < "$WORK/log-checkout/script-args" 2>/dev/null | sed 's/|$//')"

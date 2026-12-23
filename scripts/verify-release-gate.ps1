@@ -401,7 +401,7 @@ try {
     } finally { Pop-Location }
     if ($hasLauncher) {
         foreach ($filter in @('pcsetup::', 'diagnose::', 'crash::')) {
-            Invoke-Suite 'larp-launcher' @('--manifest-path', $launcherManifest) $filter
+            Invoke-Suite 'flint-launcher' @('--manifest-path', $launcherManifest) $filter
         }
     }
 
