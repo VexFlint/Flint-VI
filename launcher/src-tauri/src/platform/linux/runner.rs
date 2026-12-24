@@ -159,7 +159,6 @@ impl LaunchContext {
         // Preflight and launch both start from this snapshot. Let the shared
         // launch plan select compatible NGX hooks from the current settings.
         for key in [
-            "LARP_OWNED",
             "LARP_MFG_UNLOCKER",
             "LARP_DLSS_INT8_FG",
             "LARP_DLSS_INT8",

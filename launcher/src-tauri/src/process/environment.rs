@@ -84,7 +84,6 @@ pub(super) const MANAGED_LARP_ENV_KEYS: &[&str] = &[
     "LARP_DLSS_INT8",
     "LARP_DLSS_INT8_DIR",
     "LARP_DLSS_INT8_FG",
-    "LARP_OWNED",
     "LARP_RT",
     "LARP_SUBRENDER_WORKERS",
     "LARP_LAZY_PIPELINES",
@@ -463,9 +462,6 @@ fn build_for_adapter(
 
     if launch.dlss_preset != DEFAULT {
         child.env("LARP_DLSS_PRESET", &launch.dlss_preset);
-    }
-    if launch.vice_city_pack {
-        child.env("LARP_OWNED", "9PLVSSH8849X");
     }
 
     if launch.subrender_workers == 0 {

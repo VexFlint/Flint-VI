@@ -327,12 +327,6 @@ export const launchFields: LaunchFieldMeta[] = [
     description: 'Leave blank to use the built-in file.',
     control: 'dll',
   },
-  {
-    key: 'viceCityPack',
-    label: 'Vice City Pack',
-    description: 'Enable if you own this pack.',
-    control: 'toggle',
-  },
 ]
 
 export const settingsTabs: { id: SettingsTab; label: string }[] = [
@@ -555,7 +549,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['mfgUnlocker']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {

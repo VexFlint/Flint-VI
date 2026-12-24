@@ -37,7 +37,6 @@ function saveConfig(flashLabel?: string, edit?: ConfigEdit, retryEdit?: () => Pr
   if (state.boot?.platform?.importPath) return Promise.reject(t('Review the previous settings before saving or playing.'))
   const localLaunchKeys = new Set<string>([
     'mfgUnlocker',
-    'viceCityPack',
     'gameLanguage',
     'disableNativeMods',
     'autoMinimize',

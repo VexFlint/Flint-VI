@@ -42,7 +42,6 @@ export interface LaunchOptions {
   streamBudget: number | null
   cardBudget: number | null
   keptMipsMb: number | null
-  viceCityPack: boolean
   dlssPreset: string
   dlssInt8: string
   rt: string

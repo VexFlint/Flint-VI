@@ -85,7 +85,6 @@ pub struct LaunchOptions {
     pub stream_budget: Option<u64>,
     pub card_budget: Option<u64>,
     pub kept_mips_mb: Option<u64>,
-    pub vice_city_pack: bool,
     pub dlss_preset: String,
     pub dlss_int8: String,
     pub rt: String,
@@ -127,7 +126,6 @@ impl LaunchOptions {
         let defaults = Self::default();
         Self {
             mfg_unlocker: defaults.mfg_unlocker,
-            vice_city_pack: defaults.vice_city_pack,
             game_language: defaults.game_language,
             disable_native_mods: defaults.disable_native_mods,
             auto_minimize: defaults.auto_minimize,
@@ -143,7 +141,6 @@ impl LaunchOptions {
     pub(crate) fn with_local_from(&self, local: &Self) -> Self {
         Self {
             mfg_unlocker: local.mfg_unlocker.clone(),
-            vice_city_pack: local.vice_city_pack,
             game_language: local.game_language.clone(),
             disable_native_mods: local.disable_native_mods,
             auto_minimize: local.auto_minimize,
@@ -163,7 +160,6 @@ impl Default for LaunchOptions {
             stream_budget: None,
             card_budget: None,
             kept_mips_mb: None,
-            vice_city_pack: false,
             dlss_preset: DEFAULT.into(),
             dlss_int8: "off".into(),
             rt: "hardware".into(),
