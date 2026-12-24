@@ -917,7 +917,7 @@ fn every_key_prepare_command_sets_is_managed() {
     launch.resolution = "1920x1080".into();
     launch.dlss_preset = "k".into();
     launch.dlss_int8 = "m-int8".into();
-    launch.ultimate_edition = true;
+    launch.vice_city_pack = true;
     launch.allow_tearing = false;
     launch.ds_input = PlayStationInput::Native;
     launch.ds_triggers = false;

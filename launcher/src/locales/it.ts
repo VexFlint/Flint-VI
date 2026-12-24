@@ -1536,7 +1536,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS, CAS or NIS.": "Attiva Nitidezza dell’upscaler qui sopra per scegliere RCAS, CAS o NIS.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Disattivato. Il gioco ne ha bisogno e potrebbe bloccarsi con os error 1455.",
   "Two steps: point Flint at the game and at flint-vi.exe. Everything else is set up for you.": "Bastano due passaggi. Indica a Flint la cartella del gioco e il percorso di flint-vi.exe. Il resto si configura automaticamente.",
-  "Ultimate Edition": "Ultimate Edition",
   "Ultra": "Ultra",
   "Ultra Performance": "Prest. ultra",
   "Ultra Quality": "Qualità ultra",

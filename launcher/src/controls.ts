@@ -328,12 +328,6 @@ export const launchFields: LaunchFieldMeta[] = [
     control: 'dll',
   },
   {
-    key: 'ultimateEdition',
-    label: 'Ultimate Edition',
-    description: 'Enable if you own this edition.',
-    control: 'toggle',
-  },
-  {
     key: 'viceCityPack',
     label: 'Vice City Pack',
     description: 'Enable if you own this pack.',
@@ -561,7 +555,7 @@ export const advancedEngineFields: string[] = [
   'sync_interval',
 ]
 
-export const advancedOverrideFields: string[] = ['mfgUnlocker', 'ultimateEdition', 'viceCityPack']
+export const advancedOverrideFields: string[] = ['mfgUnlocker', 'viceCityPack']
 
 /** Friendly player-facing description overrides for common settings.ini fields. */
 export const friendlyDescriptions: Record<string, string> = {

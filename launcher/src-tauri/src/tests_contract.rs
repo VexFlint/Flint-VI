@@ -81,7 +81,7 @@ fn empty_config_has_the_windows_wire_defaults() {
         "launch": {
             "console": "series-s", "resolution": "default", "skipIntro": true,
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
-            "ultimateEdition": false, "viceCityPack": false,
+            "viceCityPack": false,
             "dlssPreset": "default", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",
             "perfOverlay": false, "hidePipelineBanner": false, "autoMinimize": true, "autoRuntimes": false,

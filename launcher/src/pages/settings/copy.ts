@@ -250,7 +250,6 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Restores missing rain in free roam. Mission weather is not changed. The F10 menu can change this in game.',
     tag: 'Beta',
   },
-  ultimateEdition: { label: 'Ultimate Edition', description: 'Turn on if you own it.' },
   viceCityPack: { label: 'Vice City Pack', description: 'Turn on if you own it.' },
   language: { label: 'Language' },
   uiScale: { label: 'Interface size' },

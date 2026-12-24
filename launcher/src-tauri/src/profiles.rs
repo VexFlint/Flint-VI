@@ -152,6 +152,7 @@ fn portable_launch(json: &str) -> Result<LaunchOptions> {
     let mut fields = fields(json, "launch")?;
     for local_key in [
         "mfgUnlocker",
+        // Removed option: profiles exported by v0.5.4 and older still carry it.
         "ultimateEdition",
         "viceCityPack",
         "gameLanguage",
@@ -771,7 +772,6 @@ mod tests {
         let mut config = Config::default();
         let local = base.join("private.dll");
         config.launch.mfg_unlocker = local.clone();
-        config.launch.ultimate_edition = true;
         config.launch.vice_city_pack = true;
         config.launch.game_language = "fr-FR".into();
         config.launch.disable_native_mods = true;
@@ -786,7 +786,6 @@ mod tests {
         assert!(!text.contains("private.dll"));
         let mut shared: serde_json::Value = serde_json::from_str(&text).unwrap();
         assert_eq!(shared["launch"]["mfgUnlocker"], "");
-        assert_eq!(shared["launch"]["ultimateEdition"], false);
         assert_eq!(shared["launch"]["viceCityPack"], false);
         assert_eq!(shared["launch"]["gameLanguage"], "auto");
         assert_eq!(shared["launch"]["disableNativeMods"], false);
@@ -794,8 +793,8 @@ mod tests {
         assert_eq!(shared["launch"]["autoRuntimes"], false);
         assert_eq!(shared["launch"]["gpuCrashDiagnostics"], false);
         shared["launch"]["mfgUnlocker"] = serde_json::json!("Z:\\untrusted.dll");
-        shared["launch"]["ultimateEdition"] = false.into();
         shared["launch"]["viceCityPack"] = false.into();
+        shared["launch"]["ultimateEdition"] = true.into(); // from an older version
         shared["launch"]["gameLanguage"] = serde_json::json!("de-DE");
         shared["launch"]["disableNativeMods"] = false.into();
         shared["launch"]["autoMinimize"] = true.into();
@@ -805,7 +804,7 @@ mod tests {
         let (mut config, _) = edit(base, config, Action::Import(path)).unwrap();
         assert!(config.launch.vsync);
         assert_eq!(config.launch.mfg_unlocker, local);
-        assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
+        assert!(config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.auto_runtimes);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
@@ -821,11 +820,11 @@ mod tests {
         assert!(!config.launch.vsync);
         assert_eq!(config.launch.mip_bias, Some(-0.5));
         assert_eq!(config.launch.mfg_unlocker, local);
-        assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
+        assert!(config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         let (config, _) = edit(base, config, Action::Delete).unwrap();
         assert_eq!(config.launch.mfg_unlocker, local);
-        assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
+        assert!(config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
         assert!(config.launch.auto_runtimes);
         assert!(config.launch.disable_native_mods && !config.launch.auto_minimize && config.launch.gpu_crash_diagnostics);
@@ -833,7 +832,7 @@ mod tests {
         let (config, _) = edit(base, config, Action::Select("Mine (2)".into())).unwrap();
         let (config, _) = edit(base, config, Action::Select("Default".into())).unwrap();
         assert_eq!(config.launch.mfg_unlocker, local);
-        assert!(config.launch.ultimate_edition && config.launch.vice_city_pack);
+        assert!(config.launch.vice_city_pack);
         assert_eq!(config.launch.game_language, "fr-FR");
     }
 

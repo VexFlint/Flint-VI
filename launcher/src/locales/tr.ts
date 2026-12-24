@@ -1536,7 +1536,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS, CAS or NIS.": "RCAS, CAS veya NIS seçmek için yukarıdaki “Yükseltici keskinleştirmesi” ayarını açın.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Kapalı. Oyunun disk belleği dosyasına ihtiyacı var. Oyun büyük olasılıkla os error 1455 hatasıyla çökecek.",
   "Two steps: point Flint at the game and at flint-vi.exe. Everything else is set up for you.": "Flint'ya önce oyunun, ardından flint-vi.exe dosyasının konumunu gösterin. Diğer her şey otomatik ayarlanır.",
-  "Ultimate Edition": "Ultimate Edition",
   "Ultra": "Ultra",
   "Ultra Performance": "Ultra Perf.",
   "Ultra Quality": "Ultra kalite",

@@ -1536,7 +1536,6 @@ export default {
   "Turn on Upscaler Sharpening above to choose RCAS, CAS or NIS.": "Włącz powyżej wyostrzanie po skalowaniu, aby wybrać RCAS, CAS lub NIS.",
   "Turned off. The game needs one: crashes with os error 1455 are likely.": "Plik stronicowania jest wyłączony, a gra go wymaga. Może się zamykać z błędem os error 1455.",
   "Two steps: point Flint at the game and at flint-vi.exe. Everything else is set up for you.": "Wskaż folder gry i plik flint-vi.exe. Flint zajmie się resztą.",
-  "Ultimate Edition": "Ultimate Edition",
   "Ultra": "Ultra",
   "Ultra Performance": "Wydajn. ultra",
   "Ultra Quality": "Jakość ultra",
