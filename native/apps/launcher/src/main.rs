@@ -44,6 +44,19 @@ struct Session {
     hosted: bool,
 }
 
+/// The launcher reads these two: until the second one it shows the preparation, not a running game (`native.rs` there).
+const PREPARING: &str = "Preparing now.";
+const STARTING: &str = "Starting the game.";
+
+/// What the runtime keeps in case the card stops. The full record costs speed, so it is only for a player or a launcher that asks for it (after
+/// a run that ended that way). Otherwise it is the address the card could not read, which costs next to nothing.
+fn card_record(hosted: bool, asked: Option<&str>) -> &str {
+    match asked.map(str::trim) {
+        Some(asked) if hosted && !["", "0", "off"].contains(&asked) => asked,
+        _ => "faults",
+    }
+}
+
 fn child(exe: &Path, cwd: &Path, hosted: bool) -> Command {
     let mut cmd = Command::new(exe);
     cmd.current_dir(cwd);
@@ -243,8 +256,7 @@ impl Session {
                 cmd.env(name, value);
             }
         }
-        // Should the card stop: what address it could not read. The full record costs speed, this next to nothing.
-        cmd.env("LARP_D3D12_DRED", "faults");
+        cmd.env("LARP_D3D12_DRED", card_record(self.hosted, env::var("LARP_D3D12_DRED").ok().as_deref()));
         if self.nvidia {
             cmd.env("LARP_PC_DLSS", "1").env("LARP_PC_STREAMLINE", "1");
         }
@@ -381,7 +393,7 @@ impl Session {
         }
         let dir = match selected(&self.root, &key) {
             Err(why) if self.hosted => {
-                println!("{why} Preparing now.");
+                println!("{why} {PREPARING}");
                 self.prepare(&key, &adapter)?;
                 selected(&self.root, &key)?
             }
@@ -398,7 +410,9 @@ impl Session {
         let mut game = self.runtime(&dir, false);
         game.env("VODKA_NATIVE_ADAPTER", adapter);
         // (The launcher reads along and keeps the log.)
-        if !self.hosted {
+        if self.hosted {
+            println!("{STARTING}");
+        } else {
             let log = File::create(self.root.join(format!("play-{}.log", std::process::id())))?;
             game.stdout(log.try_clone()?).stderr(log);
         }

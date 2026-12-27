@@ -266,6 +266,7 @@ fn startup_recovery_is_separate_from_the_original_process_message() {
             message: THROW.into(),
             done: None,
             total: None,
+            preparing: false,
             startup_error: error,
             crash: None,
         })
@@ -1266,6 +1267,7 @@ fn a_loaded_mod_on_the_crash_stack_is_named_as_a_possible_cause() {
     assert_eq!(id(LOADED, &CRASH[..3]), "access");
     let watchdog = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x23cf683 (write 0x0)";
     assert_eq!(id(LOADED, &[&[watchdog], &CRASH[1..]].concat()), "watchdog");
+    assert_eq!(id(LOADED, &[&[watchdog.replace("23cf683", "29e0880").as_str()], &CRASH[1..]].concat()), "watchdog");
     // The known mission script faults keep their own advice.
     let mission = "larp: unhandled exception 0xc0000005 at larp-image-b99f876b74d4a77f.dll+0x3de5cea";
     assert_eq!(id(LOADED, &[&[mission], &CRASH[1..]].concat()), "mission-call");

@@ -626,6 +626,7 @@ fn process_status_and_batched_log_payloads() {
         message: "Preparing".into(),
         done: Some(1),
         total: Some(4),
+        preparing: false,
         failed: false,
         cancelled: false,
         startup_error: None,
@@ -634,7 +635,7 @@ fn process_status_and_batched_log_payloads() {
     assert_eq!(
         to_value(&status).unwrap(),
         json!({
-            "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4,
+            "kind": "shaders", "active": true, "message": "Preparing", "done": 1, "total": 4, "preparing": false,
             "failed": false, "cancelled": false, "startupError": null, "crash": null
         })
     );
@@ -657,7 +658,7 @@ fn process_status_and_batched_log_payloads() {
         assert_eq!(
             to_value(&status).unwrap(),
             json!({
-                "kind": "play", "active": false, "message": "Failed", "done": null, "total": null,
+                "kind": "play", "active": false, "message": "Failed", "done": null, "total": null, "preparing": false,
                 "failed": true, "cancelled": false, "startupError": wire, "crash": null
             })
         );

@@ -329,7 +329,7 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   }
   // Whoever has it on already can always go back.
   if (key === 'renderer' && state.config.launch.renderer !== 'native') {
-    const why = nativeBlocked(state.hardware)
+    const why = nativeBlocked(state.hardware, state.config.launch.customEnv)
     if (why) return { disabled: true, offHint: t(why) }
   }
   if (key === 'shadow_smoothing' && ['default', 'low'].includes(settingValue('rt_local_shadows'))) {

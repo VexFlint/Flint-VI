@@ -323,6 +323,16 @@ mod tests {
         assert_eq!(m.act(Do::LeafAfter, later(1500)), []);
     }
 
+    /// Keys and mouse have nothing on their page when they are switched off (`LARP_MNK=0`): a page with a text of no letters, which ended the game.
+    #[test]
+    fn a_page_with_nothing_on_it_is_drawn() {
+        let mut m = Menu::new(vec![Leaf { name: "Picture", items: vec![one("a", 2)] }, Leaf { name: "Keys and mouse", items: Vec::new() }]);
+        assert_eq!(m.act(Do::LeafAfter, Instant::now()), []);
+        let page = m.page();
+        assert!(page.text().contains(&""));
+        super::super::paint::paint(&page, 20.0).unwrap();
+    }
+
     #[test]
     fn the_page_moves_along_with_the_player() {
         let (mut m, t) = (menu(), Instant::now());

@@ -1,5 +1,17 @@
 # Changelog
 
+## 1.1.3 - A startup crash fixed, and repairs for the native renderer
+
+- **Native renderer, Radeon cards:** the launcher keeps it closed on all Radeon cards for now. On RX 7000 and 9000 the graphics card often stopped responding within a minute. To help us test it, set `LARP_NATIVE_RADEON=1` under custom environment variables.
+- **Native renderer, first start:** the launcher stays open and shows how far the shaders are. It said that the game was running and minimized itself, although the preparation takes several minutes.
+- **Native renderer, F10:** the game no longer crashes on the page for keys and mouse when mouse and keyboard control is off. Reported by **YourDevil54** ([#537](https://git.gtahub.st/ClemEsBot1/vodka-continued/issues/537)).
+- **Native renderer, crash reports** name the work at which the graphics card stopped, from the second start after such a crash. This was switched off by mistake.
+- **Native renderer, wide screens:** the picture is no longer stretched on 16:10, 21:9 and 32:9 screens. It keeps its shape, with black bars. By **Sinkleberg** ([#430](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/430)).
+- **A crash about 12 seconds after the start** (`+0x31f50`): the game could ask for memory before it had set it up. It now waits for it. 28 of 1013 PCs in our sample of 1.1.2 reports had this crash. Ported from **Darner** by **trustno1-coder** and brought here by **Sanjxz** ([#274](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/274)), with a guard for a missing list in mission scripts.
+- **NVIDIA crash with DLSS frame generation:** the advice now says that 2x is safer. Of the PCs with a 621 driver that sent a report, 33% had this crash with 2x, 52% with 3x and 59% with 4x.
+- **Memory warning:** it said that system memory is low although many GB were free. What runs out is Windows' limit for RAM and pagefile together. It now says so and points to the fix. Reported by **travalorfr** on Fluxer.
+- **Crash messages:** more freezes are recognized as freezes (`+0x29e0880`).
+
 ## 1.1.2 - An experimental native renderer, and help for the NVIDIA crash
 
 - **Native renderer, experimental and off by default:** **Settings → Graphics → Experimental → Renderer**. It draws straight from the game's own data. In our test flights it was as fast as the normal renderer, with steadier frames on the open road and up to 0.4 GB more video memory. It needs Windows 11 24H2. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and it crashes on some cards. Your saves are backed up before it starts. The launcher keeps it closed on Radeon RX 6000 cards, where it does not run. From **Hustler** by **CoinTosser** and contributors, brought here by **Ibn_razzi** ([#340](https://git.gtahub.st/ClemEsBot1/vodka-continued/pulls/340)).

@@ -1205,8 +1205,11 @@ export function outputSize(profile: string, resolution: string, display?: Displa
 }
 
 /** Why this PC cannot use the native renderer, as far as the launcher knows. The renderer itself checks the card before it prepares anything. */
-export function nativeBlocked(hw?: { arch: string; os: string } | null): string {
-  if (hw?.arch === 'rdna2') return 'Native does not work on Radeon RX 6000 cards yet. The game crashes right after it starts.'
+export function nativeBlocked(hw?: { arch: string; os: string } | null, customEnv = ''): string {
+  // LARP_NATIVE_RADEON=1 lets testers in.
+  if (/^rdna[234]$/.test(hw?.arch ?? '') && !/(^|[;\s])LARP_NATIVE_RADEON=1($|[;\s])/.test(customEnv)) {
+    return 'Native does not work reliably on Radeon cards yet. The graphics card can stop responding soon after the start. Choose Normal.'
+  }
   const build = Number(/\b10\.0\.(\d+)/.exec(hw?.os ?? '')?.[1])
   return build && build < 26100 ? 'Native needs Windows 11 24H2 or newer.' : ''
 }

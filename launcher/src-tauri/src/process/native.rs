@@ -19,11 +19,35 @@ pub(super) fn command(normal: &Command, config: &Config, root: &Path, kind: Kind
     Ok(command_for(&root.join(FOLDER).join(EXE), normal, config, root, kind, nvidia))
 }
 
+/// What it says before it prepares, and before the game starts (`PREPARING` and `STARTING` in `native/apps/launcher`).
+const PREPARING: &str = "Preparing now.";
+const STARTING: &str = "Starting the game.";
+
+/// How far a start of the native renderer is. The game's window comes minutes after the program if shaders are missing.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Stage {
+    Preparing,
+    Started,
+}
+
+pub(super) fn stage(line: &Line) -> Option<Stage> {
+    if line.source != "stdout" {
+        None
+    } else if line.text.trim_end().ends_with(PREPARING) {
+        Some(Stage::Preparing)
+    } else {
+        (line.text.trim_end() == STARTING).then_some(Stage::Started)
+    }
+}
+
+/// Lets a tester start it on a Radeon card nevertheless, as a custom environment variable.
+pub(super) const ANY_RADEON: &str = "LARP_NATIVE_RADEON";
+
 /// Why this PC cannot run it, as far as the launcher knows (`nativeBlocked` in `controls.ts` says the same).
 /// The renderer itself checks the card before it prepares anything.
-pub(super) fn refused(arch: &str, os: &str) -> Option<&'static str> {
-    if arch == "rdna2" {
-        return Some("Native does not work on Radeon RX 6000 cards yet. The game crashes right after it starts.");
+pub(super) fn refused(arch: &str, os: &str, any_radeon: bool) -> Option<&'static str> {
+    if matches!(arch, "rdna2" | "rdna3" | "rdna4") && !any_radeon {
+        return Some("Native does not work reliably on Radeon cards yet. The graphics card can stop responding soon after the start. Choose Normal.");
     }
     let build: u32 = os.split("10.0.").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
     (build < 26100).then_some("Native needs Windows 11 24H2 or newer.")
@@ -118,15 +142,32 @@ mod tests {
     #[test]
     fn cards_and_windows_versions_it_does_not_run_on_are_refused() {
         let new = "Windows 11 · 10.0.26300";
-        for arch in ["turing", "ampere", "ada", "blackwell", "rdna3", "rdna4", "unknown"] {
-            assert_eq!(refused(arch, new), None, "{arch}");
+        for arch in ["turing", "ampere", "ada", "blackwell", "unknown"] {
+            assert_eq!(refused(arch, new, false), None, "{arch}");
         }
-        assert!(refused("rdna2", new).unwrap().contains("RX 6000"));
+        for arch in ["rdna2", "rdna3", "rdna4"] {
+            assert!(refused(arch, new, false).unwrap().contains("Radeon"), "{arch}");
+            assert_eq!(refused(arch, new, true), None, "{arch}");
+        }
+        assert!(refused("rdna4", "Windows 11 · 10.0.22631", true).unwrap().contains("24H2"));
         for old in ["Windows 11 · 10.0.22631", "Windows 10 · 10.0.19045"] {
-            assert!(refused("ada", old).unwrap().contains("24H2"), "{old}");
+            assert!(refused("ada", old, false).unwrap().contains("24H2"), "{old}");
         }
-        assert_eq!(refused("ada", "Windows 11 · 10.0.26100"), None);
-        assert_eq!(refused("ada", "Windows 11"), None);
+        assert_eq!(refused("ada", "Windows 11 · 10.0.26100", false), None);
+        assert_eq!(refused("ada", "Windows 11", false), None);
+    }
+
+    #[test]
+    fn the_launcher_knows_when_the_native_renderer_prepares_and_when_the_game_starts() {
+        let line = |source, text: &str| Line { source, text: text.into() };
+        assert_eq!(stage(&line("stdout", "Run native prepare first Preparing now.")), Some(Stage::Preparing));
+        assert_eq!(stage(&line("stdout", "Starting the game.")), Some(Stage::Started));
+        assert_eq!(stage(&line("stderr", "Starting the game.")), None);
+        assert_eq!(stage(&line("stdout", "PROGRESS 64/25905")), None);
+        let starter = include_str!("../../../../native/apps/launcher/src/main.rs");
+        for (name, text) in [("PREPARING", PREPARING), ("STARTING", STARTING)] {
+            assert!(starter.contains(&format!("const {name}: &str = \"{text}\";")), "{name}");
+        }
     }
 
     #[test]

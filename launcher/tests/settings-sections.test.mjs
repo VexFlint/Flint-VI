@@ -853,10 +853,19 @@ test('the renderer is a choice under Graphics on Windows only, and its messages 
 test('native is closed to what it does not run on, in the launcher and at the start alike', async () => {
   const { nativeBlocked, nvidiaDriver } = controls
   const os = 'Windows 11 · 10.0.26300'
-  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'rdna3', 'rdna4', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
+  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
   const card = nativeBlocked({ arch: 'rdna2', os })
   const windows = nativeBlocked({ arch: 'ada', os: 'Windows 11 · 10.0.22631' })
-  assert.match(card, /RX 6000/)
+  assert.match(card, /Radeon/)
+  for (const arch of ['rdna3', 'rdna4']) assert.equal(nativeBlocked({ arch, os }), card, arch)
+  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'A=1; LARP_NATIVE_RADEON=1'), '')
+  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'LARP_NATIVE_RADEON=0'), card)
+  try {
+    for (const [lang] of LAUNCHER_LANGUAGES.filter(([id]) => id !== 'auto')) {
+      await setLanguage(lang)
+      assert.ok(t(card).includes(t('Normal')) && (lang === 'en' || t(card) !== card), lang)
+    }
+  } finally { await setLanguage('en') }
   assert.match(windows, /24H2/)
   assert.equal(nativeBlocked({ arch: 'ada', os: 'Windows 11' }), '')
   assert.equal(nativeBlocked(null), '')

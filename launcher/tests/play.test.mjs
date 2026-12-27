@@ -3,7 +3,7 @@ import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import ts from 'typescript'
 import { hdrSliderFields } from '../src/controls.ts'
-import { ShaderStats } from '../src/shaderStats.ts'
+import { ShaderStats, preparesShaders } from '../src/shaderStats.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
 // Exercise the actual page logic, mocking only the host, storage and queues.
@@ -32,7 +32,7 @@ function fixture(nvidia = true, storage = new Map()) {
     localStorage: { getItem: key => storage.get(key) ?? null, setItem: (key, value) => { storage.set(key, value) } },
     ready: true, hardwarePending: false, values: { frame_rate: '40' }, pendingSettingWrites: {},
     config: { launch: { console: 'series-s', resolution: '1920x1080' }, paths: { cacheDir: 'cache' } },
-    shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
+    preparesShaders, shaderStats: new ShaderStats(), telemetry: { startedAt: 1000 }, Date: { now: () => 11000 },
     setupChecks: [], selectedRuntimes: () => ({ pending: [], recommended: [] }),
     isNvidiaGpu: () => nvidia, compactGpuName: () => 'GPU', refreshSettingsViewPreservingFocus() {},
     el: id => elements[id], icons: { play: 'play', stop: 'stop', check: 'check', warn: 'warn', clock: 'clock' }, esc: String, tx: (...args) => state.t(...args),
@@ -432,4 +432,14 @@ test('a failed game file check replaces idle readiness until the next successful
   s.setupChecks = [{ id: 'gamefiles', status: 'ok' }, { id: 'driver', status: 'bad' }]
   assert.equal(s.playHeading()[0], 'Ready to play')
   assert.equal(s.statusText()[0], 'Ready to play')
+})
+
+test('a native start shows its shader preparation, then the running game', () => {
+  const s = fixture()
+  s.process = { active: true, kind: 'play', preparing: true, done: 1, total: 4 }
+  assert.deepEqual([...s.playHeading()], ['Preparing shaders', 'The game starts when preparation finishes.'])
+  assert.match(s.statusText()[0], /^Preparing shaders/)
+  s.process = { active: true, kind: 'play', preparing: false, done: null, total: null }
+  assert.equal(s.playHeading()[0], 'Playing')
+  assert.match(s.statusText()[0], /^Running/)
 })

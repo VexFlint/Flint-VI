@@ -360,7 +360,7 @@ Optional environment variables for troubleshooting are listed below. Set them in
 | `LARP_HIT_RECORD_ENDS=0` | On by default. In the programs that look up what a reflection or light ray hit, lists of 64-byte records (including batch paint records) are bound as bounded views so reads past a single-record view return zero as on the console. Setting `0` (or `off`/`false`/`no`) restores unbounded heap-offset reads, where an object seen in a reflection can flash another colour. Runtime-only; does not rebuild shaders or pipelines. |
 | `LARP_PLACE_VALUES=0` | Disable an optimization that lets some Radeon compute shaders reuse calculations across branches. Changing this setting can make VODKA prepare shaders and pipelines again. |
 | `LARP_HELPER_AT_ENTRY` | Set to `0` to disable the early helper-lane check used by five pixel shaders on native RDNA 3 drivers. Changing this setting can make VODKA prepare shaders and pipelines again. |
-| `LARP_SCRIPT_GUARD=0` | Disable recovery from two known script crashes on game version 1.0.2.1. Use this only to reproduce a crash. |
+| `LARP_SCRIPT_GUARD=0` | Disable recovery from three known script crashes on game version 1.0.2.1. Use this only to reproduce a crash. |
 | `LARP_RR_SPECULAR_MOTION=0` | Stop generating motion vectors for reflections when DLSS Ray Reconstruction is active. |
 | `LARP_STREAM_SPEED_RULE` | Experimental. At driving speed, `title` (default) keeps the game's limit on texture upgrades, `soft` relaxes it when memory and the loading queue have room, and `off` removes it. |
 | `LARP_STREAM_SCORE=1` | Log how long texture updates take and how long detail is held back. Search for `stream score`. |

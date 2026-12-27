@@ -90,6 +90,7 @@ import {
   updateTopbarLiveChip,
 } from './shell'
 import { editProfile, profileEditBlocked, showProfileEditor } from './profiles'
+import { ShaderStats } from './shaderStats'
 import { state } from './state'
 import { createRuntimeAuto } from './runtime-auto'
 import {
@@ -576,11 +577,17 @@ async function refreshSetup(): Promise<void> {
 
 function handleProcessStatus(payload: DiagnosticStatus): void {
   const wasActive = !!state.process?.active
+  const wasPreparing = !!state.process?.preparing
   state.process = payload
   if (wasActive !== state.process.active) renderPane('Mods')
   if (state.process.active && !wasActive) {
     resetLiveMetrics(state.process.kind)
     if (state.process.kind === 'shaders') beginPreparation()
+  }
+  // Native prepared shaders first: each part has its own clock.
+  if (state.process.active && wasPreparing !== !!state.process.preparing) {
+    resetLiveMetrics(state.process.kind)
+    state.shaderStats = new ShaderStats()
   }
   const autoPlay = wasActive && !state.process.active && state.process.kind === 'shaders' && finishPreparation()
   // After finishPreparation, so the page sees whether shaders are now ready.

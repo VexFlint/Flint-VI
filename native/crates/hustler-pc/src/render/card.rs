@@ -132,6 +132,11 @@ pub(super) fn is_amd() -> bool {
 }
 
 #[cfg(test)]
+pub(super) fn test_card(vendor: u32) -> Option<IDXGIAdapter1> {
+    cards().ok()?.into_iter().find(|(_, desc)| desc.VendorId == vendor).map(|(card, _)| card)
+}
+
+#[cfg(test)]
 pub(super) fn test_amd(device: &ID3D12Device) -> bool {
     // SAFETY: test devices are created independently of the global card.
     let id = unsafe { device.GetAdapterLuid() };

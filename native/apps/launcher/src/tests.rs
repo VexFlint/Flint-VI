@@ -194,3 +194,17 @@ fn the_launcher_keeps_the_players_settings_and_no_switch_of_a_renderer() {
     assert_eq!(parse(&[]).unwrap().sdk(), env::temp_dir().join("root").join("sdk"));
     assert!(parse(&["--hosted", "--hosted"]).is_err());
 }
+
+#[test]
+fn the_full_record_of_the_card_is_kept_only_when_the_launcher_asks() {
+    for (hosted, asked, kept) in [
+        (true, Some("hw"), "hw"),
+        (true, Some("1"), "1"),
+        (true, Some("0"), "faults"),
+        (true, Some(" "), "faults"),
+        (true, None, "faults"),
+        (false, Some("1"), "faults"),
+    ] {
+        assert_eq!(card_record(hosted, asked), kept, "{hosted} {asked:?}");
+    }
+}

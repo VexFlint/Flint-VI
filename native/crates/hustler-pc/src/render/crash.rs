@@ -116,17 +116,21 @@ fn lists_of(device: &ID3D12Device) -> String {
     unsafe {
         let Ok(crumbs) = kept.GetAutoBreadcrumbsOutput() else { return text };
         let lists = lists();
+        let (mut waiting, mut over, mut midway) = (0, 0, 0);
         let mut node = crumbs.pHeadAutoBreadcrumbNode;
         while let Some(n) = node.as_ref() {
             node = n.pNext;
             let done = n.pLastBreadcrumbValue.as_ref().map_or(0, |&d| d as usize);
             let Some(names) = n.pCommandList.as_ref().and_then(|l| lists.get(&(l.as_raw() as usize))) else { continue };
             if done == 0 || done >= n.BreadcrumbCount as usize || n.pCommandHistory.is_null() {
+                *(if done == 0 { &mut waiting } else { &mut over }) += 1;
                 continue;
             }
+            midway += 1;
             let history = std::slice::from_raw_parts(n.pCommandHistory, n.BreadcrumbCount as usize);
             let _ = write!(text, "; a list of the PC renderer stopped at command {done} of {}: {}", history.len(), at(history, names, done));
         }
+        let _ = write!(text, "; of the PC renderer's lists {midway} stopped midway, {waiting} had not begun, {over} were over");
     }
     text
 }

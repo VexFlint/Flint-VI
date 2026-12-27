@@ -78,6 +78,8 @@ struct Status {
     message: String,
     done: Option<u64>,
     total: Option<u64>,
+    /// The game is to start in this run, but shaders are being prepared for it first.
+    preparing: bool,
     failed: bool,
     cancelled: bool,
     startup_error: Option<StartupError>,

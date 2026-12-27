@@ -15,7 +15,7 @@ import { getLanguage, LAUNCHER_LANGUAGES, setLanguage, systemLocale, t } from '.
 import { PALETTE_PRESETS } from '../src/palette.ts'
 import { bindingConflicts } from '../src/pages/settings/bindings.ts'
 import { settingCopy } from '../src/pages/settings/copy.ts'
-import { ShaderStats } from '../src/shaderStats.ts'
+import { ShaderStats, preparesShaders } from '../src/shaderStats.ts'
 
 // Resolve the extensionless imports that Vite normally handles.
 registerHooks({
@@ -52,7 +52,7 @@ test('Card wait, timeout and NVIDIA driver notices use the translated Play card 
     [
       'The game crashed inside the NVIDIA driver. This address matches a known fault in the background shader compiler of the 621 drivers.',
       'Install NVIDIA driver 617.42. In our reports, this crash is much rarer with it.',
-      'Turning off frame generation may make this crash less likely.',
+      'Choose 2x or turn off frame generation. In our reports, this crash is more common with 3x and 4x.',
     ],
   ]
   for (const lang of languages) {
@@ -775,7 +775,7 @@ test('the Prepare drawer localizes memory limits separately from progress and cl
   const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
   const notice = {}, progress = {}, percent = {}
   const elements = { 'shader-drawer': {}, 'shader-compile-limit': notice, 'shader-msg': progress, 'shader-pct': percent, 'shader-c-translated': {} }
-  const state = { process: { active: true, kind: 'shaders' }, ShaderStats, el: id => elements[id], t, getLanguage }
+  const state = { process: { active: true, kind: 'shaders' }, ShaderStats, preparesShaders, el: id => elements[id], t, getLanguage }
   runInNewContext(launcherScript(functions.map(fn => fn.getText()).join('\n')), state)
   state.resetLiveMetrics('shaders')
   const log = text => state.ingestLogMetrics({ source: 'stdout', text })

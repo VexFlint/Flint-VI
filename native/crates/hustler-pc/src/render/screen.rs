@@ -603,6 +603,8 @@ impl Chain {
                 SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
                 BufferUsage: DXGI_USAGE_RENDER_TARGET_OUTPUT,
                 BufferCount: BUFFERS,
+                // The fullscreen client area already fits the picture's aspect ratio.
+                Scaling: DXGI_SCALING_STRETCH,
                 SwapEffect: DXGI_SWAP_EFFECT_FLIP_DISCARD,
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
@@ -627,7 +629,7 @@ impl Chain {
             Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
         };
         chain.take(device)?;
-        window::shows(size);
+        window::shows(window, size);
         tracing::info!(
             "PC renderer: the window shows {}x{} of format {}{}",
             size[0],
@@ -666,7 +668,7 @@ impl Chain {
         self.format = format;
         self.take(device)?;
         self.size = size;
-        window::shows(size);
+        window::shows(self.window, size);
         tracing::info!("PC renderer: the window shows {}x{} of format {} now", size[0], size[1], format.0);
         Ok(())
     }

@@ -8,10 +8,11 @@ use std::sync::atomic::Ordering::{AcqRel, Acquire, Release};
 use std::sync::atomic::{AtomicBool, AtomicIsize, AtomicU32, AtomicU64};
 use std::sync::{Mutex, OnceLock};
 
-use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, RECT, WPARAM};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::{
-    DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL,
-    MONITOR_DEFAULTTOPRIMARY, MONITORINFO, MONITORINFOEXW, MonitorFromRect, MonitorFromWindow,
+    BLACK_BRUSH, ClientToScreen, DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW, ExcludeClipRect, FillRect, GetMonitorInfoW,
+    GetStockObject, GetWindowDC, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITOR_DEFAULTTONULL, MONITOR_DEFAULTTOPRIMARY, MONITORINFO,
+    MONITORINFOEXW, MonitorFromRect, MonitorFromWindow, ReleaseDC,
 };
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{MAPVK_VK_TO_VSC_EX, MapVirtualKeyW, VK_F10};
 use windows_sys::Win32::UI::WindowsAndMessaging::*;
@@ -90,6 +91,8 @@ pub(crate) fn covers(whole: bool) {
 
 /// A message of ours: it is to be as [`covers`] says.
 const COVERS: u32 = WM_APP + 0x850;
+/// The renderer changed the picture size. Recalculate the client area on the window's thread.
+const REFIT: u32 = COVERS + 1;
 
 /// Presses a key and lets it go, the way Windows tells the window of it. (For scenes.)
 pub(crate) fn press(vk: u8) {
@@ -129,6 +132,76 @@ fn place(picture: [i32; 2], work: &RECT, frame: [i32; 2]) -> RECT {
     let [w, h] = [inside[0] + frame[0], inside[1] + frame[1]];
     let (left, top) = (work.left + (room[0] - w) / 2, work.top + (room[1] - h) / 2);
     RECT { left, top, right: left + w, bottom: top + h }
+}
+
+/// Fits the picture inside a fullscreen window. Windows uses this rectangle both to present and to locate client mouse input.
+fn fullscreen_client(outer: &RECT, [w, h]: [i32; 2]) -> RECT {
+    let [across, down] = size(outer);
+    if w <= 0 || h <= 0 || across <= 0 || down <= 0 {
+        return *outer;
+    }
+    let [w, h, across, down] = [w, h, across, down].map(i64::from);
+    let [width, height] = if across * h > down * w {
+        [(down * w + h / 2) / h, down]
+    } else {
+        [across, (across * h + w / 2) / w]
+    }
+    .map(|n| n.max(1) as i32);
+    // Bars of one hundredth or less (1366x768) are not worth a picture that covers less than its screen.
+    if (across as i32 - width) * 100 <= across as i32 && (down as i32 - height) * 100 <= down as i32 {
+        return *outer;
+    }
+    let left = outer.left + (across as i32 - width) / 2;
+    let top = outer.top + (down as i32 - height) / 2;
+    RECT { left, top, right: left + width, bottom: top + height }
+}
+
+/// Paints just the bars outside the client area.
+fn paint_bars(window: HWND) {
+    let (mut outer, mut client, mut origin) = (RECT::default(), RECT::default(), POINT::default());
+    // SAFETY: geometry and a DC for the current window. The DC is released before returning.
+    unsafe {
+        if GetWindowRect(window, &mut outer) == 0 || GetClientRect(window, &mut client) == 0
+            || size(&outer) == size(&client) || ClientToScreen(window, &mut origin) == 0
+        {
+            return;
+        }
+        let dc = GetWindowDC(window);
+        if dc.is_null() {
+            return;
+        }
+        let (x, y) = (origin.x - outer.left, origin.y - outer.top);
+        if ExcludeClipRect(dc, x, y, x + client.right, y + client.bottom) != 0 {
+            let [right, bottom] = size(&outer);
+            let bounds = RECT { left: 0, top: 0, right, bottom };
+            FillRect(dc, &bounds, GetStockObject(BLACK_BRUSH));
+        }
+        ReleaseDC(window, dc);
+    }
+}
+
+fn refit(window: HWND) {
+    // SAFETY: the game's window, on its own thread. Only the client area needs to be recalculated.
+    unsafe {
+        SetWindowPos(window, std::ptr::null_mut(), 0, 0, 0, 0, SWP_NOMOVE | SWP_NOSIZE | SWP_NOZORDER | SWP_NOACTIVATE | SWP_FRAMECHANGED);
+    }
+}
+
+fn fullscreen_frame(window: HWND, message: u32, lparam: LPARAM, picture: [i32; 2]) -> Option<LRESULT> {
+    match message {
+        WM_NCCALCSIZE if lparam != 0 => {
+            // SAFETY: Windows supplies a RECT, or NCCALCSIZE_PARAMS with the proposed RECT first.
+            let area = unsafe { &mut *(lparam as *mut RECT) };
+            *area = fullscreen_client(area, picture);
+            Some(0)
+        }
+        WM_NCPAINT => {
+            paint_bars(window);
+            Some(0)
+        }
+        WM_NCACTIVATE => Some(1),
+        _ => None,
+    }
 }
 
 /// A screen: all of it, and what the taskbar leaves of it.
@@ -282,6 +355,9 @@ extern "system" fn create(
         // (Before anybody can ask for it.)
         look_at_screen(window, true);
         WINDOW.store(window as isize, Release);
+        if whole {
+            refit(window);
+        }
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }
     window
@@ -365,6 +441,16 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
         }
         return Some(0);
     }
+    let whole = WHOLE.load(Acquire);
+    if message == REFIT {
+        if whole && !is_small(window) {
+            refit(window);
+        }
+        return Some(0);
+    }
+    if whole && let Some(answer) = fullscreen_frame(window, message, lparam, picture()) {
+        return Some(answer);
+    }
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
@@ -377,9 +463,8 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if matches!(message, WM_DISPLAYCHANGE | WM_WINDOWPOSCHANGED) && !is_small(window) {
         look_at_screen(window, message == WM_DISPLAYCHANGE);
     }
-    let whole = WHOLE.load(Acquire);
     match message {
-        // (All of it is painted anew with every frame.)
+        // (The client area is painted anew with every frame.)
         WM_ERASEBKGND => return Some(1),
         WM_DISPLAYCHANGE | WM_DPICHANGED if whole && !is_small(window) => cover(window, SWP_NOACTIVATE),
         // SAFETY: Windows sends the place it proposes along.
@@ -418,8 +503,15 @@ pub(crate) fn lives(window: usize) -> bool {
 }
 
 /// It shows pictures of this size from here on.
-pub(crate) fn shows([width, height]: [u32; 2]) {
-    PICTURE.store(u64::from(width) << 32 | u64::from(height), Release);
+pub(crate) fn shows(window: usize, [width, height]: [u32; 2]) {
+    if handle() != Some(window) {
+        return;
+    }
+    let size = u64::from(width) << 32 | u64::from(height);
+    if PICTURE.swap(size, AcqRel) != size && WHOLE.load(Acquire) {
+        // SAFETY: an asynchronous message without borrowed data for the game's window.
+        unsafe { PostMessageA(window as HWND, REFIT, 0, 0) };
+    }
 }
 
 /// How many pictures a second the screen it is on shows; before there is a window, the one it will be on.
@@ -456,6 +548,57 @@ mod tests {
         assert_eq!(at(place([1280, 720], &rect(0, 0, 2560, 1400), [16, 40])), [632, 320, 1928, 1080]);
         // As large as the screen: smaller, with its shape kept.
         assert_eq!(at(place([2560, 1440], &rect(100, 0, 2660, 1400), [16, 40])), [163, 0, 2596, 1400]);
+    }
+
+    #[test]
+    fn fullscreen_fits_the_picture_to_the_monitor() {
+        let of = |outer, picture| {
+            let client = fullscreen_client(&outer, picture);
+            [client.left, client.top, client.right, client.bottom]
+        };
+        let picture = [2560, 1440];
+        assert_eq!(of(rect(0, 0, 2560, 1440), picture), [0, 0, 2560, 1440]);
+        assert_eq!(of(rect(0, 0, 3440, 1440), picture), [440, 0, 3000, 1440]);
+        assert_eq!(of(rect(-5120, 0, 0, 1440), picture), [-3840, 0, -1280, 1440]);
+        assert_eq!(of(rect(0, 0, 2560, 1600), picture), [0, 80, 2560, 1520]);
+        assert_eq!(of(rect(0, 0, 3440, 1440), [1280, 720]), [440, 0, 3000, 1440]);
+        assert_eq!(of(rect(0, 0, 1920, 1080), picture), [0, 0, 1920, 1080]);
+        assert_eq!(of(rect(0, 0, 1366, 768), picture), [0, 0, 1366, 768]);
+        assert_eq!(of(rect(0, 0, 3440, 1440), [0, 0]), [0, 0, 3440, 1440]);
+    }
+
+    #[test]
+    fn windows_maps_the_cursor_to_the_fitted_client_area() {
+        use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
+        use windows_sys::Win32::System::LibraryLoader::GetModuleHandleW;
+        use windows_sys::w;
+
+        extern "system" fn procedure(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> LRESULT {
+            fullscreen_frame(window, message, lparam, [2560, 1440])
+                // SAFETY: the original message for this test window.
+                .unwrap_or_else(|| unsafe { DefWindowProcW(window, message, wparam, lparam) })
+        }
+
+        // SAFETY: a private class and a hidden test window on this thread, destroyed before the class is unregistered.
+        let (measured, cursor) = unsafe {
+            let class = w!("hustler-fullscreen-client-test");
+            let instance = GetModuleHandleW(std::ptr::null());
+            let registered = RegisterClassW(&WNDCLASSW { lpfnWndProc: Some(procedure), hInstance: instance, lpszClassName: class, ..Default::default() });
+            assert_ne!(registered, 0);
+            let window = CreateWindowExW(0, class, w!(""), BARE, 0, 0, 3440, 1440, std::ptr::null_mut(), std::ptr::null_mut(), instance, std::ptr::null());
+            assert!(!window.is_null());
+            let mut client = RECT::default();
+            let measured = (GetClientRect(window, &mut client), size(&client));
+            let cursor = [0, 440, 1720, 3000].map(|x| {
+                let mut at = POINT { x, y: 720 };
+                (ScreenToClient(window, &mut at), [at.x, at.y])
+            });
+            DestroyWindow(window);
+            UnregisterClassW(class, instance);
+            (measured, cursor)
+        };
+        assert_eq!(measured, (1, [2560, 1440]));
+        assert_eq!(cursor, [(1, [-440, 720]), (1, [0, 720]), (1, [1280, 720]), (1, [2560, 720])]);
     }
 
     #[test]

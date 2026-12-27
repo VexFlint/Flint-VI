@@ -125,7 +125,7 @@ const NVIDIA_SITES: [u64; 11] = [
     0xb16efc, 0xfd7e09, 0x4606d3, 0xb0c23c, 0xb0b8ec, 0xfdb245,
 ];
 const NVIDIA_CAUSE: &str = "The game crashed inside the NVIDIA driver. This address matches a known fault in the background shader compiler of the 621 drivers.";
-const NVIDIA_STEPS: &[&str] = &["Install NVIDIA driver 617.42. In our reports, this crash is much rarer with it.", "Turning off frame generation may make this crash less likely."];
+const NVIDIA_STEPS: &[&str] = &["Install NVIDIA driver 617.42. In our reports, this crash is much rarer with it.", "Choose 2x or turn off frame generation. In our reports, this crash is more common with 3x and 4x."];
 /// For a run of the native renderer.
 pub(super) const NATIVE_STEP: &str = "The native renderer is experimental. Choose Normal under Settings → Graphics → Renderer.";
 
@@ -257,7 +257,7 @@ pub(super) fn classify(
             && site.is_some_and(|(name, offset)| {
                 name.starts_with("larp-image-")
                     && name.ends_with(".dll")
-                    && matches!(offset, 0x2215c35 | 0x23cf683)
+                    && matches!(offset, 0x2215c35 | 0x23cf683 | 0x29e0880)
             }),
     };
     let &Rule(id, _, confidence, likely_cause, steps) = RULES
@@ -722,7 +722,7 @@ mod tests {
             assert_eq!(crash.id, "nvidia-driver", "{site}");
             assert!(crash.likely_cause.contains("background shader compiler"));
             assert_eq!(crash.next_steps[0], NVIDIA_STEPS[0]);
-            assert!(crash.next_steps[1].contains("may make this crash less likely"));
+            assert!(crash.next_steps[1].contains("more common with 3x and 4x"));
             let message = crash.message();
             assert!(message.lines().eq([crash.likely_cause].into_iter().chain(crash.next_steps[..2].iter().copied())), "{message}");
         }
