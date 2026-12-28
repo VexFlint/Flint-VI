@@ -1,0 +1,48 @@
+name: DXC probe
+on:
+  push:
+    branches: ['diag/dxc-versions']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Compile the changed shaders with each official DXC
+        shell: pwsh
+        run: |
+          $tools = @()
+          Get-ChildItem 'C:\Program Files (x86)\Windows Kits\10\bin\*\x64\dxc.exe' | ForEach-Object { $tools += [pscustomobject]@{ Name = "kit $($_.Directory.Parent.Name)"; Exe = $_.FullName } }
+          $packs = @()
+          foreach ($v in '10.0.26100.1','10.0.26100.1742','10.0.26100.3916','10.0.26100.4188','10.0.26100.4654','10.0.26100.4948','10.0.26100.6584','10.0.26100.6901','10.0.26100.7175','10.0.26100.7463','10.0.26100.7627','10.0.26100.7705','10.0.26100.8249','10.0.26100.9169','10.0.26100.9457') { $packs += ,@('microsoft.windows.sdk.buildtools', $v) }
+          foreach ($v in '1.8.2407.12','1.8.2502.8','1.8.2505.32','1.9.2602.17','1.9.2602.24') { $packs += ,@('microsoft.direct3d.dxc', $v) }
+          foreach ($p in $packs) {
+            $n, $v = $p
+            $zip = "$env:RUNNER_TEMP\$n.$v.zip"; $dir = "$env:RUNNER_TEMP\$n.$v"
+            try { Invoke-WebRequest "https://api.nuget.org/v3-flatcontainer/$n/$v/$n.$v.nupkg" -OutFile $zip; Expand-Archive $zip $dir -Force } catch { "skip $n $v : $_"; continue }
+            $exe = Get-ChildItem $dir -Recurse -Filter dxc.exe | Where-Object FullName -match 'x64' | Select-Object -First 1
+            if ($exe) { $tools += [pscustomobject]@{ Name = "$n $v"; Exe = $exe.FullName } }
+            Remove-Item $zip
+          }
+          $want = Get-Content .github/dxc-wanted.txt | ForEach-Object { $h, $f = $_ -split ' '; [pscustomobject]@{ Hash = $h; File = $f } }
+          $done = @{}
+          foreach ($t in $tools) {
+            $key = (Get-FileHash (Join-Path (Split-Path $t.Exe) 'dxcompiler.dll')).Hash
+            if ($done[$key]) { "$($t.Name): same as $($done[$key])"; continue }
+            $done[$key] = $t.Name
+            $ok = $want | ForEach-Object -ThrottleLimit 4 -Parallel {
+              $exe = $using:t.Exe; $w = $_; $out = "$env:RUNNER_TEMP\$([guid]::NewGuid()).dxil"
+              $stem = (Split-Path $w.File -Leaf) -replace '\.dxil$',''
+              $src = Get-ChildItem shaders -Recurse -Filter "$stem.hlsl" | Select-Object -First 1
+              $prof = if ($stem -match 'pixel') { 'ps_6_6' } else { 'cs_6_6' }
+              $opt = if ($w.File -match 'nvidia-od') { '-Od' } else { '-O3' }
+              & $exe -nologo -T $prof -E main -HV 2021 $opt -Qstrip_reflect (Resolve-Path $src.FullName -Relative) -Fo $out 2>$null
+              if ((Test-Path $out) -and (Get-FileHash $out).Hash -eq $w.Hash) { $w.File }
+            }
+            $ver = (& $t.Exe --version | Select-Object -First 1)
+            "$($t.Name) [$ver]: $(@($ok).Count)/$(@($want).Count) $((@($ok) | Sort-Object) -join ' ')"
+          }
