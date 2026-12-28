@@ -98,6 +98,17 @@ pub fn with_pso_context<T>(context: PsoContext, call: impl FnOnce() -> T) -> T {
     call()
 }
 
+/// The seconds the graphics card has been waited for at this moment, if it is
+/// ([`card_wait_from`]).
+static CARD_WAIT: std::sync::OnceLock<fn() -> Option<u64>> = std::sync::OnceLock::new();
+
+/// Has the report of an unhandled exception say whether a wait for the card
+/// was under way. `seconds` runs in the fault handler: it may only read plain
+/// values, with no lock, wait or allocation.
+pub fn card_wait_from(seconds: fn() -> Option<u64>) {
+    let _ = CARD_WAIT.set(seconds);
+}
+
 /// The file crash reports are appended to, besides being printed.
 static LOG: std::sync::OnceLock<std::path::PathBuf> = std::sync::OnceLock::new();
 // Opening a path can allocate. Keep an append handle ready for SEH.
@@ -127,8 +138,19 @@ pub fn log_crashes_to(file: std::path::PathBuf) {
 /// the crash log even if the launcher closed its stderr pipe.
 pub fn log_crash(text: &str) {
     larp_core::logging::flush();
+    save_crash(text);
+    print_crash(text);
+}
+
+/// The crash log's part of [`log_crash`] alone: it waits for no reader, as
+/// stderr may.
+pub fn save_crash(text: &str) {
+    append_to_log(&format!("{text}\n{}", title_output()));
+}
+
+/// The other part of [`log_crash`].
+pub fn print_crash(text: &str) {
     let text = format!("{text}\n{}", title_output());
-    append_to_log(&text);
     let _ = std::io::stderr().write_all(text.as_bytes());
 }
 
@@ -141,12 +163,26 @@ fn open_crash_log(path: &std::path::Path) -> std::io::Result<std::fs::File> {
 
 fn append_to_log(text: &str) {
     let Some(file) = LOG.get() else { return };
+    let now = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(0, |d| d.as_secs());
+    append_record(file, now, std::process::id(), text);
+}
+
+// Several threads can fail at once (a removed device fails every list
+// reset). Writing the header and text separately let records of different
+// threads interleave ("unix time unix time 17\u202617\u2026") and the launcher could
+// no longer find this run's record. Build the record first and append it in
+// one write: an append-only handle places each write whole at the end.
+fn append_record(file: &std::path::Path, now: u64, process: u32, text: &str) {
+    let record = format!("unix time {now}, process {process}\n{text}\n");
     if let Ok(mut f) = open_crash_log(file) {
-        write_header(&mut f);
-        let _ = writeln!(f, "{text}");
+        let _ = f.write_all(record.as_bytes());
     }
 }
 
+/// The record header for the exception path, which must not allocate:
+/// formatted into a fixed buffer and written in one call.
 fn write_header(file: &mut impl Write) {
     let now = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -481,6 +517,177 @@ fn sse4a(code: &[u8], xmm: &mut [M128A; 16]) -> Option<usize> {
     Some(len)
 }
 
+/// The break of the frame pools' "no room" in retail `1.0.2.1` (`b99f876b74d4a77f`),
+/// the bytes there, the place the function reads a pool's state at, and its bytes.
+/// Ported from `paales/Darner` (`94172d25ee`, trustno1-coder, GPL-3.0-or-later).
+const POOL_BREAK: (usize, [u8; 5]) = (0x31f50, [0xcc, 0x48, 0x89, 0xe9, 0xe8]);
+const POOL_STATE_READ: (usize, [u8; 11]) = (
+    0x31ee0,
+    [0x48, 0x8d, 0x05, 0x59, 0xc4, 0x77, 0x07, 0x4e, 0x8b, 0x34, 0xe0],
+);
+/// Where the function goes on with the state in `r14` (behind the read and the test of
+/// its flag, which was set on the way to the break), and the six pools' states.
+const POOL_GOES_ON: usize = 0x31ef4;
+const POOL_STATES: usize = 0x77a_e340;
+/// How long [`pool_not_set_up_yet`] waits for the set-up.
+const POOL_WAIT: std::time::Duration = std::time::Duration::from_secs(10);
+
+/// What [`pool_goes_on`] found a breakpoint to be.
+#[derive(Debug, PartialEq, Eq)]
+enum PoolBreak {
+    /// Not the frame pools' break with a pool that was never set up: nothing done.
+    Other,
+    /// That break, and the pool's word stayed 0 for the whole wait.
+    NeverSetUp,
+    /// That break, and the word is written now: `r14` takes `state` and the thread
+    /// goes on at `at`.
+    GoesOn { state: u64, at: u64 },
+}
+
+/// [`pool_not_set_up_yet`] for a breakpoint at `at` with the title's `r12` (the pool)
+/// and `r14` (its word as the function read it): `site` names the module and offset
+/// there ([`module_of`]), `read` reads memory ([`diagnostic_read`]), `most` is how long
+/// the word is waited for.
+fn pool_goes_on(
+    at: usize,
+    r12: u64,
+    r14: u64,
+    site: impl FnOnce() -> Option<String>,
+    read: impl Fn(usize, &mut [u8]) -> bool,
+    most: std::time::Duration,
+) -> PoolBreak {
+    // A word that was read as written is a pool with no room: the title's own matter.
+    if r14 != 0 || r12 >= 6 {
+        return PoolBreak::Other;
+    }
+    let Some(site) = site() else { return PoolBreak::Other };
+    if !site.starts_with("larp-image-b99f876b74d4a77f") || !site.ends_with("+0x31f50") {
+        return PoolBreak::Other;
+    }
+    let Some(base) = at.checked_sub(POOL_BREAK.0) else { return PoolBreak::Other };
+    let (mut here, mut code) = ([0u8; 5], [0u8; 11]);
+    if !read(at, &mut here)
+        || here != POOL_BREAK.1
+        || !read(base + POOL_STATE_READ.0, &mut code)
+        || code != POOL_STATE_READ.1
+    {
+        return PoolBreak::Other;
+    }
+    let word = base + POOL_STATES + r12 as usize * 8;
+    let state = || {
+        let mut bytes = [0u8; 8];
+        read(word, &mut bytes).then(|| u64::from_le_bytes(bytes))
+    };
+    match pool_written(state, most) {
+        Some(state) => PoolBreak::GoesOn { state, at: (base + POOL_GOES_ON) as u64 },
+        None => PoolBreak::NeverSetUp,
+    }
+}
+
+/// A pool's word once it is written (not 0), read with `state` a millisecond apart for
+/// at most `most`: `None` when it stays 0 that long or cannot be read.
+fn pool_written(state: impl Fn() -> Option<u64>, most: std::time::Duration) -> Option<u64> {
+    let started = std::time::Instant::now();
+    loop {
+        match state()? {
+            0 if started.elapsed() < most => std::thread::sleep(std::time::Duration::from_millis(1)),
+            0 => return None,
+            now => return Some(now),
+        }
+    }
+}
+
+/// At startup, a thread can allocate from a frame pool (`+0x31ee0`) before the title's
+/// set-up (`+0xcc8570`) has written its state word at `+0x77ae340`, hitting `int3` at
+/// `+0x31f50` with `r14 == 0`. Waits for the set-up word to become non-zero and resumes
+/// behind the read with the new state in `r14`. A pool that was set up and full is left
+/// untouched.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn pool_not_set_up_yet(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let started = std::time::Instant::now();
+    let site = || module_of(at).map(|text| text.to_string());
+    match pool_goes_on(at, context.R12, context.R14, site, diagnostic_read, POOL_WAIT) {
+        PoolBreak::Other => false,
+        PoolBreak::NeverSetUp => {
+            tracing::warn!(
+                pool = context.R12,
+                "the title asked a frame pool that was never set up, and it still is not: its stop stands"
+            );
+            false
+        }
+        PoolBreak::GoesOn { state, at } => {
+            static TOLD: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+            if TOLD.fetch_add(1, std::sync::atomic::Ordering::Relaxed) < 8 {
+                tracing::warn!(
+                    pool = context.R12,
+                    waited_ms = started.elapsed().as_millis() as u64,
+                    "the title asked a frame pool before its set-up had written it: waited for the set-up, and the allocation goes on"
+                );
+            }
+            (context.R14, context.Rip) = (state, at);
+            true
+        }
+    }
+}
+
+/// Title `int3`s always stepped over: a break only for a debugger, after which the
+/// title's own code jumps directly to its normal return (`int3; jmp short`).
+/// `b99f876b74d4a77f+0x2279daa`: after three or more slow frames that none of its listed
+/// jobs explains, the frame-stall watchdog breaks then jumps to its normal return.
+/// Ported from `paales/Darner` (`973d06ffa8`, trustno1-coder, GPL-3.0-or-later).
+const ALWAYS_STEPPED_OVER: [(&str, &str); 1] = [("larp-image-b99f876b74d4a77f", "+0x2279daa")];
+
+/// Whether `site` (`module+0xoffset`, [`module_of`]) is one of [`ALWAYS_STEPPED_OVER`],
+/// with the short jump (`0xeb`) after its `int3` (`0xcc`) that makes it only a break.
+fn always_stepped_over(site: &str, code: [u8; 2]) -> bool {
+    code == [0xcc, 0xeb]
+        && ALWAYS_STEPPED_OVER
+            .iter()
+            .any(|(image, offset)| site.starts_with(image) && site.ends_with(offset))
+}
+
+/// Steps over the known frame-stall watchdog `int3; jmp short` at `+0x2279daa`, logging
+/// once per site.
+///
+/// # Safety
+/// `info` is the exception pointers the system passed to the handler.
+unsafe fn step_over_frame_stall(info: *mut EXCEPTION_POINTERS) -> bool {
+    // SAFETY: the system passes valid exception pointers.
+    let (record, context) = unsafe { (&*(*info).ExceptionRecord, &mut *(*info).ContextRecord) };
+    if record.ExceptionCode != EXCEPTION_BREAKPOINT {
+        return false;
+    }
+    let at = record.ExceptionAddress as usize;
+    let Some(code) = diagnostic_bytes::<2>(at) else {
+        return false;
+    };
+    let Some(site) = module_of(at) else {
+        return false;
+    };
+    if !always_stepped_over(site.as_str(), code) {
+        return false;
+    }
+    static SEEN: std::sync::Mutex<Vec<usize>> = std::sync::Mutex::new(Vec::new());
+    let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+    if !seen.contains(&at) {
+        seen.push(at);
+        tracing::warn!(
+            site = site.as_str(),
+            "the title's frame-stall break (int3) was stepped over, as a debugger would"
+        );
+    }
+    context.Rip = at as u64 + 1;
+    true
+}
+
 pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i32 {
     // A fault inside the heap-corruption report (its unwind reading a
     // damaged frame) must not enter recovery, emulation or another report.
@@ -492,6 +699,24 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
     if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
         // SAFETY: the faulting thread's context for this exception.
         && crate::parachute_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    if fault.ExceptionCode == EXCEPTION_ACCESS_VIOLATION
+        // SAFETY: the faulting thread's context for this exception.
+        && (crate::kind_lookup_guard::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            // SAFETY: as above.
+            || crate::script_guard::recover(fault, unsafe { &mut *(*info).ContextRecord }))
+    {
+        return -1; // EXCEPTION_CONTINUE_EXECUTION
+    }
+    if fault.ExceptionCode == EXCEPTION_BREAKPOINT
+        // SAFETY: the faulting thread's context for this exception.
+        && (crate::frame_batch_take::recover(fault, unsafe { &mut *(*info).ContextRecord })
+            // SAFETY: as above.
+            || unsafe { pool_not_set_up_yet(info) }
+            // SAFETY: as above.
+            || unsafe { step_over_frame_stall(info) })
     {
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
@@ -508,10 +733,78 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
         return -1; // EXCEPTION_CONTINUE_EXECUTION
     }
     if is_fatal(fault.ExceptionCode) {
-        // SAFETY: as above.
-        unsafe { report("first-chance exception", info, false) };
+        match first_chance_verdict(&FIRST_CHANCE_SITES, fault.ExceptionCode, fault.ExceptionAddress as usize) {
+            // SAFETY: as above.
+            FirstChance::Report => unsafe { report("first-chance exception", info, false, None) },
+            FirstChance::Quiet => {}
+            FirstChance::Repeated(n) => report_repeated(fault.ExceptionCode as u32, fault.ExceptionAddress as usize, n),
+        }
     }
     EXCEPTION_CONTINUE_SEARCH
+}
+
+/// The faulting instructions whose first-chance exceptions are counted.
+/// A loaded mod that catches its own access violations can raise thousands
+/// a second (#4772); a full report with a stack walk for each one costs the
+/// frame more than the fault. Past the table's size every site is reported.
+const FIRST_CHANCE_SITE_COUNT: usize = 64;
+/// Full reports for one faulting instruction; later ones only count, with a
+/// one-line summary at each power of two.
+const FIRST_CHANCE_REPORTS_PER_SITE: u32 = 8;
+
+struct FirstChanceSite {
+    at: std::sync::atomic::AtomicUsize,
+    seen: std::sync::atomic::AtomicU32,
+}
+
+impl FirstChanceSite {
+    const fn new() -> Self {
+        Self { at: std::sync::atomic::AtomicUsize::new(0), seen: std::sync::atomic::AtomicU32::new(0) }
+    }
+}
+
+static FIRST_CHANCE_SITES: [FirstChanceSite; FIRST_CHANCE_SITE_COUNT] =
+    [const { FirstChanceSite::new() }; FIRST_CHANCE_SITE_COUNT];
+
+#[derive(Debug, PartialEq, Eq)]
+enum FirstChance {
+    /// The full report.
+    Report,
+    /// Counted only.
+    Quiet,
+    /// A one-line summary: the site has been seen this many times.
+    Repeated(u32),
+}
+
+/// What a first-chance exception `code` at `at` gets: lock-free, so it is
+/// safe in the vectored handler on any thread. Only access violations are
+/// limited, the repeating fault of #4772. Every other code keeps its full
+/// report: a heap corruption needs the preopened heap report, and a stack
+/// overflow the report that skips module lookup ([`report`]), which the
+/// one-line summary's [`location`] would not.
+fn first_chance_verdict(sites: &[FirstChanceSite], code: i32, at: usize) -> FirstChance {
+    use std::sync::atomic::Ordering;
+    if code != EXCEPTION_ACCESS_VIOLATION || at == 0 {
+        return FirstChance::Report;
+    }
+    for site in sites {
+        let owner = match site.at.compare_exchange(0, at, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => at,
+            Err(current) => current,
+        };
+        if owner != at {
+            continue;
+        }
+        let n = site.seen.fetch_add(1, Ordering::Relaxed).saturating_add(1);
+        return if n <= FIRST_CHANCE_REPORTS_PER_SITE {
+            FirstChance::Report
+        } else if n.is_power_of_two() {
+            FirstChance::Repeated(n)
+        } else {
+            FirstChance::Quiet
+        };
+    }
+    FirstChance::Report
 }
 
 /// For an unhandled-exception filter: reports the exception that is about
@@ -520,8 +813,11 @@ pub(crate) unsafe extern "system" fn handler(info: *mut EXCEPTION_POINTERS) -> i
 /// # Safety
 /// `info` comes from the system, for an exception being dispatched.
 pub unsafe fn report_unhandled(info: *const EXCEPTION_POINTERS) {
+    // Asked once, before anything waits or is written: the wait may end or go
+    // on meanwhile, and the file and stderr must say the same.
+    let card_wait = CARD_WAIT.get().and_then(|seconds| seconds());
     // SAFETY: forwarded from the caller.
-    unsafe { report("unhandled exception", info, true) };
+    unsafe { report("unhandled exception", info, true, card_wait) };
 }
 
 /// Diagnostic pointers may be stale. Let Windows check the source range and
@@ -547,7 +843,7 @@ fn diagnostic_read(address: usize, bytes: &mut [u8]) -> bool {
     ok != 0 && copied == bytes.len()
 }
 
-fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
+pub(crate) fn diagnostic_bytes<const N: usize>(address: usize) -> Option<[u8; N]> {
     let mut bytes = [0; N];
     diagnostic_read(address, &mut bytes).then_some(bytes)
 }
@@ -795,6 +1091,23 @@ fn report_line(out: &mut dyn Write, line: &str) {
     let _ = out.write_all(b"\n");
 }
 
+/// One line for a first-chance exception site past its full reports
+/// ([`first_chance_verdict`]), to stderr only.
+fn report_repeated(code: u32, at: usize, n: u32) {
+    report_to_sinks(None, &mut SehStderr, |out| {
+        report_line(
+            out,
+            fixed!(
+                1000,
+                "larp: repeated first-chance exception {code:#010x} at {} seen {n} times; reports after the first {} left out",
+                location(at).as_str(),
+                FIRST_CHANCE_REPORTS_PER_SITE
+            )
+            .as_str(),
+        )
+    });
+}
+
 /// At a title assertion the texture-request lists can show how wide a
 /// corrupting write was. Both the slot and the block may already be stale.
 fn report_tls(array: usize, index: u32, mut line: impl FnMut(&str)) -> Option<bool> {
@@ -840,7 +1153,7 @@ fn report_tls(array: usize, index: u32, mut line: impl FnMut(&str)) -> Option<bo
 
 /// # Safety
 /// See [`report_unhandled`].
-unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
+unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool, card_wait: Option<u64>) {
     // SAFETY: the system passes valid exception pointers.
     let (record, context) = unsafe { (&*(*info).ExceptionRecord, &*(*info).ContextRecord) };
     if record.ExceptionCode == HEAP_CORRUPTION {
@@ -878,7 +1191,7 @@ unsafe fn report(what: &str, info: *const EXCEPTION_POINTERS, to_file: bool) {
             );
             return;
         }
-        report_details(what, record, context, to_file, &mut line);
+        report_details(what, record, context, to_file, card_wait, &mut line);
     });
 }
 
@@ -888,6 +1201,7 @@ fn report_details(
     record: &windows_sys::Win32::System::Diagnostics::Debug::EXCEPTION_RECORD,
     context: &CONTEXT,
     to_file: bool,
+    card_wait: Option<u64>,
     line: &mut impl FnMut(&str),
 ) {
     let code = record.ExceptionCode;
@@ -918,6 +1232,10 @@ fn report_details(
     );
     if let Ok(Some(pso)) = PSO.try_with(std::cell::Cell::get) {
         line(fixed!(256, "  {pso}").as_str());
+    }
+    // The launcher reads this line, right behind the header.
+    if let Some(s) = card_wait {
+        line(fixed!(80, "  card wait under way: {s} s").as_str());
     }
     line(
         fixed!(
@@ -955,6 +1273,48 @@ fn report_details(
     walk_frames(*context, low, high, |i, pc| {
         line(fixed!(850, "  #{i:<2} {}", location(pc as usize)).as_str());
     });
+    if let Some(counts) = crate::script_guard::counts() {
+        line(fixed!(256, "  {counts}").as_str());
+    }
+    if let Some(read) = crate::script_report::empty_read(record, context) {
+        let mut text: Text<256> = "  script".into();
+        let _ = match read.script {
+            Some((id, at)) => write!(text, " {id:#010x} at {at:#x}, stack"),
+            None => write!(text, " unknown, stack"),
+        };
+        for slot in read.stack {
+            let _ = match slot {
+                Some(value) => write!(text, " {value:#x}"),
+                None => write!(text, " unreadable"),
+            };
+        }
+        line(text.as_str());
+        if let Some((kind, slot, args)) = read.method {
+            line(fixed!(128, "  script called method {kind:#x} slot {slot}, {args} arguments, on no object").as_str());
+        }
+        if read.callers[0].is_some() {
+            let mut text: Text<256> = "  script called from".into();
+            for (id, at) in read.callers.into_iter().flatten() {
+                let _ = write!(text, " {id:#010x} at {at:#x},");
+            }
+            line(text.as_str().trim_end_matches(','));
+        }
+        if let Some(code) = read.code {
+            let mut text: Text<400> = "  script code up to there: ".into();
+            for byte in code {
+                let _ = write!(text, "{byte:02x}");
+            }
+            line(text.as_str());
+        }
+        // The published count stops at 16. The whole title's queue, not this script's.
+        match read.backlog {
+            Some((waiting, ms)) => {
+                let more = if waiting >= 16 { " or more" } else { "" };
+                line(fixed!(128, "  storage reads queued in the title: {waiting}{more}, oldest for {ms} ms").as_str());
+            }
+            None => line("  storage reads queued in the title: unknown"),
+        }
+    }
     if code == EXCEPTION_BREAKPOINT
         && let Some(index) = crate::tls::title_tls_index()
     {
@@ -1448,6 +1808,64 @@ mod heap_report {
 }
 
 #[cfg(test)]
+mod first_chance_tests {
+    use super::{
+        EXCEPTION_ACCESS_VIOLATION as AV, EXCEPTION_STACK_OVERFLOW, FATAL, FIRST_CHANCE_REPORTS_PER_SITE, FirstChance,
+        FirstChanceSite, HEAP_CORRUPTION, first_chance_verdict,
+    };
+
+    #[test]
+    fn only_access_violations_are_limited_at_an_exhausted_site() {
+        let sites = [const { FirstChanceSite::new() }; 4];
+        for _ in 0..=FIRST_CHANCE_REPORTS_PER_SITE * 4 {
+            first_chance_verdict(&sites, AV, 0x1000);
+        }
+        assert_ne!(first_chance_verdict(&sites, AV, 0x1000), FirstChance::Report);
+        for code in [HEAP_CORRUPTION, EXCEPTION_STACK_OVERFLOW] {
+            for _ in 0..100 {
+                assert_eq!(first_chance_verdict(&sites, code, 0x1000), FirstChance::Report, "{code:#x}");
+            }
+        }
+        for code in FATAL.into_iter().filter(|&code| code != AV) {
+            assert_eq!(first_chance_verdict(&sites, code, 0x1000), FirstChance::Report, "{code:#x}");
+        }
+    }
+
+    #[test]
+    fn a_repeating_site_is_reported_a_few_times_then_summarized() {
+        let sites = [const { FirstChanceSite::new() }; 4];
+        for _ in 0..FIRST_CHANCE_REPORTS_PER_SITE {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x1000), FirstChance::Report);
+        }
+        let mut summaries = Vec::new();
+        for _ in FIRST_CHANCE_REPORTS_PER_SITE..1024 {
+            match first_chance_verdict(&sites, AV, 0x1000) {
+                FirstChance::Quiet => {}
+                FirstChance::Repeated(n) => summaries.push(n),
+                FirstChance::Report => panic!("reported again past the limit"),
+            }
+        }
+        assert_eq!(summaries, [16, 32, 64, 128, 256, 512, 1024]);
+        // Another site still gets its own full reports.
+        assert_eq!(first_chance_verdict(&sites, AV, 0x2000), FirstChance::Report);
+    }
+
+    #[test]
+    fn a_full_table_and_a_null_address_still_report() {
+        let sites = [const { FirstChanceSite::new() }; 2];
+        for at in [0x10, 0x20] {
+            for _ in 0..=FIRST_CHANCE_REPORTS_PER_SITE {
+                first_chance_verdict(&sites, AV, at);
+            }
+        }
+        for _ in 0..100 {
+            assert_eq!(first_chance_verdict(&sites, AV, 0x30), FirstChance::Report);
+            assert_eq!(first_chance_verdict(&sites, AV, 0), FirstChance::Report);
+        }
+    }
+}
+
+#[cfg(test)]
 mod clwb_loop_tests {
     use super::*;
     use windows_sys::Win32::System::Diagnostics::Debug::{CONTEXT, EXCEPTION_RECORD};
@@ -1699,6 +2117,14 @@ mod report_tests {
             assert_eq!(log.matches(&evidence).count(), 3);
             assert!(log.find("larp: unhandled exception").unwrap() < log.find(&evidence).unwrap());
             assert!(log.find(&evidence).unwrap() < log.find("  rax ").unwrap());
+            // Asked once for each report: the same in the file and on stderr.
+            for text in [&*log, &*String::from_utf8_lossy(&output.stderr)] {
+                assert_eq!(text.matches("\n  card wait under way: ").count(), 3);
+                for s in 27..30 {
+                    assert!(text.contains(&format!("\n  card wait under way: {s} s\n")), "{s}: {text}");
+                }
+            }
+            assert!(log.find("  card wait ").unwrap() < log.find("  rax ").unwrap());
             assert!(log.contains("  #0  "));
             assert!(log.contains("  title said: first\n  title said: second\n"));
             assert!(log.contains("(C++ .J = 0x8007000e thrown)"));
@@ -1707,6 +2133,10 @@ mod report_tests {
         larp_core::logging::init();
         log_crashes_to(path.into());
         note_title_output("first\nsecond");
+        card_wait_from(|| {
+            static ASKED: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(27);
+            Some(ASKED.fetch_add(1, std::sync::atomic::Ordering::Relaxed))
+        });
         let image = throw_image(&[(".J", 0)]);
         let value = 0x8007_000e_u32;
         // SAFETY: zero is valid for these structures. The zero stack pointer
@@ -1830,6 +2260,34 @@ mod report_tests {
             report_line(out, "  #0  module+0x10");
         });
         assert_eq!(lines.get(), 2);
+    }
+
+    #[test]
+    fn concurrent_records_keep_whole_headers() {
+        let file = std::env::temp_dir().join(format!("larp-crash-records-{}.log", std::process::id()));
+        let _ = std::fs::remove_file(&file);
+        let body = "larp: host GPU failure: a host command list did not reset\n  title said: loading";
+        std::thread::scope(|s| {
+            for t in 0..8u32 {
+                let file = &file;
+                s.spawn(move || {
+                    for i in 0..50u64 {
+                        append_record(file, 1_797_353_951 + i, 21_032 + t, body);
+                    }
+                });
+            }
+        });
+        let text = std::fs::read_to_string(&file).unwrap();
+        let _ = std::fs::remove_file(&file);
+        let headers: Vec<&str> = text.lines().filter(|l| l.contains("unix time")).collect();
+        assert_eq!(headers.len(), 8 * 50);
+        for header in headers {
+            let rest = header.strip_prefix("unix time ").unwrap();
+            let (time, process) = rest.split_once(", process ").unwrap();
+            assert!(time.parse::<u64>().is_ok(), "{header:?}");
+            assert!(process.parse::<u32>().is_ok(), "{header:?}");
+        }
+        assert_eq!(text.matches(body).count(), 8 * 50);
     }
 
     #[test]
@@ -1984,6 +2442,103 @@ mod report_tests {
         assert!(lines[0].ends_with(&format!(" 0x2000{}", " unreadable".repeat(9))));
         // SAFETY: release the entire reservation.
         assert_ne!(unsafe { VirtualFree(pages, 0, MEM_RELEASE) }, 0);
+    }
+
+    #[test]
+    fn a_pool_asked_before_its_set_up_waits_for_the_word_and_no_longer_than_told() {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{Duration, Instant};
+
+        assert_eq!(
+            pool_written(|| Some(0x4000_0000_0000_0000), Duration::ZERO),
+            Some(0x4000_0000_0000_0000)
+        );
+        let word = std::sync::Arc::new(AtomicU64::new(0));
+        let writer = {
+            let word = word.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(Duration::from_millis(20));
+                word.store(0x0010_0000_0000_0000, Ordering::Release);
+            })
+        };
+        assert_eq!(
+            pool_written(|| Some(word.load(Ordering::Acquire)), Duration::from_secs(5)),
+            Some(0x0010_0000_0000_0000)
+        );
+        writer.join().unwrap();
+
+        let started = Instant::now();
+        assert_eq!(pool_written(|| Some(0), Duration::from_millis(30)), None);
+        assert!(started.elapsed() >= Duration::from_millis(30));
+        assert_eq!(pool_written(|| None, Duration::from_secs(5)), None);
+    }
+
+    fn pool_image(base: usize, word: u64) -> impl Fn(usize, &mut [u8]) -> bool {
+        move |at, buf: &mut [u8]| {
+            let from: &[u8] = if at == base + POOL_BREAK.0 {
+                &POOL_BREAK.1
+            } else if at == base + POOL_STATE_READ.0 {
+                &POOL_STATE_READ.1
+            } else if at == base + POOL_STATES + 8 {
+                &word.to_le_bytes()
+            } else {
+                return false;
+            };
+            buf.copy_from_slice(&from[..buf.len()]);
+            true
+        }
+    }
+
+    #[test]
+    fn the_pool_break_goes_on_only_for_a_pool_never_set_up_in_that_image() {
+        use std::time::Duration;
+        let base = 0x7ff8_0000_0000usize;
+        let at = base + POOL_BREAK.0;
+        let here = || Some("larp-image-b99f876b74d4a77f.dll+0x31f50".to_owned());
+        let size = 0x0040_0000_0000_0000u64;
+        let short = Duration::from_millis(5);
+
+        assert_eq!(
+            pool_goes_on(at, 1, 0, here, pool_image(base, size), short),
+            PoolBreak::GoesOn { state: size, at: (base + POOL_GOES_ON) as u64 }
+        );
+        let patched = || Some("larp-image-b99f876b74d4a77f-p2f9ea84c.dll+0x31f50".to_owned());
+        assert!(matches!(
+            pool_goes_on(at, 1, 0, patched, pool_image(base, size), short),
+            PoolBreak::GoesOn { .. }
+        ));
+        assert_eq!(pool_goes_on(at, 1, 0, here, pool_image(base, 0), short), PoolBreak::NeverSetUp);
+
+        let unasked = || -> Option<String> { panic!("not asked") };
+        assert_eq!(pool_goes_on(at, 1, size, unasked, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 6, 0, unasked, pool_image(base, size), short), PoolBreak::Other);
+        let elsewhere = || Some("larp-image-b99f876b74d4a77f.dll+0x131f50".to_owned());
+        assert_eq!(pool_goes_on(at, 1, 0, elsewhere, pool_image(base, size), short), PoolBreak::Other);
+        let other = || Some("larp-image-0000000000000000.dll+0x31f50".to_owned());
+        assert_eq!(pool_goes_on(at, 1, 0, other, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 1, 0, || None, pool_image(base, size), short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 1, 0, here, |_, _: &mut [u8]| false, short), PoolBreak::Other);
+        assert_eq!(pool_goes_on(at, 2, 0, here, pool_image(base, size), short), PoolBreak::NeverSetUp);
+    }
+
+    #[test]
+    fn the_pool_break_and_the_place_it_goes_on_from_are_one_function() {
+        assert_eq!(POOL_STATE_READ.0 + POOL_STATE_READ.1.len() + 9, POOL_GOES_ON);
+        assert!(POOL_GOES_ON < POOL_BREAK.0 && POOL_BREAK.0 - POOL_GOES_ON < 0x80);
+        assert_eq!(POOL_BREAK.1[0], 0xcc);
+    }
+
+    #[test]
+    fn the_frame_stall_break_is_always_stepped_over() {
+        assert!(always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0xcc, 0xeb]));
+        assert!(always_stepped_over(
+            "larp-image-b99f876b74d4a77f-p2f9ea84c.dll+0x2279daa",
+            [0xcc, 0xeb]
+        ));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0x90, 0xeb]));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x2279daa", [0xcc, 0xe8]));
+        assert!(!always_stepped_over("larp-image-b99f876b74d4a77f.dll+0x3e42541", [0xcc, 0xeb]));
+        assert!(!always_stepped_over("larp-image-0000000000000000.dll+0x2279daa", [0xcc, 0xeb]));
     }
 }
 

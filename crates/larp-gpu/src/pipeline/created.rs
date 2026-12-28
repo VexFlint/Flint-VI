@@ -53,6 +53,15 @@ use windows::core::PCSTR;
 use super::Shader;
 use super::host::GraphicsState;
 
+impl Shader {
+    /// The title's name of the program, as its container holds it. Here and not
+    /// in `pipeline.rs`: that file's text keys the kept inline variants
+    /// (`inline_v2::legacy_pass`).
+    pub(crate) fn title_name(&self) -> Option<&str> {
+        crate::cullfirst::program_name(&self.container)
+    }
+}
+
 const FILE: &str = "created-pipelines.bin";
 const TAG: &[u8; 8] = b"VICPSOS1";
 /// The containers of the listed creations' shaders, each behind its length.
@@ -383,11 +392,16 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
     // A corrupt line must neither end the scan at an invalid UTF-8 byte nor
     // grow the line buffer indefinitely. Accept LF, CRLF and a whole final
     // key without a terminator. Stop on a real read error.
-    const MAX_LINE: usize = 32 + 2 + 1; // key, CRLF, and one byte to detect an overlong line
+    // Use one read bound. Only the prefix check below decides where a
+    // text editor's UTF-8 signature is allowed.
+    const BOM: &[u8] = b"\xef\xbb\xbf";
+    const MAX_LINE: usize = BOM.len() + 32 + 2 + 1; // BOM, key, CRLF, overflow byte
+    let mut first = true;
     let mut keys = HashSet::new();
     let mut buf = Vec::with_capacity(MAX_LINE);
     loop {
         buf.clear();
+        let at_start = std::mem::take(&mut first);
         match (&mut reader).take(MAX_LINE as u64).read_until(b'\n', &mut buf) {
             Ok(0) | Err(_) => break,
             Ok(MAX_LINE) => {
@@ -398,7 +412,8 @@ fn read_key_lines(mut reader: impl BufRead) -> HashSet<String> {
             }
             Ok(_) => {}
         }
-        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(&buf);
+        let buf = if at_start { buf.strip_prefix(BOM).unwrap_or(&buf) } else { &buf };
+        let line = buf.strip_suffix(b"\r\n").or_else(|| buf.strip_suffix(b"\n")).unwrap_or(buf);
         if line.len() == 32 && line.iter().all(|b| matches!(b, b'0'..=b'9' | b'a'..=b'f')) {
             let key = std::str::from_utf8(line).expect("ASCII hex");
             if !keys.contains(key) {
@@ -510,7 +525,7 @@ fn parse_shaders(
     let mut stored = HashMap::new();
     let mut batch = Vec::new();
     let mut bytes = 0;
-    let threads = std::thread::available_parallelism().map_or(1, |n| n.get()).min(8);
+    let threads = larp_core::processors().map_or(1, |n| n.get()).min(8);
     let whole = read_records(input, SHADERS_TAG, |body| {
         // Do not pin spare capacity from incremental growth in a shared shader.
         body.shrink_to_fit();
@@ -1237,6 +1252,32 @@ mod tests {
         assert_eq!(records.len(), 1);
         assert_eq!(keys, HashSet::from([records[0].key()]));
         assert_eq!(saved, whole);
+    }
+
+    #[test]
+    fn pipeline_hints_accept_a_utf8_signature_only_at_byte_zero() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        for ending in ["", "\n", "\r\n"] {
+            let text = format!("\u{feff}{a}{ending}");
+            let reader = BufReader::with_capacity(1, text.as_bytes());
+            assert_eq!(read_key_lines(reader), HashSet::from([a.to_owned()]));
+        }
+        for prefix in ["", "\u{feff}", "\u{feff}\u{feff}"] {
+            let text = format!("{prefix}{a}0\n\u{feff}{a}\n{b}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([b.to_owned()]));
+        }
+    }
+
+    #[test]
+    fn embedded_signatures_reject_only_the_affected_hint() {
+        let a = "0123456789abcdef0123456789abcdef";
+        let b = "fedcba9876543210fedcba9876543210";
+        let c = "11111111111111111111111111111111";
+        for bad in [format!("\u{feff}{b}"), format!("{}\u{feff}{}", &b[..16], &b[16..])] {
+            let text = format!("{a}\r\n{bad}\r\n{c}");
+            assert_eq!(read_key_lines(text.as_bytes()), HashSet::from([a.to_owned(), c.to_owned()]));
+        }
     }
 
     #[test]

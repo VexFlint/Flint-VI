@@ -27,7 +27,7 @@ function readable(label, foreground, background) {
 
 test('both pickers offer seven named presets with Flint purple default', () => {
   assert.deepEqual(PALETTE_PRESETS.map(({ id, name }) => [id, name]), [
-    ['flint', 'Flint'], ['ember', 'Ember'], ['obsidian', 'Obsidian'], ['paper', 'Paper'],
+    ['flint', 'Flint'], ['ember', 'Sunset'], ['obsidian', 'Obsidian'], ['paper', 'Paper'],
     ['vice', 'Vice'], ['ocean', 'Ocean'], ['leonida', 'Leonida'],
   ])
   for (const { id, tokens, scheme } of PALETTE_PRESETS) {
@@ -87,6 +87,26 @@ test('theme defaults keep descriptions and warnings readable on their actual sur
 test('promo and donation styles are absent from shell stylesheets', () => {
   for (const sheet of [css('shell.css'), css('redesign.css')]) {
     assert.doesNotMatch(sheet, /\.rail-link|kofi|fluxer/i)
+  }
+})
+
+test('header and Play text stays readable on its own ink in every theme', () => {
+  const view = css('theme.css').split('The view behind the header')[1]
+  const redesign = css('redesign.css')
+  const accents = Object.fromEntries([...PALETTE_PRESETS, getPreset('zinc'), getPreset('chalk'), getPreset('ink')]
+    .map(({ id, tokens }) => [id, tokens]))
+  for (const [id, tokens] of Object.entries(accents)) {
+    const rules = view.split(`[data-theme="${id}"]`)[1].split('{')[1].split('}')[0]
+    const color = key => rgb(rules.split('--' + key + ': ')[1].split(';')[0])
+    readable(id + ' header', color('day'), color('night'))
+    readable(id + ' header hover', color('day'), color('nearer'))
+    // Accent pills run from --accent to --glow under one ink.
+    readable(id + ' accent end', rgb(tokens['accent-fg']), color('glow'))
+  }
+  for (const [selector, ink, ground] of [[".app-frame .nv[aria-selected='true']", 'night']]) {
+    const rules = redesign.split('\n' + selector + ' {')[1].split('}')[0]
+    assert.ok(rules.includes(`color: var(--${ink});`), selector)
+    if (ground) assert.ok(rules.includes(`background: var(--${ground});`), selector)
   }
 })
 

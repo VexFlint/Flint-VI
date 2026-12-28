@@ -28,7 +28,7 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
     let t = text.trim();
     let num = || t.parse::<f64>().ok();
     match s.target {
-        Target::UpscalerScale => num().filter(|v| (0.33..=1.0).contains(v)),
+        Target::UpscalerScale => choice(s, t).or_else(|| num().filter(|v| (0.33..=1.0).contains(v))),
         Target::Field { .. } => t
             .parse::<u32>()
             .ok()
@@ -52,11 +52,20 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
             _ => choice(s, t),
         },
         Target::TextureDetail | Target::FirstPerson
-            if matches!(t, "0" | "1") || (s.target == Target::TextureDetail && t == "2") =>
+            if matches!(t, "0" | "1" | "2") =>
         {
             num()
         }
-        Target::RayReconstruction | Target::RayRegeneration | Target::ScreenEffect(_) | Target::Hdr => {
+        Target::TextureSharpness => larp_gpu::parse_texture_sharpness(t).map(f64::from),
+        Target::RayReconstruction
+        | Target::RayRegeneration
+        | Target::ScreenEffect(_)
+        | Target::Hdr
+        | Target::FramePacing
+        | Target::AnisotropicFiltering
+        | Target::ShadowSmoothing
+        | Target::FullReflections
+        | Target::RawReflections => {
             match t.to_ascii_lowercase().as_str() {
                 "0" | "off" | "false" | "no" => Some(0.0),
                 "1" | "on" | "true" | "yes" => Some(1.0),
@@ -87,6 +96,13 @@ fn override_value(s: &Setting, text: &str) -> Option<f64> {
             (min..=1.5).contains(&n).then_some(n)
         }
         Target::HdrPaperWhite => larp_gpu::hdr::parse_paper_white(t).map(f64::from),
+        Target::ColorFilter => t
+            .strip_suffix('%')
+            .unwrap_or(t)
+            .trim()
+            .parse::<f64>()
+            .ok()
+            .filter(|v| (0.0..=100.0).contains(v)),
         _ => choice(s, t),
     }
 }
@@ -104,8 +120,83 @@ fn numeric_nis_override_matches_named_sharpener() {
     assert_ne!(numeric.fields["overrides"], "[]");
 }
 
+#[test]
+fn upscaler_scale_takes_a_mode_by_name() {
+    let fields = |ini: &str, value: &str| {
+        let s = Settings::resolve(ini, Console::SeriesX, |key| {
+            (key == "LARP_UPSCALER_SCALE").then(|| value.to_owned())
+        })
+        .unwrap();
+        (s.fields["quality"].clone(), s.fields["internalScale"].clone())
+    };
+    let wanted = ("\"performance\"".to_owned(), "50".to_owned());
+    for value in ["performance", " Performance ", "0.5"] {
+        assert_eq!(fields("", value), wanted, "{value}");
+        // The variable wins over the file, as in the game.
+        assert_eq!(fields("upscaler_mode=quality", value), wanted, "{value}");
+    }
+    // Neither a mode nor a part of the output size.
+    for value in ["nonsense", "0.2", "1.5"] {
+        assert_eq!(fields("upscaler_mode=quality", value), fields("upscaler_mode=quality", "quality"));
+    }
+}
+
+#[test]
+fn color_filter_takes_a_percentage() {
+    let overrides = |value: &str| {
+        Settings::resolve("", Console::SeriesX, |key| {
+            (key == "LARP_COLOR_FILTER").then(|| value.to_owned())
+        })
+        .unwrap()
+        .fields["overrides"]
+            .clone()
+    };
+    for value in ["50", "50%", " 50 % "] {
+        assert_eq!(overrides(value), r#"["color_filter=50%"]"#, "{value}");
+    }
+    // Between the menu's steps: the number the game uses.
+    assert_eq!(overrides("33"), r#"["color_filter=33"]"#);
+    for value in ["-1", "101", "nan", "inf", "warm"] {
+        assert_eq!(overrides(value), "[]", "{value}");
+    }
+}
+
+#[test]
+fn raw_reflections_take_only_the_switch_values() {
+    let overrides = |ini: &str, value: &str| {
+        Settings::resolve(ini, Console::SeriesX, |key| (key == "LARP_RR_RAW").then(|| value.to_owned()))
+            .map(|settings| settings.fields["overrides"].clone())
+    };
+    let on = overrides("", "1").unwrap();
+    assert!(on.contains("raw_reflections=on"), "{on}");
+    for value in ["on", "TRUE", "yes"] {
+        assert_eq!(overrides("", value).unwrap(), on);
+    }
+    // Not a value: the same as any other word that is none, whatever the file has.
+    for ini in ["", "raw_reflections=on", "raw_reflections=off"] {
+        assert_eq!(overrides(ini, "arm").ok(), overrides(ini, "nonsense").ok(), "{ini}");
+    }
+    assert_ne!(overrides("", "arm").ok(), Some(on));
+}
+
+#[test]
+fn frame_pacing_is_recorded_only_when_it_is_set() {
+    let overrides = |ini: &str, env: Option<&str>| {
+        Settings::resolve(ini, Console::SeriesX, |key| {
+            env.filter(|_| key == "LARP_FRAME_PACING").map(str::to_owned)
+        })
+        .unwrap()
+        .fields["overrides"]
+            .clone()
+    };
+    assert_eq!(overrides("", None), "[]");
+    assert_eq!(overrides("frame_pacing=off", None), r#"["frame_pacing=off"]"#);
+    assert_eq!(overrides("frame_pacing=on", Some("0")), r#"["frame_pacing=off"]"#);
+}
+
 fn weather(track: Option<&str>, fix: Option<&str>) -> Result<&'static str> {
-    match (track.map(str::trim), fix.map(str::trim)) {
+    let fix = fix.map(|value| value.trim().to_ascii_lowercase());
+    match (track.map(str::trim), fix.as_deref()) {
         (None, None) => Ok("track"),
         (None, Some("0" | "false" | "off")) => Ok("off"),
         (None, Some("1" | "true" | "on")) => Ok("on"),
@@ -150,7 +241,9 @@ impl Settings {
                 s.target,
                 Target::StickSensitivity(_)
                     | Target::StickCurve(_)
+                    | Target::PanelKey(_)
                     | Target::PanelScale
+                    | Target::PerfOverlay
                     | Target::PerfAlerts
                     | Target::RainFix
             ) {
@@ -232,7 +325,7 @@ impl Settings {
             ("fg", enabled("frame_generation").to_string()),
             (
                 "frameCap",
-                (values.get("frame_rate").copied().unwrap_or(0.0) as u32).to_string(),
+                (values.get("frame_rate").copied().unwrap_or(60.0) as u32).to_string(),
             ),
             ("hdr", enabled("hdr").to_string()),
             ("sync", sync.to_string()),

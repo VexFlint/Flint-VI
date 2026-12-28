@@ -13,6 +13,7 @@
 pub mod canvas;
 pub mod geometry;
 pub mod notice;
+pub mod pad;
 pub mod perf;
 pub mod settings;
 pub mod text;
@@ -25,6 +26,9 @@ pub use notice::Notice;
 pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};
+
+/// How round a panel's own corners are.
+pub(crate) const CORNER: f32 = 16.0;
 
 /// A number with its thousands separated: "3,798".
 pub fn count(value: u64) -> String {

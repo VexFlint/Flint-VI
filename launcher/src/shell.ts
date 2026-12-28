@@ -1,18 +1,24 @@
+import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { parents } from './pages/settings/sections'
 import { requiredSetupFailure, syncRunnerControls } from './runner-settings'
-import { actionbar, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
+import { actionbar, home, requestPlayAfterFocus, updateActionbar, updateTopbarLiveChip } from './actionbar'
 import { applyFirstRunPreset, applyGraphicsPreset, applyRecommended, resetExperimental, undoGraphicsPreset } from './graphics-presets'
 import { clearTrimUndo, handleFitAction } from './vram-fit'
 import { setPlayWhenDone } from './preparation'
-import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
+import { checkForUpdates, dismissUpdate, drawUpdateUi, guardRepeat, menuOpener, noteMenuOpener, placeMenu, positionUpdateMenu, showPreviousVersions, showUpdate, updateLocksClose } from './updates'
 import { icons, pathsReady } from './controls'
+import { refreshDisplays } from './displays'
 import { flashCopied, renderNotice, setNotice, updateSyncPill } from './feedback'
+import { openReport } from './reports'
 import { setLanguage, t } from './i18n'
 import { updateCrashCard } from './pages/crash-card'
 import { refreshBindings } from './pages/keybinds'
+import { resetPlaytime } from './pages/settings-launcher-rows'
+import { resetRemap } from './pages/remap'
 import { logsPage, renderLogActions, runLogAction } from './pages/logs'
+import { benchmarkPage } from './pages/benchmark'
 import { modsPage, refreshMods, runModAction } from './pages/mods'
-import { launchNotices, playHeading, playPage, updateFactsBar, updateQuickGraphics, updateShaderDrawer } from './pages/play'
+import { gameFileWarning, launchNotices, playHeading, playPage, shaderDrawer, updateFactsBar, updateHomeFacts, updateQuickGraphics, updateShaderDrawer } from './pages/play'
 import { acceptEarlierSaves, declineEarlierSaves, refreshSaveSources, runSaveAction, savesPage } from './pages/saves'
 import {
   drawSettingsTabContent,
@@ -47,6 +53,9 @@ import {
   normalizeHex,
   resolveEffectiveTokens,
 } from './palette'
+import { fadeIn } from './fade'
+import { noteNews } from './whats-new'
+import { backToTop, fixedPages, playPageOn, showPage, watchPages } from './long-page'
 import { changePath, pickPath, refreshReady } from './paths'
 import { refreshSettings, saveConfig, scheduleColorSave } from './persistence'
 import {
@@ -70,6 +79,7 @@ import { getCurrentWindow } from '@tauri-apps/api/window'
 const pages: Record<Tab, { label: string; icon: string; page: Page }> = {
   Play: { label: 'Play', icon: icons.play, page: playPage },
   Settings: { label: 'Settings', icon: icons.settings, page: settingsPage },
+  Benchmark: { label: 'Benchmark', icon: icons.benchmark, page: benchmarkPage },
   Saves: { label: 'Saves', icon: icons.folder, page: savesPage },
   Mods: { label: 'Mods', icon: icons.mods, page: modsPage },
   System: { label: 'System', icon: icons.setup, page: systemPage },
@@ -103,7 +113,7 @@ function scheduleSplashDismiss(): void {
     return
   }
   if (splashStartedAt === null) return
-  // Dissolve as soon as Dawn's 483ms animation completes (no extra hold).
+  // Dissolve as soon as the 480ms rise completes (no extra hold).
   const remaining = Math.max(0, 490 - (performance.now() - splashStartedAt))
   window.setTimeout(dismissSplashNow, remaining)
 }
@@ -136,8 +146,8 @@ function getPageTitleHtml(): string {
   return esc(state.tab === 'Play' ? playHeading()[0] : t(state.tab))
 }
 
-function getTopbarSubtitle(): string {
-  switch (state.tab) {
+function getTopbarSubtitle(tab: Tab = 'Settings'): string {
+  switch (tab) {
     case 'Play':
       return playHeading()[1]
     case 'System':
@@ -145,12 +155,14 @@ function getTopbarSubtitle(): string {
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
       if (state.process?.active && state.process.kind === 'play') {
-        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.')
+        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())
       }
       return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
     case 'Mods':
       return t('Changes apply the next time you play.')
+    case 'Benchmark':
+      return t('Measure frame rates with VIrage and compare runs.')
     case 'Saves':
       return t('Flint backs up your saves before every import or update.')
     case 'Logs':
@@ -201,18 +213,13 @@ function updateChrome(): void {
   const profileControls = el<HTMLFieldSetElement>('profile-controls')
   if (profileSelect) profileSelect.disabled = profileEditBlocked()
   if (profileControls) profileControls.disabled = profileEditBlocked()
-  const pane = el('pane')
-  if (pane) pane.inert = state.editingProfile || state.updateInstalling
-  syncRunnerControls()
-  for (const btn of document.querySelectorAll<HTMLButtonElement>('.nav [role="tab"][data-tab]')) {
-    const selected = btn.dataset.tab === primaryTab()
-    btn.setAttribute('aria-selected', String(selected))
-    btn.tabIndex = selected ? 0 : -1
+  for (const name of primary) {
+    const pane = el('pane-' + name)
+    if (pane) pane.inert = state.editingProfile || state.updateInstalling
   }
-
+  syncRunnerControls()
   updateSystemBadge()
-  positionMarks()
-  updateHints()
+  markPlace()
   const nextLaunch = el('next-launch')
   if (nextLaunch) nextLaunch.hidden = !state.process?.active || state.process.kind !== 'play'
   updateShaderDrawer()
@@ -222,13 +229,16 @@ function updateChrome(): void {
 
   updateActionbar()
   updateFactsBar()
+  updateHomeFacts()
   const titleEl = el('topbar-title')
   const metaEl = el('topbar-meta')
   if (titleEl) titleEl.innerHTML = getPageTitleHtml()
   if (metaEl) metaEl.textContent = getTopbarSubtitle()
+  const resetTime = el<HTMLButtonElement>('reset-playtime')
+  if (resetTime) resetTime.disabled = isBusyProcess() || state.updateInstalling
   const recheck = el<HTMLButtonElement>('setup-recheck')
   if (recheck) {
-    recheck.hidden = state.tab !== 'System' || state.subTab === 'Runtimes'
+    recheck.hidden = state.subTab === 'Runtimes'
     recheck.disabled = state.setupLoading || !!state.setupBusy || state.runtimeLoading || state.runtimeBusy
   }
   for (const button of document.querySelectorAll<HTMLButtonElement>('#setup-apply-all, .setup-row [data-fix]')) {
@@ -237,7 +247,7 @@ function updateChrome(): void {
   updatePaletteTrigger()
 
   updateCrashCard()
-  pages[state.tab].page.update?.()
+  for (const name of primary) pages[drawnTab(name)].page.update?.()
   updateSyncPill()
   drawUpdateUi()
 
@@ -245,7 +255,7 @@ function updateChrome(): void {
     const kind = btn.dataset.process as ProcessKind
     const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
     const installing = !!state.runtimeAuto?.active
-    btn.disabled = state.editingProfile || !!state.process?.active || state.runtimeBusy ||
+    btn.disabled = state.editingProfile || !!state.process?.active || state.benchmarkActive || state.runtimeBusy ||
       (kind === 'play' ? state.starting && (!installing || !!state.runtimeAuto?.canceling) : state.starting || installing) ||
       !!state.setupBusy || state.updateInstalling || !valid
     if (kind === 'shaders') {
@@ -402,32 +412,39 @@ function applyTokenColorChange(tokenKey: string, hexValue: string, fromCoreAccen
   scheduleColorSave()
 }
 
-const primary: Tab[] = ['Settings', 'Saves', 'Mods', 'System']
+const primary: Tab[] = ['Play', 'Settings', 'Saves', 'Mods', 'System']
 const subTabs: Partial<Record<Tab, string[]>> = {
-  System: ['Health', 'Runtimes', 'Logs'],
+  get System() {
+    return state.boot?.platform.actions.includes('benchmark')
+      ? ['Health', 'Runtimes', 'Benchmark', 'Logs']
+      : ['Health', 'Runtimes', 'Logs']
+  },
+}
+
+/** First-run setup is on Play, so the page is there for it in any case. */
+function playShown(): boolean {
+  return state.firstRunPending || playPageOn()
 }
 
 function primaryTab(): Tab {
-  return state.tab === 'Logs' ? 'System' : state.tab === 'Play' ? 'Settings' : state.tab
+  return state.tab === 'Logs' || state.tab === 'Benchmark' ? 'System' : state.tab
+}
+
+/** What a main page shows. System also holds the benchmark and the logs. */
+function drawnTab(name: Tab): Tab {
+  return name === 'System' && (state.subTab === 'Logs' || state.subTab === 'Benchmark') ? state.subTab : name
 }
 
 function sectionTabs(): string {
-  const tabs = subTabs[primaryTab()]
-  if (!tabs) return ''
-  return `<div class="tab-track" role="tablist" aria-label="${tx(primaryTab())}">
-    <span class="ul"></span>${tabs.map(label => `<button class="tab" role="tab" aria-controls="pane"
+  return `<div class="tab-track" role="tablist" aria-label="${tx('System')}">
+    <span class="ul"></span>${subTabs.System!.map(label => `<button class="tab" role="tab" aria-controls="pane-System"
       data-sub="${label}" tabindex="${state.subTab === label ? 0 : -1}" aria-selected="${state.subTab === label}">${tx(label)}</button>`).join('')}
     </div>`
 }
 
 export function selectSub(label: string): void {
-  if (primaryTab() === 'System') selectTab(label === 'Health' ? 'Setup' : label)
-  else {
-    state.subTab = label
-    renderPane()
-    el('canvas')?.scrollTo(0, 0)
-  }
-  document.querySelector<HTMLElement>('[data-sub][aria-selected=true]')?.focus()
+  selectTab(label === 'Health' ? 'Setup' : label)
+  document.querySelector<HTMLElement>('[data-sub][aria-selected=true]')?.focus({ preventScroll: true })
 }
 
 export function positionMarks(): void {
@@ -440,10 +457,27 @@ export function positionMarks(): void {
       mark.getBoundingClientRect()
       mark.classList.add('placed')
     }
-    if (selected && mark.parentElement && mark.parentElement.scrollWidth > mark.parentElement.clientWidth) {
-      selected.scrollIntoView({ block: 'nearest', inline: 'nearest' })
+    // Scroll only the row of tabs. scrollIntoView would also move the page.
+    const track = mark.parentElement
+    if (selected && track && track.scrollWidth > track.clientWidth) {
+      const row = track.getBoundingClientRect(), tab = selected.getBoundingClientRect()
+      track.scrollLeft += Math.min(0, tab.left - row.left) + Math.max(0, tab.right - row.right)
     }
   }
+}
+
+/** Show in the main menu and the footer where the reader is. */
+function markPlace(): void {
+  const canvas = el('canvas')
+  if (canvas) canvas.dataset.screen = state.tab
+  for (const btn of document.querySelectorAll<HTMLButtonElement>('.nav [role="tab"][data-tab]')) {
+    const selected = btn.dataset.tab === primaryTab()
+    btn.setAttribute('aria-selected', String(selected))
+    btn.tabIndex = selected ? 0 : -1
+  }
+  positionMarks()
+  updateHints()
+  noteNews()
 }
 
 // Most players use the mouse. Name the shortcuts only once a key is used.
@@ -481,11 +515,12 @@ function updateHints(): void {
 
 export function navigate(event: KeyboardEvent): boolean {
   if (event.isComposing || event.altKey || state.editingProfile) return false
-  if (event.ctrlKey && /^[1-4]$/.test(event.key)) {
-    selectTab(primary[Number(event.key) - 1], true)
+  if (event.ctrlKey && /^[1-5]$/.test(event.key)) {
+    const page = primary.filter(id => id !== 'Play' || playShown())[Number(event.key) - 1]
+    if (page) openPage(page, true)
   } else if (!event.ctrlKey && !event.metaKey && !event.shiftKey && /^[qe]$/i.test(event.key) &&
-      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, [contenteditable], :popover-open')) {
-    const items = [...document.querySelectorAll<HTMLButtonElement>('.tab-track [role=tab]')]
+      !(event.target as Element).closest('input:not([type=range],[type=checkbox]), textarea, select, :is([contenteditable], :popover-open)')) {
+    const items = [...document.querySelectorAll<HTMLButtonElement>(`#page-${primaryTab()} .tab-track [role=tab]`)]
     if (!items.length) return false
     const index = items.findIndex(item => item.getAttribute('aria-selected') === 'true')
     items[(index + (event.key.toLowerCase() === 'q' ? -1 : 1) + items.length) % items.length].click()
@@ -494,37 +529,40 @@ export function navigate(event: KeyboardEvent): boolean {
   return true
 }
 
-function renderPane(): void {
+function renderPane(...only: Tab[]): void {
   const canvas = el('canvas')
-  const pane = el('pane')
-  if (!canvas || !pane) return
-  if (state.tab === 'Play' && !state.firstRunPending) state.tab = 'Settings'
-  canvas.dataset.screen = state.tab
+  if (!canvas) return
   canvas.dataset.sub = state.subTab
+  // First-run setup takes the place of the view on Play.
+  el('app-frame')!.dataset.home = String(!state.firstRunPending)
+  placePlay()
   const sub = el('section-tabs')!
   // Keep the track mounted so the underline can slide and focus survives refreshes.
-  const section = primaryTab()
-  if (sub.dataset.section !== section) {
-    sub.innerHTML = sectionTabs()
-    sub.dataset.section = section
-  } else {
-    for (const tab of sub.querySelectorAll<HTMLButtonElement>('[data-sub]')) {
-      const active = tab.dataset.sub === state.subTab
-      tab.tabIndex = active ? 0 : -1
-      tab.setAttribute('aria-selected', String(active))
-    }
+  if (!sub.innerHTML) sub.innerHTML = sectionTabs()
+  for (const tab of sub.querySelectorAll<HTMLButtonElement>('[data-sub]')) {
+    const active = tab.dataset.sub === state.subTab
+    tab.tabIndex = active ? 0 : -1
+    tab.setAttribute('aria-selected', String(active))
   }
-  sub.hidden = !sub.innerHTML
+  el('page-System')!.classList.toggle('is-console', state.subTab === 'Logs')
 
-  canvas.classList.toggle('is-console', state.tab === 'Logs')
-  pane.setAttribute('aria-labelledby', 'tab-' + primaryTab())
-
-  const { page } = pages[state.tab]
-  const html = page.render()
-  if (page.restoreFocus) replaceContent(pane, html)
-  else pane.innerHTML = html
-  page.mounted?.()
-
+  for (const name of primary) {
+    const tab = drawnTab(name)
+    const pane = el('pane-' + name)
+    if (!pane || (only.length && !only.includes(tab))) continue
+    const { page } = pages[tab]
+    const html = page.render()
+    // An empty page would let the others move up while the new content is measured.
+    pane.style.minHeight = pane.offsetHeight + 'px'
+    if (page.restoreFocus) replaceContent(pane, html)
+    else {
+      closeDropdown(pane)
+      pane.innerHTML = html
+      syncDropdowns(pane)
+    }
+    page.mounted?.()
+    pane.style.minHeight = ''
+  }
   updateChrome()
 }
 
@@ -601,34 +639,55 @@ async function stopProcess(): Promise<void> {
   }
 }
 
+/** Show or hide the Play page with its entry in the menu. */
+function placePlay(): void {
+  const page = el('page-Play'), hidden = !playShown()
+  if (!page || page.hidden === hidden) return
+  page.hidden = hidden
+  el('tab-Play')!.hidden = hidden
+  if (hidden && state.tab === 'Play') selectTab('Settings')
+  else positionMarks()
+}
+
 function normalizeTab(value: string): Tab {
   switch (value) {
     case 'Setup':
     case 'Runtimes': return 'System'
     case 'Console': return 'Logs'
-    case 'Play':
+    case 'Benchmark': return subTabs.System?.includes(value) ? value : 'System'
+    case 'Play': return playShown() ? 'Play' : 'Settings'
     case 'Settings':
     case 'Saves':
     case 'Mods':
     case 'System':
     case 'Logs': return value
-    default: return 'Settings'
+    default: return playShown() ? 'Play' : 'Settings'
   }
 }
 
-function selectTab(destination: string, focus = false): void {
-  const next = destination === 'Play' && !state.firstRunPending ? 'Settings' : normalizeTab(destination)
-  const sub = destination === 'Runtimes' ? 'Runtimes' : destination === 'Setup' ? 'Health'
-    : next === state.tab ? state.subTab : next === 'Logs' ? 'Logs' : subTabs[next]?.[0] ?? ''
-  if (state.tab !== next || sub !== state.subTab) {
+function selectTab(destination: string, focus = false, smooth = false): void {
+  const next = normalizeTab(destination)
+  goTo(next, destination === 'Runtimes' ? 'Runtimes'
+    : next === 'Logs' || next === 'Benchmark' ? next
+    : next !== 'System' || (state.tab === 'System' && !['Setup', 'Benchmark'].includes(destination)) ? state.subTab : 'Health', focus, smooth)
+}
+
+function goTo(next: Tab, sub: string, focus: boolean, smooth: boolean): void {
+  const switched = sub !== state.subTab
+  const turned = fixedPages() && primaryTab() !== (next === 'Logs' || next === 'Benchmark' ? 'System' : next)
+  if (state.tab !== next || switched) {
     state.subTab = sub
     state.tab = next
-    if (state.tab === 'Mods') state.mods = undefined
     if (state.notice && !state.notice.error) setNotice()
-    renderPane()
-    const canvas = el('canvas')
-    if (canvas) canvas.scrollTop = 0
-    if (state.tab === 'Settings' || state.tab === 'Play') void refreshSettings()
+    if (switched) {
+      renderPane('System', 'Benchmark', 'Logs')
+      fadePage()
+    } else updateChrome()
+    if (state.tab === 'Settings' || state.tab === 'Play') {
+      void refreshSettings()
+      // Both show sizes and an estimate for the display and uw-options.ini.
+      void refreshDisplays()
+    }
     if (state.tab === 'System') {
       void refreshPcChecks().then(updateSystemBadge)
       if (!state.runtimeBusy && !state.runtimeAuto?.active) void refreshRuntimes()
@@ -636,20 +695,28 @@ function selectTab(destination: string, focus = false): void {
     if (state.tab === 'Saves') void refreshSaveSources()
     if (state.tab === 'Mods') void refreshMods()
   }
-  if (focus) el('tab-' + primaryTab())?.focus()
-  if (destination === 'Runtimes' && focus) el('runtime-section')?.scrollIntoView({ block: 'start' })
-  if (destination === 'Setup') {
-    const canvas = el('canvas')
-    if (canvas) canvas.scrollTop = 0
+  showPage(primaryTab(), smooth)
+  if (turned) {
+    // The tabs of a page that was not shown have no size to place their mark by.
+    positionMarks()
+    fadePage()
   }
+  if (focus) el('tab-' + primaryTab())?.focus()
+}
+
+/** After switching a section of the current page. */
+export function fadePage(): void {
+  fadeIn([el('pane-' + primaryTab())], 1)
+}
+
+/** The main menu and its shortcuts. System keeps the section it shows. */
+export function openPage(name: Tab, focus = false): void {
+  goTo(drawnTab(name), state.subTab, focus, true)
 }
 
 export function redrawFilteredSettings(): void {
   drawSettingsTabContent()
-  for (const id of ['settings-scroll', 'canvas']) {
-    const scroller = el(id)
-    if (scroller) scroller.scrollTop = 0
-  }
+  backToTop()
 }
 
 let closing = false
@@ -706,15 +773,23 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
   if (name === 'manage-profiles') {
     selectTab('Settings')
     el('settings-profile-bar')?.showPopover()
-    el('settings-profile')?.focus()
+    positionProfileBar()
+    dropdownTarget(el('settings-profile'))?.focus()
     return
   }
   if (name.startsWith('profile-')) return runProfileAction(name)
   switch (name) {
     case 'mods-refresh':
+    case 'mods-link':
+    case 'mods-check':
     case 'mods-open':
     case 'mods-clear':
     case 'mods-browse':
+    case 'mods-select':
+    case 'mods-new':
+    case 'mods-rename':
+    case 'mods-delete':
+    case 'mods-restore':
       await runModAction(name, triggerBtn)
       break
     case 'dismiss-shader-result':
@@ -773,6 +848,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
         const row = (id && el('progress-' + id)?.closest('.runtime-row')) || el('runtime-section')
         row?.scrollIntoView({ block: 'center' })
       } else if (state.process?.active || state.process?.failed) selectTab('Logs')
+      else if (!state.firstRunPending && gameFileWarning()) selectTab('Setup', true)
       else selectTab(state.firstRunPending ? 'Play' : 'Settings')
       break
     case 'open-palette':
@@ -838,6 +914,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'reset-experimental':
       resetExperimental()
       break
+    case 'reset-remap':
+      await resetRemap()
+      break
     case 'install-dlss-fg':
       await installRuntimeIds(dlssFgStackState().missingIds)
       break
@@ -868,6 +947,9 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
       setNotice(t('Copied runtime directory path.'))
       break
     }
+    case 'send-report':
+      await openReport()
+      break
     case 'copy-diagnostics':
     case 'report-issue':
     case 'jump-latest':
@@ -906,17 +988,20 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'setup-review':
     case 'setup-restore':
     case 'setup-fix':
+    case 'setup-shader-folder':
     case 'setup-apply-all':
       await runSetupAction(name, triggerBtn)
       updateSystemBadge()
+      break
+    case 'reset-playtime':
+      await resetPlaytime()
       break
     case 'show-saves':
       if (state.pathStates.dataDir.state !== 'ok') {
         selectSettingsSection('launcher', selectTab, 'dataDir')
       } else {
         selectTab('Saves')
-        el('saves-heading')?.focus()
-        el('saves-heading')?.scrollIntoView({ block: 'start' })
+        el('saves-heading')?.focus({ preventScroll: true })
       }
       break
     case 'saves-refresh':
@@ -925,6 +1010,7 @@ async function runAction(name: string, triggerBtn?: HTMLButtonElement): Promise<
     case 'saves-open':
     case 'saves-browse':
     case 'saves-import':
+    case 'saves-use':
       await runSaveAction(name, triggerBtn)
       break
     case 'previous-versions':
@@ -965,7 +1051,7 @@ function fitTopBar(): void {
   const nav = top?.querySelector<HTMLElement>('.nav')
   if (!top || !nav) return
   // Measure only tab boxes. The animated slab and badge can extend beyond them.
-  const tabs = nav.querySelectorAll<HTMLElement>('.nv')
+  const tabs = nav.querySelectorAll<HTMLElement>('.nv:not([hidden])')
   const overflows = () => {
     const first = tabs[0].getBoundingClientRect()
     const last = tabs[tabs.length - 1].getBoundingClientRect()
@@ -979,10 +1065,27 @@ function fitTopBar(): void {
   if (overflows()) top.classList.add('icon-links')
 }
 
+/** The header shows the upper end of the sky on Play, so both need its height. */
+function fitScene(): void {
+  const height = el('home-view')?.offsetHeight
+  if (height) el('app-frame')!.style.setProperty('--sky-height', height + 'px')
+}
+
+function positionProfileBar(): void {
+  placeMenu(el('settings-profile-bar'), app.querySelector('.pf'), true)
+}
+
+function positionMenus(): void {
+  positionUpdateMenu()
+  placeMenu(el('launch-menu'), menuOpener('launch-menu', 'launch-more'), true)
+  positionProfileBar()
+}
+
 function fitShell(): void {
   fitTopBar()
+  fitScene()
   positionMarks()
-  positionUpdateMenu()
+  positionMenus()
 }
 
 function mountShell(): void {
@@ -990,9 +1093,10 @@ function mountShell(): void {
   listenForClose()
   window.addEventListener('resize', fitShell)
   void document.fonts.ready.then(fitShell)
-  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="30" height="30" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #b066ff)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  const brandMark = `<svg class="brand-mark" xmlns="http://www.w3.org/2000/svg" viewBox="588 545 360 363" width="36" height="36" aria-hidden="true" data-tauri-drag-region><g class="mark" fill="var(--accent, #b066ff)"><mask id="dawn-brand-cut" maskUnits="userSpaceOnUse" x="588" y="545" width="360" height="363"><rect x="588" y="545" width="360" height="363" fill="white"/><path fill="black" class="ink" d="M622 644Q615 621 636 621H690Q708 621 715 640L766 780L825 655Q852 585 916 612Q929 619 922 632Q858 618 835 671Q882 637 907 666Q868 655 814 716Q865 681 893 696Q853 696 798 766Q830 734 875 732L818 841Q807 861 790 861H749Q721 861 708 831Z"/></mask><path mask="url(#dawn-brand-cut)" d="M588 630Q588 545 673 545H863Q948 545 948 630V823Q948 908 863 908H673Q588 908 588 823Z"/></g></svg>`
+  closeDropdown(app)
   app.innerHTML = `
-    <div class="app-frame" id="app-frame">
+    <div class="app-frame" id="app-frame" data-home="false">
       <div class="titlebar" data-tauri-drag-region>
         <div class="win-controls" role="group" aria-label="${tx('Window controls')}">
           <button type="button" class="win-btn" data-action="win-min" title="${tx('Minimize')}" aria-label="${tx('Minimize window')}">${icons.winMin}</button>
@@ -1005,25 +1109,47 @@ function mountShell(): void {
         <div class="brand" data-tauri-drag-region>${brandMark}<b data-tauri-drag-region>Flint</b></div>
         <nav class="nav" role="tablist" aria-label="${tx('Primary views')}">
           <span class="slab"></span>
-          ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="pane"
+          ${primary.map(id => `<button class="nv" id="tab-${id}" role="tab" data-tab="${id}" aria-controls="page-${id}"
             aria-selected="${id === primaryTab()}">${tx(id)}
             ${id === 'System' ? '<span class="badge" id="nav-badge-system" aria-hidden="true" hidden></span>' : ''}
           </button>`).join('')}
         </nav>
         <div class="grow" data-tauri-drag-region></div>
       </header>
-      <div id="section-tabs" class="tabs" hidden></div>
+      <div class="notices" id="notices">
+        <div class="notice error" id="core-mismatch" role="alert" hidden></div>
+        <div class="notice" id="notice" role="status" hidden></div>
+        <div class="launch-notices">${launchNotices()}</div>
+      </div>
       <main class="canvas" id="canvas">
-        <div class="canvas-inner">
-          <div class="notice error" id="core-mismatch" role="alert" hidden></div>
-          <div class="notice" id="notice" role="status" hidden></div>
-          <div class="launch-notices">${launchNotices()}</div>
-          ${renderLogActions()}
-          <div id="pane" role="tabpanel"></div>
+        <section class="page" id="page-Play" data-page="Play" role="tabpanel" aria-labelledby="tab-Play">
+          <div class="page-title" aria-hidden="true">${tx('Play')}</div>
+          <div class="pane" id="pane-Play"></div>
+          ${home()}
+          ${shaderDrawer()}
+        </section>
+        <div class="after-play">
+          <section class="page" id="page-Settings" data-page="Settings" role="tabpanel" aria-labelledby="tab-Settings">
+            <div class="page-title" aria-hidden="true">${tx('Settings')}</div>
+            <div class="pane" id="pane-Settings"></div>
+          </section>
+          <section class="page" id="page-Saves" data-page="Saves" role="tabpanel" aria-labelledby="tab-Saves">
+            <div class="page-title" aria-hidden="true">${tx('Saves')}</div>
+            <div class="pane" id="pane-Saves"></div>
+          </section>
+          <section class="page" id="page-Mods" data-page="Mods" role="tabpanel" aria-labelledby="tab-Mods">
+            <div class="page-title" aria-hidden="true">${tx('Mods')}</div>
+            <div class="pane" id="pane-Mods"></div>
+          </section>
+          <section class="page" id="page-System" data-page="System" role="tabpanel" aria-labelledby="tab-System">
+            <div class="page-title" aria-hidden="true">${tx('System')}</div>
+            <div id="section-tabs" class="tabs"></div>
+            ${renderLogActions()}
+            <div class="pane" id="pane-System"></div>
+          </section>
+          ${actionbar()}
         </div>
       </main>
-
-      ${actionbar()}
       <div class="update-banner" id="update-progress" role="status" hidden></div>
     </div>
 
@@ -1041,7 +1167,7 @@ function mountShell(): void {
     </aside>`
 
   if (state.coreMismatch) drawCoreMismatch()
-  el<HTMLInputElement>('play-after')!.onchange = event => {
+  for (const id of ['play-after', 'home-after']) el<HTMLInputElement>(id)!.onchange = event => {
     setPlayWhenDone((event.target as HTMLInputElement).checked)
     updateChrome()
   }
@@ -1052,14 +1178,24 @@ function mountShell(): void {
     // Opening the version menu is the check. Known updates are offered at once.
     if ((event as ToggleEvent).newState === 'open' && !state.updateInfo?.updateAvailable) void checkForUpdates(true)
   })
-  el('canvas')!.addEventListener('scroll', positionUpdateMenu)
+  // Toggle events do not bubble, but they can be caught on the way down.
+  app.addEventListener('toggle', positionMenus, true)
+  app.addEventListener('click', event => noteMenuOpener(event.target as Element), true)
+  el('canvas')!.addEventListener('scroll', positionMenus, { passive: true })
+  watchPages(primaryTab(), page => {
+    state.tab = drawnTab(page)
+    markPlace()
+  })
   shellObserver?.disconnect()
   shellObserver = new ResizeObserver(entries => {
     if (entries.some(entry => entry.target !== menu)) fitShell()
-    else positionUpdateMenu()
+    else positionMenus()
   })
   shellObserver.observe(app.querySelector('.top')!)
   shellObserver.observe(menu)
+  // The System badge widens the menu, which moves every item in Arabic.
+  shellObserver.observe(app.querySelector('.nav')!)
+  shellObserver.observe(el('home-view')!)
   fitShell()
   for (const menu of app.querySelectorAll<HTMLElement>('.action-menu')) {
     menu.onclick = event => {
@@ -1067,12 +1203,12 @@ function mountShell(): void {
       if (button && button.id !== 'menu-check') {
         menu.hidePopover()
         if (button.id === 'prepare-play' && event.detail === 0) requestPlayAfterFocus()
-        el(menu.id === 'update-menu' ? 'rail-update-btn' : 'launch-more')?.focus({ preventScroll: true })
+        menuOpener(menu.id, menu.id === 'update-menu' ? 'rail-update-btn' : 'launch-more')?.focus({ preventScroll: true })
       }
     }
   }
   app.onkeydown = event => {
-    if ((event.target as Element).closest('#update-menu, #rail-update-btn, #update-banner, [data-action="previous-versions"]')) guardRepeat(event)
+    if ((event.target as Element).closest('#update-menu, .rail-update-btn, #update-banner, [data-action="previous-versions"]')) guardRepeat(event)
   }
 }
 
@@ -1093,16 +1229,18 @@ async function changeLanguage(value: string): Promise<void> {
   state.paletteOpen = false
   mountShell()
   renderPane()
+  showPage(primaryTab())
   renderNotice()
   void syncWindowMaxState()
   const canvas = el('canvas')
   if (canvas) canvas.scrollTop = scroll
-  el('launcher-language')?.focus({ preventScroll: true })
+  dropdownTarget(el('launcher-language'))?.focus({ preventScroll: true })
   void saveConfig().catch(() => { /* saveConfig already reports errors. */ })
 }
 
 connectViews({
   renderPane,
+  changePath,
   refreshProfileControls,
   updateChrome,
   updateTopbarLiveChip,
@@ -1111,6 +1249,7 @@ connectViews({
   drawSettingsTabContent,
   syncSettingsCounts,
   refreshSettingsViewPreservingFocus,
+  refreshMods,
 })
 
 export {

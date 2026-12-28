@@ -1,18 +1,19 @@
 import {
-  backupSaves, currentSaves, findSaves, importSaves, listSaveBackups,
+  backupSaves, checkSaveFolder, currentSaves, findSaves, importSaves, listSaveBackups,
   openSavesFolder, previewSaveImport, restoreSaves, type ImportResult, type SaveBackup,
 } from '../api/saves'
 import { backendText } from '../backend-text'
 import { icons } from '../controls'
 import { setNotice } from '../feedback'
-import { listSeparator, t } from '../i18n'
+import { getLanguage, listSeparator, t } from '../i18n'
 import { el, isBusyProcess, tx } from '../render'
 import { state } from '../state'
 import type { SaveSource } from '../types'
 import { esc } from '../ui'
 import { type Page, views } from '../views'
+import { invoke } from '@tauri-apps/api/core'
 import { open } from '@tauri-apps/plugin-dialog'
-import { confirmSaveImport, confirmSaveRestore, saveDate, slotCount } from './saves/confirm'
+import { confirmSaveImport, confirmSaveRestore, confirmUseFolder, saveDate, slotCount } from './saves/confirm'
 import './saves.css'
 
 export { confirmSaveImport } from './saves/confirm'
@@ -60,7 +61,8 @@ export async function offerEarlierSaves(): Promise<void> {
 export async function acceptEarlierSaves(): Promise<void> {
   const src = offered
   setNotice()
-  if (src) await importSaveSource(src)
+  // The backend refuses an import into a folder that already has saves of any profile.
+  if (src) await (src.importable ? importSaveSource(src) : useSaveSource(src))
 }
 
 export function declineEarlierSaves(): void {
@@ -70,8 +72,25 @@ export function declineEarlierSaves(): void {
   setNotice()
 }
 
+// The data folders this launcher used before, newest first.
+const FOLDERS_KEY = 'vodka-data-folders'
+
+function formerFolders(): string[] {
+  try {
+    const saved: unknown = JSON.parse(localStorage.getItem(FOLDERS_KEY) ?? '[]')
+    return Array.isArray(saved) ? saved.filter(dir => typeof dir === 'string' && dir !== '') : []
+  } catch {
+    return []
+  }
+}
+
+function rememberFolder(dataDir: string): void {
+  const folders = [dataDir, ...formerFolders().filter(dir => dir !== dataDir)].slice(0, 10)
+  try { localStorage.setItem(FOLDERS_KEY, JSON.stringify(folders)) } catch { /* The notice names it too. */ }
+}
+
 function redrawSaves(): void {
-  if (state.tab === 'Saves') views.renderPane()
+  views.renderPane('Saves')
 }
 
 function clearSaveSourcesNotice(): void {
@@ -88,31 +107,38 @@ async function refreshSaveSources(): Promise<void> {
   const extra = state.savesExtra
   const overview: NonNullable<typeof state.saveOverview> = { dataDir }
   const reads: Promise<void>[] = []
-  if (state.tab === 'Saves') {
-    state.saveOverview = overview
-    reads.push(
-      currentSaves(dataDir).then(value => { overview.current = value }, error => { overview.currentError = String(error) }),
-      listSaveBackups(dataDir).then(value => { overview.backups = value }, error => { overview.backupsError = String(error) }),
-    )
-    for (const read of reads) void read.then(() => { if (active()) redrawSaves() })
-  }
+  state.saveOverview = overview
+  reads.push(
+    currentSaves(dataDir).then(value => { overview.current = value }, error => { overview.currentError = String(error) }),
+    listSaveBackups(dataDir).then(value => { overview.backups = value }, error => { overview.backupsError = String(error) }),
+  )
+  for (const read of reads) void read.then(() => { if (active()) redrawSaves() })
   state.saveSources = null
   redrawSaves()
+  // The backend also checks filesystem identity, including aliases and nested paths.
+  const find = async (previous: string[] | null) =>
+    (await findSaves(dataDir, extra, previous)).filter(src => src.dataDir !== dataDir)
   try {
-    const sources = await findSaves(dataDir, extra)
-    if (!active()) return
-    // The backend also checks filesystem identity, including aliases and nested paths.
-    const others = sources.filter(src => src.dataDir !== dataDir)
-    state.saveSources = others
-    if (extra && !others.some(src => src.chosen)) {
-      setNotice(t('No saves found in that folder. Choose another install or a backup folder.'), true)
-      state.saveSourcesNotice = state.notice
-    } else {
-      clearSaveSourcesNotice()
+    if (extra) {
+      // The picked folder does not wait for the search.
+      const picked = await find(null)
+      if (!active()) return
+      if (picked.length) {
+        state.saveSources = picked
+        clearSaveSourcesNotice()
+        redrawSaves()
+      } else {
+        setNotice(t('No saves found in that folder. Choose another install or a backup folder.'), true)
+        state.saveSourcesNotice = state.notice
+      }
     }
+    const others = await find(formerFolders())
+    if (!active()) return
+    state.saveSources = others
+    if (!extra) clearSaveSourcesNotice()
   } catch (error) {
     if (!active()) return
-    state.saveSources = []
+    state.saveSources ??= []
     overview.sourcesError = String(error)
     if (state.tab === 'Saves') {
       clearSaveSourcesNotice()
@@ -134,6 +160,7 @@ function saveReason(reason: string): string {
   if (reason === 'Manual backup') return t('Manual backup')
   if (reason === 'Before restore') return t('Before restore')
   if (reason === 'Before import') return t('Before import')
+  if (reason === 'Before the native renderer') return t('Before the native renderer')
   const from = /^Before import from (.+)$/.exec(reason)
   if (from) return t('Before import from {0}', from[1])
   const version = /^Before update to (.+)$/.exec(reason)
@@ -159,6 +186,10 @@ function saveChangesBlocked(): boolean {
   return !!state.setupBusy || state.updateInstalling || state.runtimeBusy || isBusyProcess()
 }
 
+function otherProfiles(slots: number): string {
+  return slots ? `<p class="runtime-detail save-warning">${tx('{0} belong to another player profile. The game does not show them.', slotCount(slots))}</p>` : ''
+}
+
 function renderSaves(): string {
   const dataDir = state.config.paths.dataDir
   if (!dataDir) return `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`
@@ -176,24 +207,29 @@ function renderSaves(): string {
   const disabled = saveChangesBlocked() ? ' disabled' : ''
   const destination = `data-destination="${esc(dataDir)}"`
   const sources = (state.saveSources ?? []).filter(src => src.dataDir !== dataDir)
+  const lost = current && !current.slots ? backups?.find(b => b.readable) : undefined
   const rows = sources.map((src, index) => {
     const older = !!(current?.newest && src.newest && src.newest < current.newest)
     const result = state.setupResults['saves:' + JSON.stringify([dataDir, src.dataDir])]
-    return `<article class="runtime-row">
+    const attrs = `data-source="${esc(src.dataDir)}" ${destination}${disabled}`
+    return `<article class="runtime-row save-source">
       <div class="runtime-info">
         <div class="runtime-title-line">
           <h3 class="runtime-title">${tx(src.label)}</h3>
         </div>
-        <p class="runtime-detail">${esc(slotCount(src.slots))}</p>
+        <p class="runtime-detail">${src.slots ? esc(slotCount(src.slots)) : src.checked ? tx('No story saves yet.') : tx('Not checked: this folder is on a network or removable drive.')}</p>
         <bdi dir="ltr" class="runtime-detail save-path">${esc(src.dataDir)}</bdi>
-        <p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}</p>
+        ${src.slots ? `<p class="runtime-detail">${tx('Newest save {0}', saveDate(src.newest))}</p>` : ''}
+        ${otherProfiles(src.otherProfiles)}
         ${older ? `<p class="runtime-detail save-warning">${tx('Older than your current saves')}</p>` : ''}
         ${result ? `<p class="runtime-files-note">${esc(backendText(result))}</p>` : ''}
       </div>
       <div class="runtime-actions" role="group" aria-label="${esc(src.dataDir)}">
-        <button type="button" class="btn sm primary" id="save-source-${index}" data-action="saves-import" data-source="${esc(src.dataDir)}" ${destination}${disabled}>
+        ${src.importable ? `<button type="button" class="btn sm primary" id="save-source-${index}" data-action="saves-import" ${attrs}>
           ${icons.download}<span>${tx('Import…')}</span>
-        </button>
+        </button>` : ''}
+        ${src.slots ? `<button type="button" class="btn sm${src.importable ? '' : ' primary'}" id="save-use-${index}" data-action="saves-use" ${attrs}>${tx('Use this folder')}</button>`
+          : `<button type="button" class="btn sm" data-jump-settings="launcher" data-focus-path="dataDir">${tx('Choose data folder')}</button>`}
       </div>
     </article>`
   }).join('')
@@ -209,12 +245,15 @@ function renderSaves(): string {
             : !current.slots ? tx('No story saves yet.') : current.slots === 1 ? tx('1 save slot') : tx('{0} save slots', current.slots)}</h1>
           ${overview?.currentError ? saveError(overview.currentError)
             : current?.slots ? `<p>${tx('Newest save {0}', saveDate(current.newest))}${current.label ? ` · <bdi>${esc(current.label)}</bdi>` : ''}</p>` : ''}
+          <p class="runtime-detail" id="total-playtime" hidden></p>
+          ${current ? otherProfiles(current.otherProfiles) : ''}
         </div>
         <div class="runtime-actions">
           <button type="button" class="btn ghost" data-action="saves-open" ${destination} title="${esc(current?.path || dataDir)}">${icons.folder}<span>${tx('Open folder')}</span></button>
-          <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots ? disabled : ' disabled'}>${tx('Back up now')}</button>
+          <button type="button" class="btn" id="saves-backup" data-action="saves-backup" ${destination}${current?.slots || current?.otherProfiles ? disabled : ' disabled'}>${tx('Back up now')}</button>
         </div>
       </div>
+      ${lost ? `<p class="save-warning">${tx('There are no readable saves here, but the backup from {0} has {1}. You can restore it below.', saveDate(lost.created), slotCount(lost.readable))}</p>` : ''}
       ${busy ? `<p class="runtime-detail" role="status">${busy}</p>` : ''}
       ${undo ? `<div class="runtime-actions save-undo" role="status">
         <span class="runtime-detail">${tx('Previous saves backed up as {0}', undo)}</span>
@@ -229,8 +268,8 @@ function renderSaves(): string {
         : `<p class="save-empty">${backups ? tx('No backups yet.') : tx('Loading backups…')}</p>`}
     </section>
     <section class="side-card" aria-labelledby="save-source-heading">
-      <h2 id="save-source-heading">${tx('Import from another install')}</h2>
-      <p>${tx('Your current saves are backed up first.')}</p>
+      <h2 id="save-source-heading">${tx('Other save folders')}</h2>
+      <p>${sources.some(src => src.slots && !src.importable) ? tx('Import is only possible while the folder in use has no saves. You can use the other folder instead.') : tx('Is your progress gone after an update? Switch to the folder that has it.')}</p>
       ${rows || (overview?.sourcesError ? saveError(overview.sourcesError)
         : `<p>${state.saveSources === null ? tx('Looking for saves…') : tx('No other saves found. Pick a folder to search another location.')}</p>`)}
       <button type="button" class="btn" id="saves-browse" data-action="saves-browse"${state.setupBusy ? ' disabled' : ''}>${icons.folder}<span>${tx('Pick folder')}</span></button>
@@ -238,31 +277,55 @@ function renderSaves(): string {
     </div>`
 }
 
+function playtimeLabel(seconds: number | null): string {
+  if (seconds == null || !Number.isSafeInteger(seconds) || seconds < 60) return ''
+  const minutes = Math.floor(seconds / 60)
+  const unit = (value: number, unit: 'hour' | 'minute') =>
+    new Intl.NumberFormat(getLanguage(), { style: 'unit', unit, unitDisplay: 'short' }).format(value)
+  const parts = []
+  if (minutes >= 60) parts.push(unit(Math.floor(minutes / 60), 'hour'))
+  if (minutes % 60) parts.push(unit(minutes % 60, 'minute'))
+  return t('Total playtime: {0}', parts.join(' '))
+}
+
+let playtimeRequest = 0
+
+export async function refreshPlaytime(): Promise<void> {
+  const label = el('total-playtime')
+  if (!label) return
+  const request = ++playtimeRequest
+  const seconds = await invoke<number | null>('playtime_seconds').catch(() => null)
+  if (request !== playtimeRequest || !label.isConnected) return
+  label.textContent = playtimeLabel(seconds)
+  label.hidden = !label.textContent
+}
+
 const savesPage: Page = {
   render: () => `<div class="runtimes-stack saves-page">${renderSaves()}</div>`,
   restoreFocus: true,
   mounted() {
+    void refreshPlaytime()
     if (document.activeElement?.id === 'saves-heading') document.activeElement.scrollIntoView({ block: 'start' })
   },
   update() {
-    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page [data-action="saves-import"], .saves-page [data-action="saves-restore"]')) {
+    for (const button of document.querySelectorAll<HTMLButtonElement>('.saves-page .save-source [data-action], .saves-page [data-action="saves-restore"]')) {
       button.disabled = saveChangesBlocked()
     }
     const backup = el<HTMLButtonElement>('saves-backup')
-    if (backup) backup.disabled = saveChangesBlocked() || !state.saveOverview?.current?.slots
+    const current = state.saveOverview?.current
+    if (backup) backup.disabled = saveChangesBlocked() || !(current?.slots || current?.otherProfiles)
   },
 }
 
 async function changeSaves<T>(action: string, work: () => Promise<T>): Promise<T> {
   const focus = state.tab === 'Saves' ? document.activeElement?.id : undefined
   state.setupBusy = action
-  views.renderPane()
+  views.renderPane('Play', 'Saves', 'System')
   try {
     return await work()
   } finally {
     state.setupBusy = null
-    if (state.tab === 'Saves' || state.tab === 'System' || state.tab === 'Play') views.renderPane()
-    else views.updateChrome()
+    views.renderPane('Play', 'Saves', 'System')
     if (focus && state.tab === 'Saves' && document.activeElement === document.body) el(focus)?.focus({ preventScroll: true })
   }
 }
@@ -276,10 +339,9 @@ function rememberBackup(dataDir: string, backupId: string | null): void {
 // Also used by first run. Never commit a preview after a path change or a cancelled dialog.
 async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
   const dataDir = state.config.paths.dataDir
-  const tab = state.tab
   if (!dataDir || src.dataDir === dataDir || saveChangesBlocked()) return null
   const key = 'saves:' + JSON.stringify([dataDir, src.dataDir])
-  const active = () => state.config.paths.dataDir === dataDir && state.tab === tab
+  const active = () => state.config.paths.dataDir === dataDir
   try {
     return await changeSaves('saves-preview', async () => {
       const preview = await previewSaveImport(dataDir, src.dataDir)
@@ -305,6 +367,25 @@ async function importSaveSource(src: SaveSource): Promise<ImportResult | null> {
   }
 }
 
+// Changes one setting. Both folders stay as they are. Also used by first run.
+async function useSaveSource(src: SaveSource): Promise<boolean> {
+  const dataDir = state.config.paths.dataDir
+  if (!dataDir || src.dataDir === dataDir || saveChangesBlocked()) return false
+  const active = () => state.config.paths.dataDir === dataDir &&
+    !isBusyProcess() && !state.updateInstalling && !state.runtimeBusy
+  try {
+    await changeSaves('saves-preview', async () => {
+      const current = await currentSaves(dataDir).catch(() => undefined)
+      if (!active() || !await confirmUseFolder(dataDir, current, src) || !active()) return
+      await checkSaveFolder(dataDir, src.dataDir)
+      await views.changePath('dataDir', src.dataDir, active)
+    })
+  } catch (error) {
+    if (active()) setNotice(error, true)
+  }
+  return state.config.paths.dataDir === src.dataDir
+}
+
 async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Promise<void> {
   const dataDir = state.config.paths.dataDir
   if (!dataDir || state.updateInstalling) return
@@ -326,9 +407,9 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
     if (backup && !entry) return
     if (name === 'saves-open') return await openSavesFolder(dataDir, backup ?? null)
     if (saveChangesBlocked()) return
-    if (name === 'saves-import') {
+    if (name === 'saves-import' || name === 'saves-use') {
       const src = state.saveSources?.find(s => s.dataDir === source)
-      if (src) await importSaveSource(src)
+      if (src) await (name === 'saves-use' ? useSaveSource(src) : importSaveSource(src))
     } else if (name === 'saves-backup') {
       await changeSaves(name, async () => {
         await backupSaves(dataDir)
@@ -351,4 +432,4 @@ async function runSaveAction(name: string, triggerBtn?: HTMLButtonElement): Prom
   }
 }
 
-export { importSaveSource, refreshSaveSources, runSaveAction, savesPage }
+export { importSaveSource, refreshSaveSources, rememberFolder, runSaveAction, savesPage, useSaveSource }

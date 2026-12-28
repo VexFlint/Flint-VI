@@ -198,6 +198,12 @@ jobs:
           Write-Host "Pinned DXC=$dxc"
           & $dxc --version
 
+      # crates/larp-gpu/build.rs builds the FSR 3.1 frame generation fixes from these
+      # and never fetches them itself. The script checks each file's SHA-256.
+      - name: Fetch the FidelityFX SDK files (pinned SHA-256)
+        shell: powershell
+        run: .\scripts\fetch-ffx.ps1
+
       # windows-latest sets TEMP and TMP to an 8.3 short path, which two
       # dlss::nr::runtime tests refuse as a redirect; runner.temp has none.
       # (The `runner` context is not available in job-level `env:`.)
@@ -339,6 +345,12 @@ jobs:
       # VODKA_BUILD_ID (<12-digit commit>-<UTC time>), as scripts/build-release.ps1
       # sets it, is embedded in the binary; without it the build reports "dev".
       # shader-key then checks that the embedded translation manifest is current.
+      # crates/larp-gpu/build.rs builds the FSR 3.1 frame generation fixes from these
+      # and never fetches them itself. The script checks each file's SHA-256.
+      - name: Fetch the FidelityFX SDK files (pinned SHA-256)
+        shell: powershell
+        run: .\scripts\fetch-ffx.ps1
+
       - name: Build release binary, Windows Tauri launcher, and replacement shaders
         shell: bash
         env:

@@ -6,7 +6,8 @@ use crate::text::{self, Face, TextStyle};
 use crate::theme::{Rgb, Theme};
 use crate::{KeyHint, Vram};
 
-const CONTROL_RADIUS: f32 = 7.0;
+/// Half the height of every control, so their ends are round.
+const CONTROL_RADIUS: f32 = 17.0;
 const BORDER: f32 = 1.0;
 const WHITE: Rgb = Rgb::hex(0xffffff);
 
@@ -71,11 +72,17 @@ pub fn logo(canvas: &mut Canvas, theme: &Theme, at: Point, size: f32) {
     }
 }
 
+/// `theme` for what lies on the pills of the evening sky.
+pub fn on_sky(theme: &Theme) -> Theme {
+    let line = theme.night.mix(theme.day, 0.45);
+    Theme { fg: theme.day, muted: theme.day, line_strong: line, surface: theme.night, hover: theme.night.mix(theme.day, 0.16), ..*theme }
+}
+
 const CAP_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 12.0);
 const CAP_HEIGHT: f32 = 20.0;
 const CAP_MIN: f32 = 22.0;
 const CAP_PADDING: f32 = 6.0;
-const CAP_RADIUS: f32 = 4.0;
+const CAP_RADIUS: f32 = 6.0;
 const ARROW_LENGTH: f32 = 10.0;
 const ARROW_HEAD: f32 = 2.2;
 const ARROW_STROKE: f32 = 1.1;
@@ -139,12 +146,9 @@ pub fn key_hint_width(hint: &KeyHint) -> f32 {
     caps + text::measure(&text::fit(&hint.action, HINT_STYLE, ACTION_MAX), HINT_STYLE)
 }
 
-const SLAB_RADIUS: f32 = 5.0;
-const SLAB_HIGHLIGHT: f32 = 0.24;
-
-/// A leaning accent slab, the mark of what is chosen.
-pub fn accent_slab(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    canvas.slab(rect, SLAB_RADIUS, theme.accent.mix(WHITE, SLAB_HIGHLIGHT), theme.accent);
+/// The accent's gradient, the mark of what is chosen or active.
+fn chosen(canvas: &mut Canvas, theme: &Theme, rect: Rect, radius: f32) {
+    canvas.gradient(rect, radius, theme.accent, theme.glow);
 }
 
 const STEP_ARROW: f32 = 34.0;
@@ -238,7 +242,11 @@ const SWITCH_INSET: f32 = 3.0;
 pub fn switch(canvas: &mut Canvas, theme: &Theme, rect: Rect, on: bool) {
     let end = rect.height.min(rect.width).max(0.0) / 2.0;
     let x = if on { rect.right() - end } else { rect.x + end };
-    canvas.rounded(rect, end, if on { theme.accent } else { theme.line_strong });
+    if on {
+        chosen(canvas, theme, rect, end);
+    } else {
+        canvas.rounded(rect, end, theme.line_strong);
+    }
     let knob = Point::new(x, rect.center().y);
     canvas.circle(knob, (end - SWITCH_INSET).max(0.0), if on { theme.on_accent } else { WHITE });
 }
@@ -265,7 +273,7 @@ pub fn slider(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32) {
     let track = Rect::new(rect.x, middle - height / 2.0, rect.width, height);
     canvas.rounded(track, height / 2.0, theme.line_strong);
     let filled = Rect { width: x - rect.x, ..track };
-    canvas.rounded(filled, height / 2.0, theme.accent);
+    chosen(canvas, theme, filled, height / 2.0);
     canvas.circle(Point::new(x, middle), THUMB_RADIUS.min(rect.width.min(rect.height).max(0.0) / 2.0), theme.fg);
 }
 
@@ -288,27 +296,12 @@ pub enum ButtonLook {
 const BUTTON_STYLE: TextStyle = TextStyle::new(Face::SemiBold, 15.5);
 const BUTTON_PADDING: f32 = 14.0;
 const KEY_PADDING: f32 = 12.0;
-const SLAB_STOP: f32 = 0.6;
-
-fn listening(canvas: &mut Canvas, theme: &Theme, rect: Rect) {
-    // The listening key has the same highlight as a tab, without the lean.
-    let scale = canvas.scale();
-    let top = theme.accent.mix(WHITE, SLAB_HIGHLIGHT);
-    let first = (rect.y * scale).floor() as i32;
-    let last = (rect.bottom() * scale).ceil() as i32;
-    for row in first..last {
-        let y = row as f32 / scale;
-        let t = (y + 0.5 / scale - rect.y) / (rect.height * SLAB_STOP);
-        let strip = Rect::new(rect.x, y, rect.width, 1.0 / scale);
-        canvas.clipped(strip, |canvas| canvas.rounded(rect, CONTROL_RADIUS, top.mix(theme.accent, unit(t))));
-    }
-}
 
 pub fn button(
     canvas: &mut Canvas, theme: &Theme, rect: Rect, label: &str, look: ButtonLook, hover: bool, selected: bool,
 ) {
     let colour = if look == ButtonLook::Listening {
-        listening(canvas, theme, rect);
+        chosen(canvas, theme, rect, CONTROL_RADIUS);
         theme.on_accent
     } else {
         let bg = if hover { theme.hover } else if selected { theme.bg } else { theme.surface };
@@ -329,10 +322,14 @@ const METER_RADIUS: f32 = 2.5;
 pub fn meter(canvas: &mut Canvas, theme: &Theme, rect: Rect, fraction: f32, accent: bool) {
     canvas.rounded(rect, METER_RADIUS, theme.line_strong);
     let filled = Rect { width: rect.width * unit(fraction), ..rect };
-    canvas.rounded(filled, METER_RADIUS, if accent { theme.accent } else { theme.fg });
+    if accent {
+        chosen(canvas, theme, filled, METER_RADIUS);
+    } else {
+        canvas.rounded(filled, METER_RADIUS, theme.fg);
+    }
 }
 
-const SEGMENT_RADIUS: f32 = 3.0;
+const SEGMENT_RADIUS: f32 = 4.0;
 const SEGMENT_GAP: f32 = 1.0;
 const MARK_WIDTH: f32 = 3.0;
 const MARK_EXTRA: f32 = 3.0;

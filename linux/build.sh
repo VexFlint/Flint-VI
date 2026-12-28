@@ -121,6 +121,13 @@ if [[ "$need_toolchain_install" -eq 1 ]]; then
 fi
 
 if [[ "$CHECK_DEPS" -eq 1 ]]; then
+  if [[ -n "${LARP_FFX_DIR:-}" ]]; then
+    printf 'FidelityFX SDK files (FSR 3.1 frame generation fixes): read from LARP_FFX_DIR (%s).\n' "$LARP_FFX_DIR"
+  elif bash "$SCRIPT_DIR/fetch-ffx.sh" --check; then
+    printf 'FidelityFX SDK files (FSR 3.1 frame generation fixes): present.\n'
+  else
+    printf 'FidelityFX SDK files (FSR 3.1 frame generation fixes): missing; the build fetches them (needs network).\n'
+  fi
   printf 'OK: cargo-xwin, clang-cl, lld-link, dxc, and Rust %s (x86_64-pc-windows-msvc) are ready.\n' "$RUSTUP_TOOLCHAIN"
   exit 0
 fi
@@ -141,6 +148,16 @@ fi
 build_cmd+=("${CARGO_ARGS[@]}")
 
 cd "$REPO_ROOT"
+
+# The FSR 3.1 frame generation fixes are built from FidelityFX SDK files the
+# build never fetches itself. Without them flint-vi.exe is built without the fixes.
+if [[ -z "${LARP_FFX_DIR:-}" ]] && ! bash "$SCRIPT_DIR/fetch-ffx.sh" --check; then
+  printf 'Fetching the FidelityFX SDK v2.4.0 files for the FSR 3.1 frame generation fixes...\n'
+  if ! bash "$SCRIPT_DIR/fetch-ffx.sh"; then
+    printf 'warning: the FidelityFX SDK files could not be fetched: flint-vi.exe is built without the FSR 3.1 frame generation fixes. Run linux/fetch-ffx.sh when online and build again.\n' >&2
+  fi
+fi
+
 "${build_cmd[@]}"
 
 profile_dir="$PROFILE"

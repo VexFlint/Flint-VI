@@ -18,6 +18,12 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'The console version the game’s graphics start from. Series X adds detail over Series S.',
     impact: { GPU: 2, VRAM: 3 },
   },
+  renderer: {
+    label: 'Renderer',
+    description:
+      'Native draws straight from the game’s own data, which can give more FPS. It needs Windows 11 24H2 and works best with Resizable BAR. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and some other settings have no effect. Your saves are backed up before it starts.',
+    tag: 'Experimental',
+  },
   upscaler: {
     label: 'Upscaling',
     description:
@@ -41,6 +47,13 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 2, VRAM: 2 },
     tag: 'Beta',
   },
+  raw_reflections: {
+    label: 'Raw reflections',
+    description:
+      'Sharper, fuller reflections, especially on water. Costs some FPS. Needs DLSS with Ray Reconstruction, and both stay on while raw reflections run. If a fault ends them early, most of the FPS cost stays until you restart the game. Restart required.',
+    impact: { GPU: 2, VRAM: 1 },
+    tag: 'Beta',
+  },
   frame_generation: {
     label: 'Frame generation',
     description:
@@ -55,7 +68,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   useMfgUnlocker: {
     label: 'Unlock frame generation',
     description:
-      'Enables DLSS Frame Generation on RTX 20 and 30 series, and 3× and 4× on RTX 40 series. RTX 50 series doesn’t need it. On RTX 20 and 30 series it loads with the game, so you can turn on DLSS Frame Generation in F10 without a restart. If openNR (DLSS 5) is on, it loads only when DLSS Frame Generation is already selected. Otherwise, switching to DLSS Frame Generation needs a restart.',
+      'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
   },
   reflex: {
     label: 'NVIDIA Reflex',
@@ -63,7 +76,7 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Reduces input latency by keeping the CPU from queuing frames ahead of the GPU. Boost also holds GPU clocks high, at the cost of more power.',
     impact: { Latency: 3 },
   },
-  antilag2: {
+  anti_lag: {
     label: 'AMD Anti-Lag 2',
     description: 'Lowers input lag on AMD GPUs. Turns off while Frame Generation runs.',
     impact: { Latency: 3 },
@@ -79,6 +92,24 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Texture quality',
     description: 'Lower this if you run out of VRAM. Each step halves texture resolution.',
     impact: { VRAM: 3 },
+  },
+  texture_sharpness: {
+    label: 'Texture sharpness',
+    description: 'Sharp keeps fine detail when upscaling. Choose Soft if metal grating or fabric shimmers. Off looks blurrier.',
+  },
+  anisotropic_filtering: {
+    label: '16x anisotropic filtering',
+    description: 'Keeps roads, floors and walls sharp when seen at a low angle. Off uses the game’s own, lower levels. After a change, the next start prepares some shaders again.',
+  },
+  shadow_smoothing: {
+    label: 'Smooth lamp shadows',
+    description: 'Softens the grainy edges of ray-traced lamp shadows. Costs some FPS.',
+    impact: { GPU: 1 },
+  },
+  full_reflections: {
+    label: 'Full-detail reflections',
+    description: 'Reflections in water and glass look sharper. Costs some FPS.',
+    impact: { GPU: 2 },
   },
   draw_scale: {
     label: 'Draw distance',
@@ -128,11 +159,28 @@ export const settingCopy: Record<string, SettingCopy> = {
     impact: { GPU: 1 },
     tag: 'Redstone',
   },
+  neural_rendering_passes: { label: 'Neural Rendering passes', impact: { GPU: 3, VRAM: 3 } },
+  neural_rendering_style: { label: 'Neural Rendering style' },
+  neural_rendering_strength: { label: 'Neural Rendering strength' },
+  neural_rendering_detail: { label: 'Neural Rendering detail' },
+  neural_rendering_local_tone: { label: 'Neural Rendering local tone' },
+  neural_rendering_skin_detail: { label: 'Neural Rendering skin detail' },
+  neural_rendering_auto_mask: { label: 'Neural Rendering auto mask' },
+  neural_rendering_preset: { label: 'Neural Rendering preset' },
   display_mode: { label: 'Display mode', description: 'Alt+Enter switches between them in game.' },
+  gameDisplay: {
+    label: 'Game display',
+    description: 'If the chosen display is disconnected, the game opens on the primary display.',
+  },
+  aspectRatio: { label: 'Aspect ratio' },
   resolution: { label: 'Resolution', impact: { GPU: 3, VRAM: 2 } },
   ultrawide: {
-    label: 'Ultrawide',
-    description: 'Fills 21:9 and wider displays instead of adding black bars.',
+    label: 'Ultrawide options (uw-options.ini)',
+    description: 'Native display size with FOV/HUD options from uw-options.ini. Applies with Resolution set to Auto.',
+  },
+  noLetterbox: {
+    label: 'Remove letterboxing',
+    description: 'Removes the black bars at the top and bottom of cutscenes and the idle camera.',
   },
   vsync: {
     label: 'VSync',
@@ -143,6 +191,11 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'Frame rate limit',
     description: 'A steady lower limit feels smoother than an unstable higher frame rate. 120 adds CPU load. Frame generation multiplies it: with 2×, a limit of 30 shows as 60.',
     impact: { CPU: 2 },
+  },
+  frame_pacing: {
+    label: 'Smooth frame pacing',
+    description: 'Keeps frames evenly spaced when the game runs below the frame rate limit. May add a little input delay.',
+    impact: { Latency: 1 },
   },
   gamma: { label: 'Gamma', description: 'Adjusts mid-tone brightness in SDR. Higher values look darker.' },
   hdr: { label: 'HDR', description: 'Turn on HDR in your display settings first.' },
@@ -156,15 +209,33 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Lower for deeper blacks. Raise if dark areas lose detail.',
   },
   hdr_brightness: { label: 'Picture brightness', description: 'Overall picture brightness in HDR.' },
-  perfOverlay: { label: 'Performance overlay' },
+  perf_overlay: { label: 'Performance overlay' },
   panel_scale: { label: 'Performance overlay size' },
-  perf_alerts: { label: 'Performance alerts' },
-  panel_position: { label: 'Performance overlay position' },
+  panel_position: {
+    label: 'Performance overlay position',
+    description: 'Choose where on the screen to show the performance overlay.',
+  },
+  overlay_opacity: {
+    label: 'Overlay opacity',
+    description: 'Lower values show more of the game behind the performance overlay, settings and notices. Text stays solid.',
+  },
   menu_scale: { label: 'Settings menu size' },
-  overlay_opacity: { label: 'Overlay opacity' },
+  menu_key: { label: 'Settings menu key' },
+  first_person_key: { label: 'First-person key' },
+  panel_key: { label: 'Performance overlay key' },
+  perf_alerts: { label: 'Performance alerts' },
+  resizableBar: {
+    label: 'Resizable BAR',
+    description:
+      'Lets the processor write straight into the graphics card’s memory. Turn it off if the game crashes or stutters with it.',
+  },
   hidePipelineBanner: {
     label: 'Shader progress bar',
     description: 'Shows progress while the game compiles shaders in the background.',
+  },
+  enabled: {
+    label: 'Keyboard and mouse',
+    description: 'Turn this off for controller-only play. After you restart the game, it ignores keyboard and mouse input and leaves the cursor free for other apps.',
   },
   nativeAim: {
     label: 'Raw mouse aim',
@@ -179,6 +250,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   menuMouse: { label: 'Mouse cursor in menus', description: 'Click menus and drag the map with the mouse.' },
   wheelWeaponSwitch: { label: 'Scroll wheel switches weapons' },
   keybinds: { label: 'Key bindings' },
+  buttons: { label: 'Controller buttons' },
   prompts: { label: 'Button icons', description: 'Which button icons the game shows.' },
   nativeActions: { label: 'Extra PC keys' },
   autoPadLayout: {
@@ -232,12 +304,16 @@ export const settingCopy: Record<string, SettingCopy> = {
   skipIntro: { label: 'Skip intro videos' },
   first_person: {
     label: 'First-person view',
-    description: 'Plays on foot and in vehicles from first person. F7 switches views in game.',
+    description: 'Everywhere, or only while you are in a vehicle. Press F7 to toggle.',
   },
   first_person_fov: { label: 'First-person field of view' },
+  steadierSound: {
+    label: 'Steadier sound',
+    description: 'Decodes sound up to 150 ms ahead and uses Windows audio scheduling to reduce crackling. Custom settings take priority.',
+  },
   weatherFix: {
     label: 'Dynamic weather fix',
-    description: 'Turn on if the weather stops changing.',
+    description: 'Try this if the weather stops changing. Turn it off for the hurricane mission or the mission may stop progressing.',
     tag: 'Beta',
   },
   rain_fix: {
@@ -250,11 +326,26 @@ export const settingCopy: Record<string, SettingCopy> = {
       'Restores missing rain in free roam. Mission weather is not changed. The F10 menu can change this in game.',
     tag: 'Beta',
   },
+  quitGame: { label: 'Quit Game in the pause menu', description: 'Optional download. Saves, then closes the game.' },
   language: { label: 'Language' },
   uiScale: { label: 'Interface size' },
   theme: { label: 'Theme' },
   autoMinimize: { label: 'While playing', description: 'The launcher comes back when you quit the game.' },
+  longPage: { label: 'One long page', description: 'Scroll from one page to the next. Turn off for separate pages.' },
+  playPage: { label: 'Play page', description: 'Turn off to hide it. The Play button stays in the bar at the bottom of the other pages.' },
+  clearNews: {
+    label: 'Clear New and Updated tags on exit',
+    description: 'New and Updated mark options that an update added or changed. Search for either word to list them. Turn off to keep the marks.',
+  },
   rememberWindowState: { label: 'Remember window size' },
+  crashReports: {
+    label: 'Send crash reports',
+    description: 'After a crash, sends a report with your PC’s parts, your settings and the log to the developers. Names and paths are removed.',
+  },
+  playtime: {
+    label: 'Total playtime',
+    description: 'Counts time in games started here, including menus and pauses.',
+  },
   desktopShortcut: {
     label: 'Desktop shortcut',
     description: 'Starts the game directly, without opening the launcher.',
@@ -269,7 +360,7 @@ export const settingCopy: Record<string, SettingCopy> = {
     description: 'Optional. Leave empty to use the bindings set in Controls.',
   },
   dlssPreset: {
-    label: 'DLSS preset',
+    label: 'DLSS SR preset',
     description: 'Selects the DLSS AI model. Each preset trades sharpness against stability differently.',
   },
   dlssInt8: {
@@ -292,7 +383,7 @@ export const settingCopy: Record<string, SettingCopy> = {
   asyncCompute: {
     label: 'Async compute',
     description:
-      'Runs some GPU work in parallel for a higher frame rate. Turn off if the graphics driver crashes.',
+      'Runs some GPU work in parallel. Takes effect only with 5 rendering threads. Turn off if the graphics driver crashes.',
     impact: { GPU: 2 },
   },
   subrenderWorkers: {
@@ -313,10 +404,14 @@ export const settingCopy: Record<string, SettingCopy> = {
     label: 'GPU crash diagnostics',
     description: 'Records extra detail for crash reports. Slightly lowers the frame rate.',
   },
-  cardBudget: { label: 'VRAM limit', description: 'How much VRAM the game may use.' },
+  gpuCrashAuto: {
+    label: 'Crash details after a graphics failure',
+    description: 'After a graphics failure, the next runs record light crash details. This stops after three clean runs.',
+  },
+  cardBudget: { label: 'VRAM limit', description: 'VRAM budget cap in MB (minimum 512, e.g. 8192 for 8 GB). Leave blank for Default.' },
   streamBudget: {
     label: 'Texture streaming budget',
-    description: 'Limits memory for streamed textures. Auto gives the best quality.',
+    description: 'Caps texture streaming memory in MB (minimum 512, e.g. 4096 for 4 GB). Leave blank for best quality.',
   },
   keptMipsMb: { label: 'Texture cache', description: 'Extra VRAM reserved for textures.' },
   mipBias: {

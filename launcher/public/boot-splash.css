@@ -24,19 +24,18 @@ html, body {
 
 .boot-splash-mark {
   display: block;
-  width: 124px;
-  height: 124px;
-  aspect-ratio: 360 / 363;
+  width: 132px;
+  height: 132px;
 }
 
 .boot-splash-word {
-  font: italic 900 34px/1 Archivo, system-ui, sans-serif;
-  letter-spacing: 0.04em;
+  font: 800 34px/1 var(--font-display, system-ui, sans-serif);
+  letter-spacing: -0.01em;
   color: var(--fg, #f5f2fc);
 }
 
 @media (prefers-reduced-motion: no-preference) {
-  .boot-splash:not(.is-playing) .dawn-sky,
+  .boot-splash:not(.is-playing) .boot-splash-mark,
   .boot-splash:not(.is-playing) .boot-splash-word {
     opacity: 0;
   }

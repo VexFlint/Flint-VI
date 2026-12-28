@@ -1,7 +1,10 @@
 import { icons, launchFields } from '../../controls'
-import { activeConsoleProfile, needsMoreVram, graphicsPresets, matchesPreset, presetHistory } from '../../graphics-presets'
+import { activeConsoleProfile, needsMoreVram, customPreset, graphicsPresets, matchesPreset, presetHistory, recommendedForPc, recommendedTier } from '../../graphics-presets'
 import { t } from '../../i18n'
-import { getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus, selectedFrameGenProvider, settingValue, tx } from '../../render'
+import {
+  getFieldDimState, isBusyProcess, isNvidiaGpu, renderSegmentedHtml, runtimeInstallStatus,
+  selectedFrameGenProvider, selectedRuntimes, settingValue, tx,
+} from '../../render'
 import { state } from '../../state'
 import { esc } from '../../ui'
 
@@ -13,7 +16,7 @@ export function renderConsoleProfileControl(): string {
   const options = consoleField.choices!.map(([value, label]) =>
     lowVram && value === 'ps5-pro' ? { value, label, title: 'Needs 12 GB VRAM' } : { value, label })
   const control = renderSegmentedHtml('option', 'console', current, options, state.hardwarePending || !state.settingsLoaded)
-  const undo = state.tab === 'Settings' && current === 'ps5-pro' && presetHistory()?.undo?.launch.console
+  const undo = current === 'ps5-pro' && presetHistory()?.undo?.launch.console
   return `<div class="console-choice">${control}
     ${lowVram && current === 'ps5-pro' ? `<div class="quick-hint reason">${tx('Needs 12 GB VRAM')}</div>` : ''}
     ${undo ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
@@ -28,7 +31,8 @@ function renderDlssRuntimeCallouts(): string {
   const wantsXess = settingValue('upscaler') === 'xess' || (fgActive && settingValue('frame_generator') === 'xess')
   const features = [
     { enabled: isNvidiaGpu() && ['default', 'dlss'].includes(settingValue('upscaler')), id: 'dlss', label: 'DLSS' },
-    { enabled: isNvidiaGpu() && settingValue('frame_warp') === 'on', id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
+    { enabled: selectedRuntimes().recommended.some(pkg => pkg.id === 'dlss-latewarp'),
+      id: 'dlss-latewarp', label: t('Reflex 2 Frame Warp') },
     { enabled: wantsXess, id: 'xess', label: 'Intel XeSS 3.0.2' },
     { enabled: dlssAvailable && settingValue('ray_reconstruction') === 'on', id: 'dlss-rr', label: t('DLSS Ray Reconstruction') },
     { enabled: !isNvidiaGpu() && settingValue('ray_regeneration') === 'on', id: 'fsr-rr', label: t('Ray Regeneration (AMD)') },
@@ -63,20 +67,36 @@ function renderDlssRuntimeCallouts(): string {
 
 export { renderDlssRuntimeCallouts }
 
-export function renderPresetRow(): string {
+// The graphics header and the compact search result share the same actions and state.
+export function presetControls(compact: boolean) {
   const presets = graphicsPresets()
   const current = presets.find(matchesPreset)
   const history = presetHistory(current?.id)
-  const reset = presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')!
+  const entry = current ?? presets.find(item => item.id === history?.id) ?? presets.find(item => item.id === 'balanced')
   const pending = state.hardwarePending || !state.settingsLoaded
-  const buttons = presets.map(item => `<button type="button" class="seg-btn" role="radio" id="graphics-${item.id}"
-    data-action="graphics-preset" data-profile="${item.id}" title="${tx(item.hint)}" aria-checked="${item === current}"
-    tabindex="${item === (current ?? reset) ? 0 : -1}"${pending ? ' disabled' : ''}>${tx(item.label)}</button>`).join('')
+  const restore = !pending && current && customPreset()
+  // Flint's own "Recommended settings" covers small cards as a whole; the tag is for the rest.
+  const recommended = state.hardwarePending || recommendedForPc() ? undefined : recommendedTier()
+  const buttons = presets.map(item => {
+    const art = compact ? '' : `<canvas width="264" height="264" data-art="${item.id}" aria-hidden="true"></canvas>`
+    const tag = item.id === recommended?.id ? tx(recommended.why) : ''
+    const title = tx(item.hint) + (tag && compact ? ' ' + tag : '')
+    return `<button type="button" class="${compact ? 'seg-btn' : 'look'}" role="radio" id="graphics-${item.id}"
+      data-action="graphics-preset" data-profile="${item.id}" title="${title}" aria-checked="${item === current}"
+      tabindex="${item === entry ? 0 : -1}"${pending ? ' disabled' : ''}>${art}<span>${tx(item.label)}${tag && !compact ? `<small>${tag}</small>` : ''}</span></button>`
+  }).join('')
+  const custom = `<button type="button" class="${compact ? 'seg-btn' : 'look'} custom" role="radio" id="graphics-custom"
+    data-action="graphics-preset" data-profile="custom" aria-checked="${!current && !pending}" tabindex="-1"
+    ${restore ? `title="${tx('Restore custom settings')}"` : 'disabled'}><span>${tx('Custom')}</span></button>`
+  const group = `<div class="${compact ? 'segmented' : 'looks'}" role="radiogroup" aria-label="${tx('Quality preset')}">${buttons}${custom}</div>`
+  const undo = history?.undo && (history.recommended || !history.undo.launch.console)
+    ? `<button type="button" class="link-btn" id="undo-preset" data-action="undo-preset"${pending ? ' disabled' : ''}>${tx('Undo')}</button>` : ''
+  return { current, group, undo }
+}
+
+export function renderPresetRow(): string {
+  const { group, undo } = presetControls(true)
   return `<div class="setting-row" data-row-key="preset">
     <div class="setting-info"><span class="setting-label">${tx('Quality preset')}</span></div>
-    <div class="setting-control-cell">
-      ${history?.undo && !history.undo.launch.console ? `<button type="button" class="link-btn" data-action="undo-preset">${tx('Undo')}</button>` : ''}
-      <button class="revert-btn" data-action="graphics-preset" data-profile="balanced"${pending ? ' disabled' : ''}>${tx('Default')}</button>
-      <div class="segmented" role="radiogroup" aria-label="${tx('Quality preset')}">${buttons}</div>
-    </div></div>`
+    <div class="setting-control-cell">${group}${undo}</div></div>`
 }

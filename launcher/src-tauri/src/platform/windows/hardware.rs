@@ -66,16 +66,16 @@ pub(super) fn adapters() -> Vec<Adapter> {
     }
 }
 
-pub(crate) fn primary_display() -> Option<(u32, u32)> {
-    use windows::Win32::Graphics::Gdi::{DEVMODEW, ENUM_CURRENT_SETTINGS, EnumDisplaySettingsW};
-    let mut mode = DEVMODEW {
-        dmSize: std::mem::size_of::<DEVMODEW>() as u16,
-        ..Default::default()
-    };
-    // SAFETY: the primary display writes its physical pixels to the sized structure.
-    let ok = unsafe { EnumDisplaySettingsW(None, ENUM_CURRENT_SETTINGS, &mut mode) };
-    (ok.as_bool() && mode.dmPelsWidth > 0 && mode.dmPelsHeight > 0)
-        .then_some((mode.dmPelsWidth, mode.dmPelsHeight))
+static RESIZABLE_BAR: std::sync::OnceLock<Option<bool>> = std::sync::OnceLock::new();
+
+/// Asks the first card once whether programs can write straight into its memory,
+/// for [`detect`]. The firmware cannot change that while the PC runs. A Windows
+/// that does not know the question leaves it open.
+pub(crate) fn ask_resizable_bar() {
+    RESIZABLE_BAR.get_or_init(|| {
+        let card = adapters().into_iter().next()?;
+        super::dxr::resizable_bar(card.luid)
+    });
 }
 
 fn total_ram() -> Option<u64> {
@@ -112,8 +112,9 @@ pub fn detect() -> Hardware {
         "Windows".into()
     };
     let mut hw = describe(adapters(), os);
-    (hw.display_width, hw.display_height) = primary_display().unzip();
+    (hw.display_width, hw.display_height) = super::primary_display().unzip();
     hw.ram_bytes = total_ram();
+    hw.resizable_bar = RESIZABLE_BAR.get().copied().flatten();
     hw
 }
 
@@ -132,6 +133,7 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         driver,
         driver_version,
         additional_adapters,
+        memory_modules: crate::memory::detect().to_vec(),
         arch: architecture(primary.as_ref().map(|card| card.gpu.as_str())),
         vendor_id: primary.as_ref().map(|card| card.vendor),
         vram_bytes: primary.as_ref().map(|card| card.vram),
@@ -139,6 +141,7 @@ fn describe(adapters: Vec<Adapter>, os: String) -> Hardware {
         gpu: primary.map(|card| card.gpu),
         display_width: None,
         display_height: None,
+        resizable_bar: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os,
     }

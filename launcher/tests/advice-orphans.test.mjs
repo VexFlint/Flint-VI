@@ -10,7 +10,7 @@ registerHooks({
   },
 })
 
-const { friendlyDescriptions, launchFields, pathFields } = await import('../src/controls.ts')
+const { friendlyDescriptions, launchFields, padActions, padKey, pathFields } = await import('../src/controls.ts')
 const { PALETTE_PRESETS } = await import('../src/palette.ts')
 const { actionContexts, bindingDefaults } = await import('../src/pages/settings/bindings.ts')
 const { settingCopy } = await import('../src/pages/settings/copy.ts')
@@ -35,7 +35,7 @@ test('presets and locale catalogs do not reference dropped dlss-nr packages', as
   assert.doesNotMatch(presets, /dlss-nr/)
   const locales = new URL('../src/locales/', import.meta.url)
   const files = readdirSync(locales).filter(name => name.endsWith('.ts'))
-  assert.equal(files.length, 13)
+  assert.equal(files.length, 14)
   for (const file of files) {
     const { default: messages } = await import(new URL(file, locales))
     for (const [key, value] of Object.entries(messages)) {
@@ -59,14 +59,15 @@ test('every editable launcher, title, path and binding setting belongs to one se
     ...raw.map(([, key]) => ({ key, advanced: true })),
   ]
   const sections = settingsSections(definitions)
-  assert.equal(sections.length, 9)
+  assert.equal(sections.length, 10)
   assert.equal(raw.length, 81)
   const actions = [...bindings.match(/const ACTION_KEYS:[^=]+= &(\[[^;]+\]);/)[1].matchAll(/"(\w+)"/g)].map(m => m[1])
   const expected = [
-    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key),
+    ...[...launchFields, ...pathFields, ...definitions].map(f => f.key).filter(key => !key.startsWith('controller_remap_')),
+    ...padActions.map((_, at) => padKey(at)),
     ...actions, ...Object.keys(bindingDefaults),
-    'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'preset', 'driverProfile',
-    'rememberWindowState', 'desktopShortcut',
+    'theme', 'palette', 'language', 'uiScale', 'version', 'experimental', 'keybinds', 'buttons', 'preset', 'driverProfile',
+    'rememberWindowState', 'crashReports', 'playtime', 'desktopShortcut', 'aspectRatio', 'quitGame', 'longPage', 'playPage', 'clearNews',
   ]
   const keys = sections.flatMap(s => s.keys)
   assert.equal(keys.length, new Set(keys).size)
@@ -74,7 +75,7 @@ test('every editable launcher, title, path and binding setting belongs to one se
   assert.deepEqual(Object.keys(actionContexts).sort(), actions.sort())
   assert.deepEqual([...startOnly].sort(), [
     ...regular.filter(m => m[3] === 'Start').map(m => m[1]),
-    ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'prompts',
+    ...raw.filter(m => m[2] === 'Start').map(m => m[1]), 'enabled', 'prompts',
   ].sort())
 
   const brands = /^(?:Xbox|PlayStation|DLSS|XeSS|FSR|RCAS|CAS|NIS|NVIDIA Reflex|Flint|HDR10|Series [XS]|USB|LS\+RS|[LR][SBT]|[A-Z]|MB|GB|MiB|GiB|flint-vi\.exe)$/
@@ -91,7 +92,7 @@ test('every editable launcher, title, path and binding setting belongs to one se
   const tokens = text => (text.match(/\{\d+\}|<\/?[a-z]+>/gi) ?? []).sort()
   const locales = new URL('../src/locales/', import.meta.url)
   const files = readdirSync(locales).filter(name => name.endsWith('.ts'))
-  assert.equal(files.length, 13)
+  assert.equal(files.length, 14)
   for (const file of files) {
     const { default: catalog } = await import(new URL(file, locales))
     assert.deepEqual([...required].filter(key => !Object.hasOwn(catalog, key) || !catalog[key].trim()), [], file)

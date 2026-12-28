@@ -14,6 +14,7 @@ async function open(startupStatus, duringLoad = []) {
   const listeners = new Map(), notices = [], chrome = []
   let mounted = false
   const state = {
+    app: {}, installDropdowns() {},
     async listen(name, handler) { listeners.set(name, handler) },
     async invoke(name) {
       assert.equal(name, 'bootstrap')
@@ -23,10 +24,10 @@ async function open(startupStatus, duringLoad = []) {
     async setLanguage() {
       for (const payload of duringLoad) listeners.get('process-status')({ payload })
     },
-    tab: 'Play', telemetry: {}, window: { addEventListener() {}, setTimeout() {} },
+    startNews() {}, askForReports() {}, reportCrash() {}, tab: 'Play', telemetry: {}, window: { addEventListener() {}, setTimeout() {} },
     mountShell() {}, startBootSplash() {}, playBrandIntro() {}, wireEvents() {}, applyThemeToDocument() {}, applyUiScale() {},
     renderPane() { mounted = true }, syncWindowMaxState() {}, drawUpdateUi() {},
-    refreshReady() {}, refreshSettings() {}, refreshBindings() {}, refreshSetup() {},
+    refreshReady() {}, refreshMods() {}, refreshSaveSources() {}, refreshSettings() {}, refreshBindings() {}, refreshSetup() {},
     async detectHardware() {}, resetLiveMetrics() {},
     setNotice(text, error, actions) { notices.push({ text, error, actions }) },
     updateChrome() {

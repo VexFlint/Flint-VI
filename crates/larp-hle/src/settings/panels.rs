@@ -1,5 +1,5 @@
-//! The overlay settings (F9 and F10). They share the PanelScale target's live,
-//! out-of-block routing. The key selects the individual panel property.
+//! The overlay settings (F9 and F10), whose definitions live in larp-game. Those
+//! of the PanelScale target share it: the key selects the panel property.
 
 use super::Setting;
 use larp_gpu::overlay::{self, PanelPosition};
@@ -10,6 +10,9 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
     });
     let percent = (value * 100.0).round() as u32;
     match def.key {
+        "menu_key" => crate::modules::gameinput::set_menu_key(value as u8),
+        "first_person_key" => crate::modules::gameinput::set_first_person_key(value as u8),
+        "panel_key" => crate::modules::gameinput::set_perf_key(value as u8),
         "panel_position" => overlay::ask_panel_position(PanelPosition::from_index(value as u32)),
         "overlay_opacity" => overlay::ask_overlay_opacity(percent),
         "menu_scale" => overlay::ask_menu_scale(percent),
@@ -21,7 +24,7 @@ pub(super) fn apply(def: &Setting, value: Option<f64>) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::settings::{SETTINGS, Target, parse, parse_panel_scale_env};
+    use crate::settings::{SETTINGS, parse, parse_panel_scale_env};
 
     #[test]
     fn positions_in_the_file_match_the_overlay() {
@@ -32,12 +35,34 @@ mod tests {
             ("top-right", PanelPosition::TopRight),
             ("bottom-left", PanelPosition::BottomLeft),
             ("bottom-right", PanelPosition::BottomRight),
+            ("top-center", PanelPosition::TopCenter),
+            ("bottom-center", PanelPosition::BottomCenter),
         ]);
     }
 
     #[test]
+    fn panel_key_file_choices_exclude_the_settings_key() {
+        let def = super::super::definitions().find(|d| d.key == "panel_key").unwrap();
+        assert_eq!(def.layer_default(), Some("f9"));
+        assert_eq!(parse(def, "DEFAULT"), Some(None));
+        for (name, vk) in [
+            ("F9", 0x78), ("f12", 0x7b), ("Ins", 0x2d), ("PGUP", 0x21), ("PgDn", 0x22),
+            ("ScrLk", 0x91), ("PrtSc", 0x2c), ("Off", 0), ("none", 0), ("DISABLED", 0),
+        ] {
+            let pick = parse(def, name).unwrap().unwrap();
+            assert_eq!(def.choices[pick].value, vk as f64, "{name}");
+        }
+        for invalid in ["f10", "F10", "121", "0x79", "F13", "Space"] {
+            assert_eq!(parse(def, invalid), None, "{invalid}");
+        }
+    }
+
+    #[test]
     fn percentage_ranges_and_all_file_choices_are_unambiguous() {
-        for def in SETTINGS.iter().filter(|s| s.target == Target::PanelScale && s.key != "panel_scale") {
+        let keys = ["panel_position", "menu_scale", "overlay_opacity"];
+        let mut covered = 0;
+        for def in super::super::definitions().filter(|def| keys.iter().any(|key| *key == def.key)) {
+            covered += 1;
             assert_eq!(parse(def, "default"), Some(None));
             assert_eq!(parse(def, "unknown"), None);
             assert!(def.choices.iter().any(|c| Some(c.text) == def.layer_default()));
@@ -45,6 +70,19 @@ mod tests {
                 assert_eq!(parse(def, choice.text), Some(Some(i)));
             }
             if def.key == "panel_position" {
+                let values: Vec<f64> = def.choices.iter().map(|c| c.value).collect();
+                assert_eq!(
+                    values,
+                    [PanelPosition::TopLeft, PanelPosition::TopRight, PanelPosition::BottomLeft, PanelPosition::BottomRight,
+                        PanelPosition::TopCenter, PanelPosition::BottomCenter]
+                        .map(|position| position as u32 as f64),
+                );
+                for choice in def.choices {
+                    let roundtrip = PanelPosition::from_index(choice.value as u32);
+                    assert_eq!(roundtrip as u32 as f64, choice.value, "{}", choice.text);
+                }
+                assert_eq!(parse(def, "top-center"), Some(Some(4)));
+                assert_eq!(parse(def, "bottom-center"), Some(Some(5)));
                 assert_eq!(parse(def, "middle"), None);
                 continue;
             }
@@ -60,5 +98,6 @@ mod tests {
                 assert_eq!(parse_panel_scale_env(&text, lo, hi), None);
             }
         }
+        assert_eq!(covered, keys.len());
     }
 }

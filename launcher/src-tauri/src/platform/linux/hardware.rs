@@ -43,6 +43,39 @@ fn amd_model(root: &Path, device: &Path, id: &str) -> Option<String> {
     })
 }
 
+/// Only a positive northbridge voltage label identifies an AMD APU.
+/// Missing or unreadable hwmon data keeps the selection ambiguous.
+fn is_amd_apu(device: &Path) -> bool {
+    let Ok(entries) = fs::read_dir(device.join("hwmon")) else {
+        return false;
+    };
+    entries.flatten().any(|entry| {
+        fs::read_to_string(entry.path().join("in1_label"))
+            .is_ok_and(|label| label.trim().eq_ignore_ascii_case("vddnb"))
+    })
+}
+
+fn is_discrete(device: &Path, vendor: u32, slot: &str) -> bool {
+    match vendor {
+        0x8086 => !slot.ends_with("00:02.0"),
+        0x1002 => !is_amd_apu(device),
+        _ => true,
+    }
+}
+
+struct Card {
+    /// With the number of the card, and its PCI ID if it has no name.
+    label: String,
+    /// What the architecture is read from: never the name of an AMD card.
+    arch_label: String,
+    name: Option<String>,
+    kernel: String,
+    version: Option<String>,
+    vendor: u32,
+    vram: Option<usize>,
+    discrete: bool,
+}
+
 fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
     let mut inventory = Inventory::default();
     if let Ok(os) = fs::read_to_string(root.join("etc/os-release"))
@@ -128,40 +161,65 @@ fn describe(hardware: &mut Hardware, root: &Path, nvidia: &str) -> Inventory {
             .buses
             .extend(bus::adapter(&device, vendor, model, vram, &name));
         // The AMD model name (sysfs or libdrm) is only for display: the
-        // architecture keeps coming from the PCI form, as before, because it
-        // drives architecture-dependent launch settings.
-        let pci_label = format!("{name} PCI {pci}");
-        let (label, arch_label) = match (gpu, amd.as_deref()) {
-            (Some((label, _)), _) => {
-                let label = format!("{name} {label}");
-                (label.clone(), label)
-            }
-            (None, Some(model)) => (format!("{name} {model}"), pci_label),
-            (None, None) => (pci_label.clone(), pci_label),
+        // architecture keeps coming from the PCI form, because it drives
+        // architecture-dependent launch settings.
+        let arch_label = gpu.map_or_else(
+            || format!("{name} PCI {pci}"),
+            |(label, _)| format!("{name} {label}"),
+        );
+        let label = match (gpu, amd.as_deref()) {
+            (None, Some(model)) => format!("{name} {model}"),
+            _ => arch_label.clone(),
         };
-        cards.push((
+        cards.push(Card {
             label,
             arch_label,
-            format!("{name} kernel {driver} {}", version.trim())
+            name: model.map(str::to_owned),
+            kernel: format!("{name} kernel {driver} {}", version.trim())
                 .trim_end()
                 .to_owned(),
-            Some(vendor),
+            // NVIDIA's module has the version of the whole driver. The other modules come with
+            // the kernel, and their users know the version of Mesa, which is not here.
+            version: (vendor == 0x10de && version.trim().starts_with(|c: char| c.is_ascii_digit()))
+                .then(|| version.trim().to_owned()),
+            vendor,
             vram,
-        ));
+            discrete: is_discrete(&device, vendor, slot),
+        });
     }
     inventory.count = cards.len();
-    if let [(_, arch_label, _, vendor, vram)] = cards.as_slice() {
-        hardware.arch = crate::hardware::architecture(Some(arch_label));
-        hardware.vendor_id = *vendor;
-        hardware.vram_bytes = *vram;
+    // The guest renders on the only card, or on the only discrete one. Two or
+    // more discrete cards stay unselected (see the AMD+NVIDIA test).
+    cards.sort_by(|a, b| a.label.cmp(&b.label));
+    let discrete: Vec<_> = (0..cards.len()).filter(|&i| cards[i].discrete).collect();
+    let selected = match (cards.len(), discrete.as_slice()) {
+        (1, _) => Some(0),
+        (_, &[one]) => Some(one),
+        _ => None,
+    };
+    if cards.is_empty() {
+        return inventory;
     }
-    if !cards.is_empty() {
-        cards.sort();
-        let (gpus, drivers): (Vec<_>, Vec<_>) =
-            cards.into_iter().map(|(g, _, d, _, _)| (g, d)).unzip();
-        hardware.gpu = Some(gpus.join(", "));
-        hardware.driver = Some(drivers.join(", "));
-    }
+    hardware.driver = Some(cards.iter().map(|c| c.kernel.as_str()).collect::<Vec<_>>().join(", "));
+    let Some(selected) = selected else {
+        hardware.gpu = Some(cards.iter().map(|c| c.label.as_str()).collect::<Vec<_>>().join(", "));
+        return inventory;
+    };
+    // Named as on Windows: the card in use by itself, and the others beside it.
+    let card = cards.remove(selected);
+    hardware.arch = crate::hardware::architecture(Some(&card.arch_label));
+    hardware.vendor_id = Some(card.vendor);
+    hardware.vram_bytes = card.vram;
+    hardware.driver_version = card.version;
+    hardware.gpu = Some(card.name.unwrap_or(card.label));
+    hardware.additional_adapters = cards
+        .into_iter()
+        .map(|c| crate::hardware::AdditionalAdapter {
+            gpu: c.name.unwrap_or(c.label),
+            vram_bytes: c.vram.unwrap_or(0),
+            driver_version: c.version,
+        })
+        .collect();
     inventory
 }
 
@@ -187,11 +245,13 @@ fn empty_hardware() -> Hardware {
         ram_bytes: None,
         display_width: None,
         display_height: None,
+        resizable_bar: None,
         logical_cores: std::thread::available_parallelism().map_or(1, usize::from),
         os: std::env::consts::OS.to_owned(),
         driver: None,
         driver_version: None,
         additional_adapters: vec![],
+        memory_modules: Vec::new(),
     }
 }
 
@@ -223,6 +283,30 @@ fn linux_facts_skip_connectors_and_exclude_unrelated_device_fields() {
     );
 }
 
+/// A suspended laptop GPU has to wake before nvidia-smi answers: an RTX 5060
+/// Laptop took 1.8 to 2.5 s, against 20 ms awake. The result is cached until
+/// the launcher closes, so giving up early leaves the card unknown for the
+/// whole session.
+#[cfg(target_os = "linux")]
+const NVIDIA_SMI_WAIT: std::time::Duration = std::time::Duration::from_secs(6);
+
+/// What `cmd` prints if it succeeds within `limit`. It is stopped after that.
+#[cfg(target_os = "linux")]
+fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) -> Option<String> {
+    let mut child = cmd.stdout(std::process::Stdio::piped()).spawn().ok()?;
+    let deadline = std::time::Instant::now() + limit;
+    while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
+        std::thread::sleep(std::time::Duration::from_millis(15));
+    }
+    if !matches!(child.try_wait(), Ok(Some(_))) {
+        let _ = child.kill();
+    }
+    let out = child.wait_with_output().ok()?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 #[cfg(target_os = "linux")]
 fn probe() -> (Hardware, Inventory) {
     let mut hardware = empty_hardware();
@@ -235,21 +319,9 @@ fn probe() -> (Hardware, Inventory) {
             "--query-gpu=pci.bus_id,name,memory.total",
             "--format=csv,noheader,nounits",
         ])
-        .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::null());
-        if let Ok(mut child) = cmd.spawn() {
-            let deadline = std::time::Instant::now() + std::time::Duration::from_millis(750);
-            while matches!(child.try_wait(), Ok(None)) && std::time::Instant::now() < deadline {
-                std::thread::sleep(std::time::Duration::from_millis(15));
-            }
-            if !matches!(child.try_wait(), Ok(Some(_))) {
-                let _ = child.kill();
-            }
-            if let Ok(out) = child.wait_with_output()
-                && out.status.success()
-            {
-                inventory = describe(&mut hardware, root, &String::from_utf8_lossy(&out.stdout));
-            }
+        if let Some(rows) = output_within(&mut cmd, NVIDIA_SMI_WAIT) {
+            inventory = describe(&mut hardware, root, &rows);
         }
     }
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
@@ -268,6 +340,26 @@ pub(super) fn cached() -> &'static (Hardware, Inventory) {
 #[cfg(target_os = "linux")]
 pub fn detect() -> Hardware {
     cached().0.clone()
+}
+
+#[cfg(target_os = "linux")]
+#[test]
+fn a_waking_card_is_read_and_a_hung_query_is_stopped() {
+    let script = |s: &str| {
+        let mut cmd = std::process::Command::new("sh");
+        cmd.args(["-c", s]);
+        cmd
+    };
+    let row = "00000000:01:00.0, NVIDIA GeForce RTX 5060 Laptop GPU, 8151\n";
+    // Longer than the 750 ms that missed suspended cards.
+    let waking = output_within(&mut script(&format!("sleep 1; printf '{row}'")), NVIDIA_SMI_WAIT);
+    assert_eq!(waking.as_deref(), Some(row));
+
+    let start = std::time::Instant::now();
+    let limit = std::time::Duration::from_millis(100);
+    assert_eq!(output_within(&mut script("exec sleep 30"), limit), None);
+    assert!(start.elapsed() < std::time::Duration::from_secs(10));
+    assert_eq!(output_within(&mut script("echo partial; exit 9"), NVIDIA_SMI_WAIT), None);
 }
 
 #[test]
@@ -316,7 +408,7 @@ fn mixed_cards_keep_bus_reports_separate_and_guest_unselected() {
     let mut single = empty_hardware();
     assert!(describe(&mut single, root, "").bus_check().is_some());
     // The libdrm name is shown; the architecture still comes from the PCI form.
-    assert_eq!(single.gpu.as_deref(), Some("card1 AMD Radeon RX 6800"));
+    assert_eq!(single.gpu.as_deref(), Some("AMD Radeon RX 6800"));
     assert_eq!(single.arch, "unknown");
     fs::write(
         nv.join("uevent"),
@@ -367,7 +459,7 @@ fn amd_card_shows_its_libdrm_name_when_sysfs_has_none() {
     .unwrap();
     let mut hw = empty_hardware();
     describe(&mut hw, root, "");
-    assert_eq!(hw.gpu.as_deref(), Some("card1 AMD Radeon RX 9070 XT"));
+    assert_eq!(hw.gpu.as_deref(), Some("AMD Radeon RX 9070 XT"));
     assert_eq!(hw.vendor_id, Some(0x1002));
     // Unchanged: the architecture is still read from the PCI form.
     assert_eq!(hw.arch, "unknown");
@@ -377,4 +469,129 @@ fn amd_card_shows_its_libdrm_name_when_sysfs_has_none() {
     let mut hw = empty_hardware();
     describe(&mut hw, root, "");
     assert_eq!(hw.gpu.as_deref(), Some("card1 PCI 1002:7550"));
+}
+
+#[test]
+fn the_only_discrete_card_is_selected_beside_an_igpu() {
+    let t = tempfile::tempdir().unwrap();
+    let root = t.path();
+    for (card, uevent) in [
+        ("card1", "PCI_ID=8086:4680\nPCI_SLOT_NAME=0000:00:02.0\n"),
+        ("card2", "PCI_ID=10DE:2216\nPCI_SLOT_NAME=0000:01:00.0\n"),
+    ] {
+        let d = root.join("sys/class/drm").join(card).join("device");
+        fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("uevent"), uevent).unwrap();
+    }
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "00000000:01:00.0, NVIDIA GeForce RTX 3080, 10240");
+    assert_eq!(hw.vendor_id, Some(0x10de));
+    // Only that one is shown as the card in use.
+    assert_eq!(hw.gpu.as_deref(), Some("NVIDIA GeForce RTX 3080"));
+    let others: Vec<_> = hw.additional_adapters.iter().map(|a| a.gpu.as_str()).collect();
+    assert_eq!(others, ["card1 PCI 8086:4680"]);
+    assert_eq!(hw.arch, "ampere");
+    assert_eq!(hw.vram_bytes, Some(10240 * 1024 * 1024));
+    // A second NVIDIA card makes the choice ambiguous again.
+    let d = root.join("sys/class/drm/card3/device");
+    fs::create_dir_all(&d).unwrap();
+    fs::write(d.join("uevent"), "PCI_ID=10DE:2216\nPCI_SLOT_NAME=0000:02:00.0\n").unwrap();
+    let mut hw = empty_hardware();
+    describe(&mut hw, root, "");
+    assert!(hw.vendor_id.is_none());
+    assert_eq!(hw.arch, "unknown");
+}
+
+#[test]
+fn selection_across_igpu_and_dgpu_combinations() {
+    const IGPU: &str = "8086:4680 0000:00:02.0";
+    const ARC: &str = "8086:56A0 0000:03:00.0";
+    const AMD: &str = "1002:73BF 0000:04:00.0";
+    const NV: &str = "10DE:2216 0000:01:00.0";
+    const NV2: &str = "10DE:2504 0000:02:00.0";
+    for (cards, want) in [
+        (&[IGPU][..], Some(0x8086)),
+        (&[IGPU, NV], Some(0x10de)),
+        (&[IGPU, AMD], Some(0x1002)),
+        (&[IGPU, ARC], Some(0x8086)),
+        (&[IGPU, ARC, NV], None),
+        (&[AMD, NV], None),
+        (&[NV, NV2], None),
+        (&[IGPU, NV, NV2], None),
+    ] {
+        let t = tempfile::tempdir().unwrap();
+        for (i, card) in cards.iter().enumerate() {
+            let (id, slot) = card.split_once(' ').unwrap();
+            let d = t.path().join(format!("sys/class/drm/card{i}/device"));
+            fs::create_dir_all(&d).unwrap();
+            fs::write(d.join("uevent"), format!("PCI_ID={id}\nPCI_SLOT_NAME={slot}\n")).unwrap();
+        }
+        let mut hw = empty_hardware();
+        describe(&mut hw, t.path(), "");
+        assert_eq!(hw.vendor_id, want, "{cards:?}");
+    }
+}
+
+#[test]
+fn only_a_positive_apu_label_excludes_amd_from_discrete_selection() {
+    for vendor in [0x10de, 0x1002] {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        let drm = root.join("sys/class/drm");
+        let apu = drm.join("card0/device");
+        let card = drm.join("card1/device");
+        fs::create_dir_all(&apu).unwrap();
+        fs::create_dir_all(&card).unwrap();
+        fs::write(apu.join("uevent"), "PCI_ID=1002:164E\n").unwrap();
+        fs::write(card.join("uevent"), format!("PCI_ID={vendor:04X}:1234\n")).unwrap();
+        fs::write(card.join("mem_info_vram_total"), "8589934592").unwrap();
+        let mut hw = empty_hardware();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        let sensor = apu.join("hwmon/hwmon3");
+        fs::create_dir_all(&sensor).unwrap();
+        fs::write(sensor.join("in1_label"), "vddgfx\n").unwrap();
+        describe(&mut hw, root, "");
+        assert_eq!(hw.vendor_id, None);
+        fs::write(sensor.join("in1_label"), "vddnb\n").unwrap();
+        assert_eq!(describe(&mut hw, root, "").count, 2);
+        assert_eq!(hw.vendor_id, Some(vendor));
+        assert_eq!(hw.vram_bytes, Some(8589934592));
+    }
+}
+
+/// A laptop as in issue 2: Intel graphics with the display, and an RTX 4060 for games.
+#[test]
+fn the_driver_version_is_that_of_the_card_in_use() {
+    let t = tempfile::tempdir().unwrap();
+    let drm = t.path().join("sys/class/drm");
+    for (card, uevent, module) in [
+        ("card1", "DRIVER=i915\nPCI_ID=8086:46A6\nPCI_SLOT_NAME=0000:00:02.0\n", None),
+        ("card2", "DRIVER=nvidia\nPCI_ID=10DE:28E0\nPCI_SLOT_NAME=0000:01:00.0\n", Some("620.85.02\n")),
+    ] {
+        let d = drm.join(card).join("device");
+        fs::create_dir_all(d.join("driver/module")).unwrap();
+        fs::write(d.join("uevent"), uevent).unwrap();
+        if let Some(version) = module {
+            fs::write(d.join("driver/module/version"), version).unwrap();
+        }
+    }
+    // Also before nvidia-smi answers, or without it.
+    for (rows, name) in [
+        ("", "card2 PCI 10DE:28E0"),
+        ("00000000:01:00.0, NVIDIA GeForce RTX 4060 Laptop GPU, 8188", "NVIDIA GeForce RTX 4060 Laptop GPU"),
+    ] {
+        let mut hw = empty_hardware();
+        describe(&mut hw, t.path(), rows);
+        assert_eq!((hw.gpu.as_deref(), hw.driver_version.as_deref()), (Some(name), Some("620.85.02")));
+        assert_eq!(hw.additional_adapters.len(), 1);
+        assert!(hw.additional_adapters[0].driver_version.is_none());
+        assert_eq!(hw.driver.as_deref(), Some("card1 kernel i915, card2 kernel nvidia 620.85.02"));
+    }
+    // A module of the kernel has no version that anyone knows a driver by.
+    fs::write(drm.join("card1/device/driver/module/version"), "1.6.0\n").unwrap();
+    fs::remove_dir_all(drm.join("card2")).unwrap();
+    let mut hw = empty_hardware();
+    describe(&mut hw, t.path(), "");
+    assert_eq!((hw.vendor_id, hw.driver_version), (Some(0x8086), None));
 }

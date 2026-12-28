@@ -137,7 +137,7 @@ mod tests {
         let exe = desktop
             .path()
             .join("Portable Flint 日本語")
-            .join("vodka-launcher.exe");
+            .join("flint-launcher.exe");
         fs::create_dir(exe.parent().unwrap()).unwrap();
         fs::write(&exe, b"fixture").unwrap();
         (desktop, exe)

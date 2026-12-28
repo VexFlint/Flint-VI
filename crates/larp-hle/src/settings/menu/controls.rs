@@ -15,7 +15,10 @@ pub(super) enum Id {
     SprintMode,
     KeyboardDriving,
     VehicleAutoCenter,
+    GasRamp,
     NativeActions,
+    AircraftBumperYaw,
+    AircraftTenkeyless,
     WheelWeaponSwitch,
     AutoPadLayout,
     PromptStyle,
@@ -27,6 +30,19 @@ const AIM_SENS_STEPS: &[f32] = &[
     0.0004, 0.0006, 0.0008, 0.0010, 0.0012, 0.0015, 0.0018, 0.0022, 0.0026, 0.0030, 0.0040, 0.0050, 0.0060,
 ];
 const STICK_SENS_STEPS: &[f32] = &[0.045, 0.075, 0.100, 0.135, 0.175, 0.220, 0.280, 0.350];
+/// Keyboard gas ramp choices in milliseconds, in the order of the stepper's names. 0 is off.
+const GAS_RAMP_STEPS: [u16; 6] = [0, 300, 500, 700, 1000, 1500];
+
+/// The step closest to the saved `GasRiseMs`, so a hand-edited value still shows a choice.
+fn gas_ramp_index() -> usize {
+    let saved = mnk::gas_rise_ms();
+    GAS_RAMP_STEPS
+        .iter()
+        .enumerate()
+        .skip(usize::from(saved != 0))
+        .min_by_key(|(_, ms)| ms.abs_diff(saved))
+        .map_or(0, |(i, _)| i)
+}
 
 type Save = Result<PathBuf, String>;
 
@@ -97,6 +113,16 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
             "Separate keys for actions that share one controller button, such as headlights, diving and quick throw.",
             Switch { default: true, get: mnk::native_actions_enabled, set: mnk::set_native_actions_enabled },
         ),
+        Id::AircraftBumperYaw => (
+            "Aircraft bumper yaw",
+            "Classic PC flight layout. Xbox LB/RB or DualSense L1/R1 yaw. Hold X or Square for the weapon wheel. A or Cross fires and confirms. Controller remapping requires Extra PC keys.",
+            Switch { default: false, get: mnk::aircraft_bumper_yaw_enabled, set: mnk::set_aircraft_bumper_yaw_enabled },
+        ),
+        Id::AircraftTenkeyless => (
+            "Aircraft tenkeyless",
+            "With Aircraft bumper yaw on, use keyboard look keys for pitch and roll (I/K and J/L by default).",
+            Switch { default: false, get: mnk::aircraft_tenkeyless_enabled, set: mnk::set_aircraft_tenkeyless_enabled },
+        ),
         Id::AutoPadLayout => (
             "Match controller layout",
             "Keeps on-foot controls in step with the controller layout chosen in the game.",
@@ -126,6 +152,17 @@ fn entry(id: Id) -> (&'static str, &'static str, Field) {
                 default: AutoCenterMode::default() as usize,
                 get: || mnk::vehicle_auto_center_mode() as usize,
                 set: |i| mnk::set_vehicle_auto_center_mode(AutoCenterMode::from_u8(i as u8)),
+            },
+        ),
+        Id::GasRamp => (
+            "Gas ramp",
+            "How long W takes to reach full gas while driving, like an analog trigger. A quick tap stays light. \
+             Off gives full gas at once.",
+            Stepper {
+                names: &["Off", "300 ms", "500 ms", "700 ms (recommended)", "1000 ms", "1500 ms"],
+                default: 0,
+                get: gas_ramp_index,
+                set: |i| mnk::set_gas_rise_ms(GAS_RAMP_STEPS[i.min(GAS_RAMP_STEPS.len() - 1)]),
             },
         ),
         Id::Bind(i) => {
@@ -167,6 +204,7 @@ fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
         "Y" => ("Enter / Exit vehicle", help!()),
         "Handbrake" => ("Handbrake", help!("For land vehicles with keyboard vehicle controls.")),
         "Horn" => ("Horn", help!()),
+        "Nitro" => ("Nitro", help!("Hold it in a car that has nitro.")),
         "Headlights" => ("Headlights", help!("Requires Extra PC keys.")),
         "VehicleAim" => ("Aim from vehicle", help!("Requires Extra PC keys.")),
         "AircraftYawLeft" => ("Turn left", help!()),
@@ -174,6 +212,9 @@ fn binding_words(meta: &mnk::ControlMeta) -> (&'static str, &'static str) {
         "AircraftPitchForward" => ("Pitch forward", help!("Lower the nose. Bind both pitch directions to use them.")),
         "AircraftPitchBack" => ("Pitch back", help!("Raise the nose. Bind both pitch directions to use them.")),
         "AircraftGear" => ("Landing gear", help!("Takes priority over quick throw while flying.")),
+        "AircraftRollLeft" => ("Aircraft roll left", help!("Bind both directions to replace the shared movement axis while piloting.")),
+        "AircraftRollRight" => ("Aircraft roll right", help!("Bind both directions to replace the shared movement axis while piloting.")),
+        "AircraftFire" => ("Aircraft fire override", help!("Fires while piloting independently of the yaw keys.")),
         "DpadRight" => ("Interact", help!()),
         "DpadUp" => ("Phone", help!()),
         "DpadLeft" => ("D-pad left", help!("Also moves left in menus.")),
@@ -336,6 +377,9 @@ pub(super) fn reset(id: Id) -> Result<(), String> {
 }
 
 pub(super) fn bind(id: usize, vk: Option<u8>) -> Result<(), String> {
+    if vk.is_some_and(crate::modules::gameinput::shortcut) {
+        return Err("That key is used by a shortcut.".into());
+    }
     save(Id::Bind(id), || {
         let meta = mnk::CONTROLS.get(id).ok_or("unknown key binding")?;
         mnk::set_binding(meta.key, vk)
@@ -392,7 +436,8 @@ mod tests {
             assert_eq!(mnk::bindings_path().as_deref(), Some(path));
             for id in [
                 Id::AimSensitivity, Id::StickSensitivity, Id::InvertY, Id::SprintMode, Id::KeyboardDriving,
-                Id::VehicleAutoCenter, Id::NativeActions, Id::WheelWeaponSwitch, Id::AutoPadLayout, Id::PromptStyle,
+                Id::VehicleAutoCenter, Id::GasRamp, Id::NativeActions, Id::AircraftBumperYaw, Id::AircraftTenkeyless,
+                Id::WheelWeaponSwitch, Id::AutoPadLayout, Id::PromptStyle,
             ] {
                 let original = control(id, None, false);
                 assert!(is_default(id), "{id:?}");
@@ -458,6 +503,19 @@ mod tests {
     }
 
     #[test]
+    fn short_gas_ramps_are_enabled_and_survive_unrelated_edits() {
+        isolated(Some("MoveUp = W\nGasRiseMs = 100\nGasFallMs = 123\n"), |path| {
+            assert_eq!(index(Id::GasRamp), 1);
+            assert!(!is_default(Id::GasRamp));
+            apply(Id::InvertY, 1).unwrap();
+            assert_eq!(mnk::gas_rise_ms(), 100);
+            assert!(fs::read_to_string(path).unwrap().contains("GasFallMs = 123"));
+            reset(Id::GasRamp).unwrap();
+            assert_eq!(mnk::gas_rise_ms(), 0);
+        });
+    }
+
+    #[test]
     fn off_step_sensitivity_survives_previews_and_failed_saves() {
         let ini = "MoveUp = W\nAimSensitivity = 0.00153\nSensitivity = 0.211\n";
         isolated(Some(ini), |path| {
@@ -468,10 +526,9 @@ mod tests {
             assert_eq!(value, "0.00153");
             assert_eq!(fs::read_to_string(path).unwrap(), ini);
 
-            let blocker = path.with_extension("ini.new");
-            fs::create_dir(&blocker).unwrap();
+            let blocker = mnk::block_binding_save(path);
             assert!(reset(Id::AimSensitivity).is_err());
-            fs::remove_dir(blocker).unwrap();
+            drop(blocker);
             assert_eq!(mnk::aim_sensitivity(), 0.00153);
             fs::write(path, "MoveUp = bad key").unwrap();
             assert!(apply(Id::InvertY, 1).is_err());

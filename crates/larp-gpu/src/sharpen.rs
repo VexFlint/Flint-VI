@@ -120,23 +120,13 @@ pub fn mode() -> Mode {
 
 const GROUP_DIM: u32 = 8;
 
-/// Whether `LARP_SHARPEN_RCAS_TILE` enables the groupshared 10x10-tile linear
-/// HDR RCAS prototype. Default is off (`false`) until benchmarked; only
-/// explicit `1`, `on`, or `true` (case-insensitive, trimmed) opt in.
-fn rcas_tile_flag_on(value: Option<&std::ffi::OsStr>) -> bool {
-    value
-        .and_then(|v| v.to_str())
-        .map(str::trim)
-        .is_some_and(|v| v == "1" || v.eq_ignore_ascii_case("on") || v.eq_ignore_ascii_case("true"))
-}
-
 /// Process-wide opt-in switch for the groupshared 10x10-tile linear HDR RCAS
 /// shader (`LARP_SHARPEN_RCAS_TILE`, default off). Evaluated lazily only when
 /// linear HDR RCAS compiles its pipeline.
 fn rcas_tile_enabled() -> bool {
     static ON: OnceLock<bool> = OnceLock::new();
     *ON.get_or_init(|| {
-        let on = rcas_tile_flag_on(std::env::var_os("LARP_SHARPEN_RCAS_TILE").as_deref());
+        let on = larp_core::switch::is_on(std::env::var("LARP_SHARPEN_RCAS_TILE").ok().as_deref());
         tracing::info!(on, "perf: groupshared 10x10-tile linear HDR RCAS (LARP_SHARPEN_RCAS_TILE)");
         on
     })
@@ -512,6 +502,123 @@ fn source(mode: Mode, hdr: bool, tile_opt_in: bool) -> String {
         u8::from(mode == Mode::Cas),
         u8::from(uses_rcas_tile(mode, hdr, tile_opt_in)),
     )
+}
+
+/// Bilinear menu upscale using the sharpening pass's root signature and view ring.
+const UPSCALE_SOURCE: &str = r#"
+cbuffer Params : register(b0) {
+    uint g_width;
+    uint g_height;
+    uint g_src_width;
+    uint g_src_height;
+};
+
+Texture2D<float4> g_src : register(t0);
+RWTexture2D<float4> g_dst : register(u0);
+
+float4 at(int2 p) {
+    int2 q = clamp(p, int2(0, 0), int2((int)g_src_width - 1, (int)g_src_height - 1));
+    float4 c = g_src.Load(int3(q, 0));
+    // A NaN or infinity stays out of the picture.
+    return float4(
+        (c.r > 0.0) ? min(c.r, 65000.0) : 0.0,
+        (c.g > 0.0) ? min(c.g, 65000.0) : 0.0,
+        (c.b > 0.0) ? min(c.b, 65000.0) : 0.0,
+        saturate(c.a));
+}
+
+[numthreads(8, 8, 1)]
+void main(uint3 tid : SV_DispatchThreadID) {
+    if (tid.x >= g_width || tid.y >= g_height) {
+        return;
+    }
+    float2 p = (float2(tid.xy) + 0.5) * float2(g_src_width, g_src_height) / float2(g_width, g_height) - 0.5;
+    int2 i = int2(floor(p));
+    float2 f = p - float2(i);
+    float4 top = lerp(at(i), at(i + int2(1, 0)), f.x);
+    float4 bottom = lerp(at(i + int2(0, 1)), at(i + int2(1, 1)), f.x);
+    g_dst[tid.xy] = lerp(top, bottom, f.y);
+}
+"#;
+
+/// Records [`UPSCALE_SOURCE`] from `color`'s `render` corner (viewed as
+/// `color_format`) into `output`'s `upscale` corner. Whether it was
+/// recorded; the caller restores the title's bindings after it.
+pub(crate) fn plain_upscale(
+    list: &HostList,
+    color: &ID3D12Resource,
+    color_format: DXGI_FORMAT,
+    output: *mut c_void,
+    render: [u32; 2],
+    upscale: [u32; 2],
+) -> bool {
+    static PIPELINE: OnceLock<Option<ID3D12PipelineState>> = OnceLock::new();
+    if render.contains(&0) || upscale.contains(&0) {
+        return false;
+    }
+    // SAFETY: the host texture of the title's output, alive through this call.
+    let Some(output) = (unsafe { ID3D12Resource::from_raw_borrowed(&output) }) else { return false };
+    let Some(host) = crate::host::host() else { return false };
+    let Some(pass) = pass(&host.device) else { return false };
+    let pipeline = PIPELINE.get_or_init(|| {
+        use windows::core::s;
+        crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
+            .and_then(|code| Pass::pipeline_from_code(&pass.root, &host.device, &code))
+            .map_err(|error| tracing::warn!(%error, "plain upscale: no pipeline; SR upscales such frames"))
+            .ok()
+    });
+    let Some(pipeline) = pipeline else { return false };
+    // SAFETY: a live resource.
+    let (src, dst) = unsafe { (color.GetDesc(), output.GetDesc()) };
+    let out_format = dst.Format;
+    let fits = |desc: &D3D12_RESOURCE_DESC, size: [u32; 2]| {
+        desc.Dimension == D3D12_RESOURCE_DIMENSION_TEXTURE2D && desc.DepthOrArraySize == 1
+            && desc.SampleDesc.Count == 1 && desc.Width >= u64::from(size[0]) && desc.Height >= size[1]
+    };
+    if !fits(&src, render) || !fits(&dst, upscale)
+        || src.Flags.contains(D3D12_RESOURCE_FLAG_DENY_SHADER_RESOURCE)
+        || !dst.Flags.contains(D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS)
+        || crate::rr::typeless(out_format.0 as u32) || crate::rr::typeless(color_format.0 as u32)
+        || !usable(&host.device, out_format, Mode::Rcas)
+        || !usable(&host.device, color_format, Mode::Rcas)
+    {
+        return false;
+    }
+    let params: [u32; 4] = [upscale[0], upscale[1], render[0], render[1]];
+    let slot = pass.next.fetch_add(1, Relaxed) % (VIEWS / 2) * 2;
+    let cpu = |at: u32| D3D12_CPU_DESCRIPTOR_HANDLE { ptr: pass.cpu + ((slot + at) * pass.step) as usize };
+    let read = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: color_format,
+        ViewDimension: D3D12_SRV_DIMENSION_TEXTURE2D,
+        Shader4ComponentMapping: D3D12_DEFAULT_SHADER_4_COMPONENT_MAPPING,
+        Anonymous: D3D12_SHADER_RESOURCE_VIEW_DESC_0 {
+            Texture2D: D3D12_TEX2D_SRV { MostDetailedMip: 0, MipLevels: 1, ..Default::default() },
+        },
+    };
+    let write = D3D12_UNORDERED_ACCESS_VIEW_DESC {
+        Format: out_format,
+        ViewDimension: D3D12_UAV_DIMENSION_TEXTURE2D,
+        Anonymous: D3D12_UNORDERED_ACCESS_VIEW_DESC_0 { Texture2D: D3D12_TEX2D_UAV { MipSlice: 0, PlaneSlice: 0 } },
+    };
+    list.flush_pending_barriers();
+    crate::cardzones::own(list, "layer: plain upscale of a frame Ray Reconstruction cannot take");
+    let l = &list.list;
+    // SAFETY: an open list; slots of our heap; the title's colour and output
+    // live through the list, in the states the upscalers read and write them
+    // in; our heap, root signature and pipeline live for the process.
+    unsafe {
+        host.device.CreateShaderResourceView(color, Some(&read), cpu(0));
+        crate::shows::wrote(cpu(0), Some(color), "as the plain upscale's view of the colour");
+        host.device.CreateUnorderedAccessView(output, None::<&ID3D12Resource>, Some(&write), cpu(1));
+        crate::shows::wrote(cpu(1), Some(output), "as the plain upscale's view of the upscaled picture");
+        l.SetDescriptorHeaps(&[Some(pass.views.clone())]);
+        l.SetComputeRootSignature(&pass.root);
+        l.SetPipelineState(pipeline);
+        l.SetComputeRoot32BitConstants(0, CONSTANTS, params.as_ptr().cast(), 0);
+        l.SetComputeRootDescriptorTable(1, D3D12_GPU_DESCRIPTOR_HANDLE { ptr: pass.gpu + u64::from(slot * pass.step) });
+        l.Dispatch(upscale[0].div_ceil(GROUP_DIM), upscale[1].div_ceil(GROUP_DIM), 1);
+    }
+    true
 }
 
 /// What the pass records with: the heap of its views, the root signature,
@@ -1019,7 +1126,15 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use std::ffi::OsStr;
+
+    #[test]
+    fn the_plain_upscale_shader_compiles_and_reads_four_constants() {
+        use windows::core::s;
+        let bytecode = crate::host::compile(UPSCALE_SOURCE, s!("main"), s!("cs_5_1"))
+            .unwrap_or_else(|e| panic!("plain upscale failed to compile: {e}"));
+        assert!(bytecode.len() > 64);
+        assert_eq!(CONSTANTS, 4, "the plain upscale passes four u32 constants");
+    }
 
     #[test]
     fn all_sharpening_shader_variants_compile_cleanly() {
@@ -1053,15 +1168,7 @@ mod tests {
     }
 
     #[test]
-    fn rcas_tile_switch_defaults_off_and_gates_only_linear_hdr_rcas() {
-        assert!(!rcas_tile_flag_on(None));
-        for off in ["", " ", "0", "off", "OFF", "Off", "false", "FALSE", "no", "2", " 0 \r\n", "\toff "] {
-            assert!(!rcas_tile_flag_on(Some(OsStr::new(off))), "{off:?} must keep tiled RCAS off");
-        }
-        for on in ["1", "on", "ON", "On", "true", "TRUE", "True", " 1 ", "\ton\r\n", " true "] {
-            assert!(rcas_tile_flag_on(Some(OsStr::new(on))), "{on:?} must enable tiled RCAS");
-        }
-
+    fn rcas_tile_gates_only_linear_hdr_rcas() {
         for mode in [Mode::Rcas, Mode::Cas, Mode::Nis] {
             for hdr in [false, true] {
                 for opt_in in [false, true] {

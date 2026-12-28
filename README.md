@@ -213,6 +213,7 @@ See **[CONTRIBUTING.md](CONTRIBUTING.md)** for PR rules and CI checks.
 
 ### Upstream Foundations
 - **VODKA (`skuza-oss/vodka`, v0.8.1, `GPL-3.0-or-later`)** — the engine base since Flint-VI v0.5: `F10` overlay, parallel pipeline builds, VRAM compaction and the launcher Flint-Launcher grew from.
+- **[Vodka Continued](https://codefloe.com/ClemEsBot1/vodka-continued) (1.1.3, `GPL-3.0-or-later`)** — the continuation of VODKA by ClemEsBot1 and contributors, merged in Flint-VI v0.6.0: memory use, fewer freezes, crash fixes, launcher pages and settings.
 - **LARP ([larpcity/larp](https://github.com/larpcity/larp), `GPL-3.0-or-later`)** — the HLE, GPU and shader translation design under VODKA and earlier Flint-VI versions.
 - **vodka-rdna (`VGLALALA/vodka-rdna`, `GPL-3.0-or-later`)** — reference for AMD RDNA and RADV tuning.
 - **VI-Ultrawide (`outcome`)** — ultrawide and custom resolutions, see `crates/larp-ultrawide/CREDITS.txt`.

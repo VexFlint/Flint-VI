@@ -47,6 +47,7 @@ struct Owner {
 
 mod forward;
 mod lease;
+mod startup;
 pub use lease::{InstallBusy, Installation, lock_install, lock_install_pair};
 
 pub fn lock_runner(app: &AppHandle, root: &Path, launcher: &Path) -> Result<Installation> {
@@ -62,7 +63,9 @@ pub fn probe<T>(root: &Path, check: impl FnOnce() -> T) -> Result<T> {
 }
 
 pub fn lock_setup(id: &str, root: &Path, config: &crate::Config) -> Result<Option<Installation>> {
-    if !matches!(id, "nvprofile" | "gpupref" | "shaders" | "dxr") {
+    // Not `gpupref` or `hags`: they only write a Windows setting for the next
+    // start, which a running game neither reads nor holds.
+    if !matches!(id, "nvprofile" | "shaders" | "dxr") {
         return Ok(None);
     }
     // An update can temporarily remove the executable. In that case the
@@ -169,7 +172,12 @@ fn register(
     // An orphaned child can still own this user's session after the launcher
     // has crashed. Check only on election so a live owner can still receive IPC.
     if owner {
-        drop(lease::user_session(dir)?);
+        let start = Instant::now();
+        startup::wait_for_session(
+            || lease::user_session(dir).map(drop),
+            || start.elapsed(),
+            std::thread::sleep,
+        )?;
     }
     // A secondary exits inside the plugin after forwarding. If transport is
     // unavailable it can return instead, but may never become a second owner.
@@ -215,6 +223,16 @@ pub fn enter(app: &AppHandle) -> Result<()> {
             },
         ))?;
         Ok(())
+    }).map_err(|error| {
+        if error.is::<InstallBusy>() {
+            // Registration precedes the web interface. Read only, without migrations.
+            let base = &app.state::<crate::Launcher>().base;
+            let language = crate::Config::read_saved(base).ok().flatten().map(|c| c.language);
+            let language = language.filter(|s| s != "auto").or_else(crate::config::system_language);
+            anyhow::anyhow!("{}", startup::busy_message(language.as_deref().unwrap_or("en")))
+        } else {
+            error
+        }
     })?;
     app.manage(owner);
     Ok(())
@@ -281,17 +299,20 @@ mod tests {
         let mut config = crate::Config::default();
         // The updater has already moved the old executable aside. A missing
         // fixture also makes it impossible for this test to invoke elevation.
-        config.paths.larp_exe = root.join("vodka.exe");
+        config.paths.larp_exe = root.join("flint-vi.exe");
         let pack = other.path().join("shader-replace");
         fs::create_dir(&pack).unwrap();
         let marker = pack.join(".shader-pack-version");
         fs::write(&marker, b"keep").unwrap();
         config.paths.shader_replace = pack;
         let updating = lock_install(root).unwrap();
-        for id in ["nvprofile", "gpupref", "shaders"] {
+        for id in ["nvprofile", "shaders"] {
             let error = crate::pcsetup::apply(id, &config, other.path()).unwrap_err();
             assert!(error.to_string().contains("already in use"), "{error:#}");
         }
+        // The choice of the graphics card waits for no game. Only the missing program stops it here.
+        let error = crate::pcsetup::apply("gpupref", &config, other.path()).unwrap_err();
+        assert!(!error.to_string().contains("already in use"), "{error:#}");
         assert_eq!(fs::read(&marker).unwrap(), b"keep");
         drop(updating);
         let other_update = lock_install(other.path()).unwrap();

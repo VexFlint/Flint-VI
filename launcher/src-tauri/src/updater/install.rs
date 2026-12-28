@@ -8,6 +8,16 @@ pub(super) struct Package {
     paired: bool,
 }
 
+impl Package {
+    /// Checked for updates and rollbacks alike, before anything is replaced.
+    pub(super) fn verify(&self, tag: &str) -> Result<()> {
+        let (_, launcher) = self.launcher.as_ref().context("Release is missing the launcher")?;
+        // `unpack` puts the core first.
+        let (_, core) = self.entries.first().context("Release is missing the core")?;
+        history::verify_pair(tag, core, launcher)
+    }
+}
+
 fn is_launcher_entry(rel: &Path) -> bool {
     rel == Path::new("Flint-Launcher.exe")
         || rel == Path::new("flint-launcher")
@@ -47,7 +57,8 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
         if member.is_dir() {
             continue;
         }
-        let Some(rel) = allowed_release_entry(member.name()) else {
+        let name = member.name().context("Reading the name of a ZIP entry")?.into_owned();
+        let Some(rel) = allowed_release_entry(&name) else {
             continue;
         };
         ensure!(

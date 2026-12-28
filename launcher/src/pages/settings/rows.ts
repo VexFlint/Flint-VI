@@ -1,6 +1,6 @@
 import { experimentalOverrides } from '../../graphics-presets'
 import { renderPins } from '../../runner-settings'
-import { advancedGroup, advancedGroups, gameTabPathKeys, hdrSliderFields, icons } from '../../controls'
+import { advancedGroup, advancedGroups, controllerGroups, gameTabPathKeys, hdrSliderFields, icons, padActionOf, remapFieldsOf } from '../../controls'
 import { renderSubviewLink } from './links'
 import { groups } from './sections'
 import { settingValue, unlockerRelevant } from '../../render'
@@ -13,6 +13,8 @@ import { renderUiScaleControl } from '../../scale'
 import { state } from '../../state'
 import { esc } from '../../ui'
 import { renderKeybindsTab } from '../keybinds'
+import { renderRemapNote, renderRemapRow } from '../remap'
+import { renderQuitGameRow } from '../quit-game'
 import { renderLauncherRows } from '../settings-launcher-rows'
 import { renderPresetRow, consoleField, renderConsoleProfileControl } from './presets'
 import type { Section } from './sections'
@@ -96,16 +98,28 @@ function renderAppearanceSection(): string {
 function fields(keys: string[], filtering = false): string {
   return `<div class="flat-rows">${keys.map(key => {
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
+    // The native renderer is a Windows program that nobody has run through a Linux runner yet.
+    if (key === 'renderer' && state.boot?.platform?.profile === false) return ''
+    // The launcher never sets the light details for a Linux runner.
+    if (key === 'gpuCrashAuto' && state.boot?.platform?.profile === false) return ''
     if (!filtering) {
       if (hdrSliderFields.includes(key) && settingValue('hdr') !== 'on') return ''
-      if ((key === 'panel_scale' || key === 'panel_position') && !state.config.launch.perfOverlay) return ''
+      if ((key === 'panel_scale' || key === 'panel_position') && ['default', 'off'].includes(settingValue('perf_overlay'))) return ''
       if (key === 'useMfgUnlocker' && !unlockerRelevant()) return ''
       if (key === 'ray_regeneration' && !state.hardwarePending && !isRdna4Gpu() && settingValue('ray_regeneration') !== 'on') return ''
+    }
+    if (key.startsWith('pad:')) {
+      const action = padActionOf(key)
+      return action && state.definitions.has(remapFieldsOf(action.set ?? 'foot')[0]) ? renderRemapRow(key) : ''
     }
     switch (key) {
       case 'preset': return renderPresetRow()
       case 'console': return renderLaunchFieldRow(consoleField, renderConsoleProfileControl())
+      // Flint's engine has its own Exit Game in the pause menu, without a download.
+      // The row only lets a player who already installed the add-ons turn them off.
+      case 'quitGame': return state.mods?.quitGame?.installed ? renderQuitGameRow() : ''
       case 'experimental': return renderSubviewLink('experimental')
+      case 'buttons': return renderSubviewLink('buttons')
       case 'shaderReplace': return renderPathSettingRow('shaderReplace')
       case 'driverProfile': return state.boot?.platform?.profile !== false && isNvidiaGpu() ? `<div class="setting-row" data-row-key="driverProfile">
         <div class="setting-info">
@@ -130,9 +144,14 @@ function group(label: string, contents: string): string {
 export function renderSection(section: Section, filtering: boolean): string {
   switch (section.id) {
     case 'controls':
-      return renderKeybindsTab(false) + group('Controller', fields(groups.controls![2][1]))
+      return renderKeybindsTab(false) + groups.controls!.slice(3).map(([label, keys]) => group(label, fields(keys, filtering))).join('')
     case 'keybinds':
       return renderKeybindsTab()
+    case 'buttons':
+      return controllerGroups.map(({ label, keys, note }, at) =>
+        group(label, (at === 0 && !filtering ? renderRemapNote() : '') +
+          (note && !filtering ? `<div class="remap-note"><p class="setting-desc">${tx(note)}</p></div>` : '') +
+          fields(keys, filtering))).join('')
     case 'launcher':
       return renderAppearanceSection() +
         group('Behavior', fields(['autoMinimize']) + renderLauncherRows() + renderSubviewLink('version')) +

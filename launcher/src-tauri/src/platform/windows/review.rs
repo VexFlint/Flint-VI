@@ -414,12 +414,12 @@ mod tests {
             assert_eq!(helper_main(&bad), HelperCode::Usage as i32, "{bad:?}");
         }
         assert_eq!(
-            parse(&["dxr-restore", &token, op, &nonce, sid, r"D:\VODKA\vodka.exe"]),
-            Some(Request { verb: "dxr-restore", token: &token, operation: op, nonce: &nonce, sid, exe: Some(r"D:\VODKA\vodka.exe") })
+            parse(&["dxr-restore", &token, op, &nonce, sid, r"D:\VODKA\flint-vi.exe"]),
+            Some(Request { verb: "dxr-restore", token: &token, operation: op, nonce: &nonce, sid, exe: Some(r"D:\VODKA\flint-vi.exe") })
         );
         assert_eq!(parse(&["pagefile-restore", &token, op, &nonce, sid]).map(|r| r.exe), Some(None));
-        assert_eq!(command_line(&["dxr-apply", &token, "01", r"D:\VODKA\vodka.exe"]).unwrap(),
-            format!(r#""{HELPER_ARG}" "dxr-apply" "{token}" "01" "D:\VODKA\vodka.exe""#));
+        assert_eq!(command_line(&["dxr-apply", &token, "01", r"D:\VODKA\flint-vi.exe"]).unwrap(),
+            format!(r#""{HELPER_ARG}" "dxr-apply" "{token}" "01" "D:\VODKA\flint-vi.exe""#));
         assert_eq!(command_line(&["x", "a\"b"]), None);
         assert_eq!(command_line(&["x", r"C:\dir\"]), None);
     }

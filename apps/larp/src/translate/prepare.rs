@@ -151,9 +151,10 @@ fn adapter_identity(luid: u64) -> Option<AdapterIdentity> {
 
 // The LUID selects the device for this boot only. Persist PCI location to
 // distinguish identical cards. Bump the version for pipeline layout changes.
-fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, stub_ps: &[u8]) -> blake3::Hash {
+fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, aniso16: bool, stub_ps: &[u8]) -> blake3::Hash {
     let mut hash = blake3::Hasher::new();
-    hash.update(b"offline-pipelines-v1");
+    // v2: the static samplers filter at 16x or at the title's own level.
+    hash.update(b"offline-pipelines-v2");
     for part in [id.vendor, id.device, id.sub_vendor, id.subsystem, id.revision]
         .into_iter()
         .chain(id.pci)
@@ -162,7 +163,7 @@ fn warm_bucket(id: AdapterIdentity, console: &str, wave32: bool, stub_ps: &[u8])
     }
     hash.update(&id.umd.to_le_bytes());
     hash.update(blake3::hash(stub_ps).as_bytes());
-    hash.update(&[u8::from(wave32)]);
+    hash.update(&[u8::from(wave32), u8::from(aniso16)]);
     hash.update(console.as_bytes());
     hash.finalize()
 }
@@ -686,10 +687,15 @@ fn settings_path(cfg: &larp_core::Config, paths: &[PathBuf]) -> PathBuf {
         [path] if path.is_dir() => Some(path),
         _ => cfg.game_dir.as_ref(),
     };
-    let manifest = dir
-        .and_then(|dir| std::fs::read_to_string(dir.join("MicrosoftGame.config")).ok())
+    let mut title = dir
+        .map(|dir| {
+            crate::run::load_title(dir, || {
+                let exe = std::fs::File::open(dir.join("game_scarlett_master.exe")).ok()?;
+                let hash = blake3::Hasher::new().update_reader(exe).ok()?.finalize();
+                larp_game::identify(&hash.to_hex())
+            })
+        })
         .unwrap_or_default();
-    let mut title = larp_hle::runtime::Title::from_manifest(&manifest);
     title.storage = cfg.data_dir.join(format!("{:08X}/storage", title.id));
     title.settings_file()
 }
@@ -708,18 +714,45 @@ fn preparation_device<H>(
     open_host(pipelines, make_device)
 }
 
+/// The files of a complete game folder that hold shaders: the executable, the
+/// shader archive and the libraries beside them. The other archives, about
+/// 44 GB up to the size limit, hold none: all 25,985 containers of 1.0.2.1 are
+/// in these. Any other folder or file is read as asked.
+fn shader_files(paths: Vec<PathBuf>) -> Vec<PathBuf> {
+    let mut inputs = Vec::new();
+    for path in paths {
+        let main = ["game_scarlett_master.exe", "shaders.rpf"].map(|name| path.join(name));
+        let Some(files) = main.iter().all(|p| p.is_file()).then(|| std::fs::read_dir(&path).ok()).flatten() else {
+            inputs.push(path);
+            continue;
+        };
+        inputs.extend(main);
+        let mut libraries: Vec<_> = files
+            .flatten()
+            .map(|file| file.path())
+            .filter(|p| p.is_file() && p.extension().is_some_and(|e| e.eq_ignore_ascii_case("dll")))
+            .collect();
+        libraries.sort();
+        inputs.extend(libraries);
+    }
+    inputs
+}
+
 pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usize>) -> Result<()> {
     let failures_before = larp_gpu::shader_cache::store_failures();
     let pipelines = mode != PrepareMode::Fast;
     let paths = crate::default_paths(paths)?;
     let cfg = larp_core::Config::load()?;
     let settings = settings_path(&cfg, &paths);
+    let paths = shader_files(paths);
+    // As for a run: Windows may otherwise slow a preparation in the background.
+    larp_hle::runtime::disable_ecoqos();
     let evidence = if mode == PrepareMode::Full {
         crate::evidence::begin(&settings, true)?
     } else {
         None
     };
-    larp_hle::settings::prepare_screen_effects(&settings);
+    larp_hle::settings::prepare_options(&settings);
     let cache_dir = cfg.cache_subdir("shaders")?;
     d3d12x::use_shader_cache(cache_dir.clone());
     d3d12x::shader_replace::open().map_err(anyhow::Error::msg)?;
@@ -743,6 +776,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
             identity,
             larp_gpu::console::current().name(),
             emit::host_uses_wave32(),
+            larp_gpu::sampler_options().1,
             &stub_ps.dxil,
         );
         let force = std::env::var("LARP_PREPARE_FORCE_PIPELINES").ok();
@@ -767,7 +801,7 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     println!("containers   scanning for shaders");
     let _ = std::io::stdout().flush();
 
-    let logical = std::thread::available_parallelism().map_or(4, |n| n.get());
+    let logical = larp_core::processors().map_or(4, |n| n.get());
     // This pool starts before discovery, so unlike a batch it cannot cap
     // an excessive --jobs value by the number of containers in advance.
     let amd = emit::host_is_amd();
@@ -826,7 +860,8 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
                     if (!amd || !larp_gpu::pipeline::left_out_on_amd(name))
                         && shader.as_ref().map_or(true, |s| mode.wants_pipeline(s.stage, used))
                     {
-                        shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader);
+                        shader = larp_gpu::pipeline::shader_for_preparation(&bytes, name, shader)
+                            .map(larp_gpu::with_asked_samplers);
                         if let Ok(s) = &shader {
                             check = mode.check_resolved(s.stage, used, mesh_support, || {
                                 let validate = || {
@@ -884,7 +919,9 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     let failures = larp_gpu::shader_cache::store_failures().saturating_sub(failures_before);
     if total == 0 {
         canaries?;
-        println!("prepared     0/0 shaders (no shader containers found)");
+        let summary = "prepared     0/0 shaders (no shader containers found)";
+        tracing::info!("{summary}");
+        println!("{summary}");
         if let Some(launch) = evidence {
             check_cache_writes(failures)?;
             launch.finish_full(0, 0, failures)?;
@@ -893,22 +930,28 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
     }
     let s = stats.into_inner().unwrap();
     if s.deferred_after_crash != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} pipeline checks deferred after an interrupted run. These may compile during play.",
             s.deferred_after_crash,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if s.unsupported_mesh != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} mesh pipeline checks unsupported on this device.",
             s.unsupported_mesh,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if s.failed_pipelines != 0 {
-        eprintln!(
+        let message = format!(
             "Shader preparation: {} pipeline checks failed. These pipelines may need to compile during play.",
             s.failed_pipelines,
         );
+        tracing::warn!("{message}");
+        eprintln!("{message}");
     }
     if pipelines {
         println!(
@@ -928,12 +971,14 @@ pub fn prepare_shaders(paths: Vec<PathBuf>, mode: PrepareMode, jobs: Option<usiz
         s.pipeline_time.as_millis(),
         history.as_millis(),
     );
-    println!(
+    let summary = format!(
         "prepared     {}/{total} shaders ({hits} cached, {misses} newly translated, {} pipelines, {} skipped)",
         s.done - s.skipped,
         s.pipelines,
         s.skipped,
     );
+    tracing::info!("{summary}");
+    println!("{summary}");
     for line in s.skipped_reasons.lines() {
         println!("{line}");
     }
@@ -974,6 +1019,48 @@ fn check_cache_writes(failures: u64) -> Result<()> {
 mod tests {
     use super::*;
 
+    #[test]
+    fn a_complete_game_folder_is_read_by_its_shader_files_only() {
+        let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
+        let dir = std::env::temp_dir().join(format!("shader-files-{}-{nonce}", std::process::id()));
+        std::fs::create_dir_all(dir.join("data")).unwrap();
+        let file = |name: &str| {
+            std::fs::write(dir.join(name), name).unwrap();
+            dir.join(name)
+        };
+        let exe = file("game_scarlett_master.exe");
+        let (b, a) = (file("b.DLL"), file("a.dll"));
+        file("levels.rpf");
+        file("data/deep.dll");
+        // Not complete yet: read whole, as any folder.
+        assert_eq!(shader_files(vec![dir.clone()]), [dir.clone()]);
+        let archive = file("shaders.rpf");
+        let other = dir.join("levels.rpf");
+        assert_eq!(shader_files(vec![dir.clone(), other.clone()]), [exe, archive, a, b, other]);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Set `VODKA_TEST_GAME` to the game folder. Reads about 44 GB.
+    #[test]
+    #[ignore = "requires the game folder"]
+    fn the_shader_files_hold_every_container_of_the_game_folder() {
+        let root = PathBuf::from(std::env::var_os("VODKA_TEST_GAME").unwrap());
+        let containers = |paths: &[PathBuf]| {
+            let start = Instant::now();
+            let mut found = std::collections::BTreeSet::new();
+            let keep = |_, hash: blake3::Hash, _: &mut dyn FnMut()| {
+                found.insert(*hash.as_bytes());
+                Ok(())
+            };
+            scan(paths, None, keep, |_, _| {}).unwrap();
+            println!("{} containers in {:?}", found.len(), start.elapsed());
+            found
+        };
+        let files = shader_files(vec![root.clone()]);
+        assert!(files.len() > 2, "not a complete game folder");
+        assert_eq!(containers(&files), containers(&[root]));
+    }
+
     const GPU: AdapterIdentity = AdapterIdentity {
         vendor: 1,
         device: 2,
@@ -988,7 +1075,7 @@ mod tests {
         let nonce = std::time::UNIX_EPOCH.elapsed().unwrap().as_nanos();
         let dir = std::env::temp_dir().join(format!("offline-warm-{}-{nonce}", std::process::id()));
         std::fs::create_dir(&dir).unwrap();
-        (dir, warm_bucket(GPU, "X", true, b"stub"))
+        (dir, warm_bucket(GPU, "X", true, true, b"stub"))
     }
 
     fn attempt(cache: &WarmedPipelines, id: u8, success: bool, millis: u64) -> PipelineCheck {
@@ -1010,7 +1097,7 @@ mod tests {
     fn bucket_survives_reboot_but_tracks_pci_driver_settings_and_stub() {
         // The boot-specific handle is only used to look up the stable identity.
         let resolve = |_luid: u64| GPU;
-        let key = |gpu| warm_bucket(gpu, "X", true, b"stub");
+        let key = |gpu| warm_bucket(gpu, "X", true, true, b"stub");
         let bucket = key(resolve(1));
         assert_eq!(bucket, key(resolve(99)));
         for other in [
@@ -1026,9 +1113,28 @@ mod tests {
         ] {
             assert_ne!(bucket, key(other));
         }
-        assert_ne!(bucket, warm_bucket(GPU, "S", true, b"stub"));
-        assert_ne!(bucket, warm_bucket(GPU, "X", false, b"stub"));
-        assert_ne!(bucket, warm_bucket(GPU, "X", true, b"stuB"));
+        assert_ne!(bucket, warm_bucket(GPU, "S", true, true, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", false, true, b"stub"));
+        assert_ne!(bucket, warm_bucket(GPU, "X", true, true, b"stuB"));
+    }
+
+    #[test]
+    fn a_change_of_anisotropic_filtering_checks_the_pipelines_again() {
+        let (dir, on) = warm_fixture();
+        let off = warm_bucket(GPU, "X", true, false, b"stub");
+        assert_ne!(on, off);
+        let warm = |bucket| {
+            let cache = WarmedPipelines::open(&dir, bucket, None, false);
+            for id in 0..SAMPLE_SIZE as u8 {
+                assert_eq!(attempt(&cache, id, true, 1), PipelineCheck::Attempted(true));
+            }
+            attempt(&cache, 8, true, 1)
+        };
+        seeded(&dir, on);
+        assert_eq!(warm(on), PipelineCheck::Reused);
+        // The same programs, but in pipelines with other static samplers.
+        assert_eq!(warm(off), PipelineCheck::Attempted(true));
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[test]
@@ -1514,6 +1620,10 @@ mod tests {
         assert_eq!(settings_path(&cfg, std::slice::from_ref(&dir)), expected);
         assert_eq!(settings_path(&cfg, &[dir.join("archive.rpf")]), expected);
         std::fs::remove_file(manifest)?;
+        let fallback = dir.join("MicrosoftGame.Config.txt");
+        std::fs::write(&fallback, "<Game><TitleId>00ab4321</TitleId></Game>")?;
+        assert_eq!(settings_path(&cfg, &[]), expected);
+        std::fs::remove_file(fallback)?;
         assert_eq!(settings_path(&cfg, &[]), cfg.data_dir.join("00000000/settings.ini"));
         assert!(!cfg.data_dir.exists());
         std::fs::remove_dir(dir)

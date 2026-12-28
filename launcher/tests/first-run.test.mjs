@@ -23,7 +23,7 @@ function fixture() {
     firstRunPending: true, setupBusy: null, setupResults: {}, setupChecks: [{ title: 'Driver', status: 'bad' }],
     calls, buttons, elements, pathsReady, pathFields, icons: { check: '✓', setup: '', folder: '', shaders: '' },
     ready: true, pathStates: Object.fromEntries(Object.keys(paths).map(k => [k, { state: 'ok', detail: 'Ready' }])),
-    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2 }],
+    saveSources: [{ label: 'Source <1>', dataDir: '/source', newest: 42, slots: 2, importable: true }],
     configQueue: Promise.resolve(), savingCount: 0, updateRevision: 0, structuredClone,
     t: (key, ...args) => key.replace(/\{(\d+)\}/g, (_, pos) => String(args[pos])),
     backendText: String, saveDate: String, shadersReady: () => false, el: id => elements[id], updateChrome() {}, applyFirstRunPreset() {}, renderPane() {},
@@ -55,10 +55,11 @@ test('first install keeps optional steps on Play without blocking it or requirin
   assert.equal(html.match(/<li /g).length, 4)
   assert.equal(html.match(/aria-current="step"/g).length, 1)
   assert.match(html, /Source &lt;1&gt;/)
+  assert.doesNotMatch(html, /later from Saves/)
   assert.match(html, /data-tab="System"/)
   assert.doesNotMatch(html, /choose-core|setup-prepare|Version |minutes/)
   await s.click('skip')
-  assert.match(s.renderFirstRunSetup(), /Skipped. Import later from Saves./)
+  assert.match(s.renderFirstRunSetup(), /Skipped\./)
   assert.match(s.renderFirstRunSetup(), /setup-prepare/)
   s.prepare = async kind => { s.process = { kind, active: true } }
   await s.click('prepare')
@@ -137,6 +138,21 @@ test('only a successful shared import for the current destination advances setup
   deferred.resolve({ slots: 2, backupId: 'backup', message: 'Imported 3 save files.' })
   await done
   assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
+})
+
+test('a folder with saves of its own is switched away from, never imported into', async () => {
+  const s = fixture()
+  const args = { source: '/source', destination: '/current' }
+  s.saveSources[0].importable = false
+  s.importSaveSource = () => assert.fail('imported')
+  assert.match(s.renderFirstRunSetup(), /Import is only possible[^]*data-onboard="use"[^]*Use this folder/)
+  s.useSaveSource = async () => { s.setNotice('No story saves', true); return false }
+  await s.click('use', args)
+  assert.match(s.renderFirstRunSetup(), /No story saves/)
+  assert.doesNotMatch(s.renderFirstRunSetup(), /setup-prepare/)
+  s.useSaveSource = async src => { s.config.paths.dataDir = src.dataDir; return true }
+  await s.click('use', args)
+  assert.match(s.renderFirstRunSetup(), /Using the saves in \/source\.[^]*setup-prepare/)
 })
 
 test('preparation blocks path changes and import, while Skip and Finish remain available', async () => {
@@ -282,6 +298,10 @@ test('a failed window preference write rolls back and never leaks into a queued 
     snapshots.push(config.rememberWindowState)
     if (snapshots.length === 1) throw 'Read-only'
   }
+  s.fixedPages = () => false
+  s.playPageOn = () => true
+  s.keepNews = () => false
+  s.noteNews = () => {}
   const first = s.setWindowPreference(input)
   assert.equal(input.disabled, true)
   await Promise.all([first, s.saveConfig()])
@@ -292,9 +312,9 @@ test('a failed window preference write rolls back and never leaks into a queued 
   input.checked = false
   await s.setWindowPreference(input)
   assert.equal(s.config.rememberWindowState, false)
-  assert.doesNotMatch(s.renderLauncherRows(), / checked/)
+  assert.doesNotMatch(s.renderLauncherRows(), /data-launcher=\"rememberWindowState\"[^>]* checked/)
   delete s.config.rememberWindowState
-  assert.match(s.renderLauncherRows(), / checked/)
+  assert.match(s.renderLauncherRows(), /data-launcher="rememberWindowState"[^>]* checked/)
 })
 
 test('shortcut actions wait for pending settings, prevent double clicks and report every native outcome', async () => {

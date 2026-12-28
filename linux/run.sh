@@ -251,6 +251,12 @@ fi
 
 export GAMEID="${GAMEID:-umu-default}"
 export PROTONPATH="$PROTON_DIR"
+
+# MFG Unlocker under Proton needs nvcuda exposed so Streamline's DLSS-G wrapper
+# can be patched. An explicit PROTON_NVIDIA_NVCUDA (0 included) stays.
+if [[ -n "${LARP_MFG_UNLOCKER:-}" && "$LARP_MFG_UNLOCKER" != 0 && ! -v PROTON_NVIDIA_NVCUDA ]]; then
+  export PROTON_NVIDIA_NVCUDA=1
+fi
 export LARP_CACHE_DIR="${LARP_CACHE_DIR:-$(larp_to_wine_path "$LARP_LINUX_CACHE")}"
 launcher_saves="${XDG_DATA_HOME:-$HOME/.local/share}/flint/data"
 if [[ -z "${LARP_DATA_DIR:-}" && "$LARP_LINUX_DATA/data" != "$launcher_saves" ]] && larp_has_files "$launcher_saves"; then

@@ -61,6 +61,7 @@ pub(super) fn configure_for_vendor(
         config.launch.use_mfg_unlocker = false;
         config.launch.dlss_int8 = "off".into();
         config.launch.dlss_preset = DEFAULT.into();
+        config.launch.rr_preset = "auto".into();
     }
     Ok(nvidia)
 }
@@ -84,10 +85,14 @@ fn planned_with_writes(
     write: bool,
 ) -> Result<Command> {
     let warp = ctx.warp();
-    let display = crate::platform::primary_display();
+    let display = crate::displays::output(config);
     let create = |write| -> Result<Command> {
         let mut child = build(ctx, config, root, kind, warp.as_deref(), write, display)?;
         append_action_args(&mut child, config, kind, translate);
+        #[cfg(windows)]
+        if native::chosen(config, kind) {
+            return native::command(&child, config, root, kind);
+        }
         Ok(child)
     };
     if crate::platform::WRAPPED {
@@ -111,6 +116,7 @@ pub(super) fn playtest_command(mut config: Config, kind: Kind, vendor: u32) -> R
         *workers = (*workers).clamp(5, 8);
     }
     config.launch.rt = "hardware".into();
+    config.migrate_rain_fix();
     config.validate()?;
     if kind == Kind::Shaders {
         config.launch.prepare_mode = "full".into();

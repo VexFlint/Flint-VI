@@ -91,7 +91,7 @@ pub(crate) struct HostHeap {
     pub(super) radeon_descriptor_holds: bool,
     cbv_stride_word: bool,
     /// View heaps: the title memory the raw view at the first dynamic slot
-    /// shows, its first address and its end (both 0: no view), and under
+    /// shows, its first address and its end (0, 0: pending, MAX, 0: refused), and under
     /// the lock whether its making was tried ([`HostHeap::heap_view`]).
     heap_view: ([std::sync::atomic::AtomicU64; 2], Mutex<bool>),
     /// The record (view index and generation) each slot was last made from
@@ -714,16 +714,17 @@ const LIST_SLOTS: u32 = (1 << 17) + (1 << 18);
 /// (`crate::memory`). A list holds the slots it took until its submissions
 /// have run, or it is reset or released.
 ///
-/// Keep the long-standing split until peak use in demanding scenes is
-/// measured ([`note_singles_peak`]): moving slots from the staged region
-/// trades staged views for bundle room.
-const SINGLES: u32 = 1 << 17;
+/// Half of [`LIST_SLOTS`]. With a third (131,072) a busy city scene used them
+/// all within 0.2 s and dropped draws, and other runs reached 75%
+/// ([`note_singles_peak`]). The staged region never filled up in those runs.
+/// If it does, its views take single slots.
+const SINGLES: u32 = 3 << 16;
 
 /// The slots of the view heap made first that hold the staged views
 /// (`super::stage`), past the single slots.
 const STAGED: u32 = LIST_SLOTS - SINGLES;
 
-const _: () = assert!(SINGLES == 131_072 && STAGED == 262_144);
+const _: () = assert!(SINGLES == 196_608 && STAGED == 196_608);
 
 /// The most single slots any view heap had taken at once since the start
 /// (fixed slots included), for headroom reports.
@@ -830,29 +831,7 @@ impl HostHeap {
             // title's hold a plain sampler.
             let size = count.max(SAMPLERS);
             match make(size) {
-                Ok(heap) => {
-                    // SAFETY: a live heap; slots inside it.
-                    unsafe {
-                        let start = heap.GetCPUDescriptorHandleForHeapStart().ptr;
-                        let step = host.device.GetDescriptorHandleIncrementSize(kind) as usize;
-                        let plain = D3D12_SAMPLER_DESC {
-                            Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
-                            AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
-                            MaxLOD: f32::MAX,
-                            MaxAnisotropy: 1,
-                            ..Default::default()
-                        };
-                        for i in count..size {
-                            host.device.CreateSampler(
-                                &plain,
-                                D3D12_CPU_DESCRIPTOR_HANDLE { ptr: start + i as usize * step },
-                            );
-                        }
-                    }
-                    (heap, count, size)
-                }
+                Ok(heap) => (heap, count, size),
                 Err(e) => {
                     tracing::warn!(error = %e, count, sampler, "host descriptor heap: not made");
                     return None;
@@ -907,12 +886,6 @@ impl HostHeap {
         tracing::debug!(count, sampler, "host descriptor heap: made");
         // SAFETY: a live shader-visible heap.
         let gpu = unsafe { heap.GetGPUDescriptorHandleForHeapStart().ptr };
-        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
-            gpu,
-            u64::from(size) * u64::from(step),
-            u64::from(step),
-            sampler,
-        ));
         let table = |what: &'static str| {
             (!sampler)
                 .then(|| {
@@ -1006,12 +979,26 @@ impl HostHeap {
         };
         // A slot never written is undefined: shaders reading one (a slot
         // the title wrote in a way we do not know, or a table entry no
-        // used-resource entry names) read a wild address. Every slot starts
-        // null instead.
+        // used-resource entry names) read a wild address. Initialize every
+        // view slot and only the title slots of a sampler heap, preserving
+        // the linear fallbacks in count..size.
         let started = std::time::Instant::now();
-        if let Err(e) = h.fill_null(kind, size) {
-            tracing::warn!(error = %e, "host descriptor heap: its slots not made null");
-        }
+        initialize_slots(
+            sampler, count, size,
+            // SAFETY: a live sampler heap, indices in count..size.
+            |i, desc| unsafe { host.device.CreateSampler(desc, h.cpu(i)) },
+            |total| h.fill_null(kind, total),
+        )
+        .inspect_err(|e| tracing::warn!(error = %e, "host descriptor heap: its slots not made null"))
+        .ok()?;
+        // A failed null-fill allocation must be retried like a failed visible
+        // heap. Register only complete heaps, including the staging region.
+        GPU_RANGES.lock().unwrap_or_else(|e| e.into_inner()).push((
+            gpu,
+            u64::from(size) * u64::from(step),
+            u64::from(step),
+            sampler,
+        ));
         tracing::debug!(ms = started.elapsed().as_millis(), "host descriptor heap: its slots made null");
         if let Some(shadow) = &h.shadow {
             let shifts = h.shifts.as_ref().map(|s| s.1.clone());
@@ -1027,14 +1014,17 @@ impl HostHeap {
     /// Makes the first `total` slots null: one null slot in a CPU-side heap,
     /// doubled by copies to a block, the block copied over the heap.
     fn fill_null(&self, kind: D3D12_DESCRIPTOR_HEAP_TYPE, total: u32) -> windows::core::Result<()> {
-        const BLOCK: u32 = 1 << 16;
+        let block_size = null_fill_block_size(total);
+        if block_size == 0 {
+            return Ok(());
+        }
         let Some(host) = host() else { return Ok(()) };
         // SAFETY: plain heap creation and copies inside live heaps.
         unsafe {
             let block: ID3D12DescriptorHeap =
                 host.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC {
                     Type: kind,
-                    NumDescriptors: BLOCK,
+                    NumDescriptors: block_size,
                     ..Default::default()
                 })?;
             let start = block.GetCPUDescriptorHandleForHeapStart();
@@ -1047,20 +1037,16 @@ impl HostHeap {
                 null_view(start);
             }
             let mut filled = 1;
-            while filled < BLOCK {
-                let n = filled.min(BLOCK - filled);
+            while filled < block_size {
+                let n = filled.min(block_size - filled);
                 host.device.CopyDescriptorsSimple(n, at(filled), start, kind);
                 filled += n;
             }
-            let mut done = 0;
-            while done < total {
-                let n = BLOCK.min(total - done);
-                host.device.CopyDescriptorsSimple(n, self.cpu(done), start, kind);
-                if let Some(shadow) = &self.shadow {
-                    host.device.CopyDescriptorsSimple(n, shadow.at(done), start, kind);
-                }
-                done += n;
-            }
+            copy_null_blocks(
+                total, block_size, self.shadow.as_ref(),
+                |i, n| host.device.CopyDescriptorsSimple(n, self.cpu(i), start, kind),
+                |shadow, i, n| host.device.CopyDescriptorsSimple(n, shadow.at(i), start, kind),
+            );
         }
         Ok(())
     }
@@ -1072,10 +1058,70 @@ impl HostHeap {
     }
 }
 
+fn initialize_slots(
+    sampler: bool,
+    count: u32,
+    size: u32,
+    mut write_sampler: impl FnMut(u32, &D3D12_SAMPLER_DESC),
+    fill_null: impl FnOnce(u32) -> windows::core::Result<()>,
+) -> windows::core::Result<()> {
+    if sampler {
+        let desc = fallback_sampler();
+        for i in count..size {
+            write_sampler(i, &desc);
+        }
+        fill_null(count)
+    } else {
+        fill_null(size)
+    }
+}
+
+fn copy_null_blocks<S>(
+    total: u32,
+    block_size: u32,
+    shadow: Option<&S>,
+    mut copy_visible: impl FnMut(u32, u32),
+    mut copy_shadow: impl FnMut(&S, u32, u32),
+) {
+    debug_assert!(block_size > 0);
+    let mut done = 0;
+    while done < total {
+        let n = block_size.min(total - done);
+        copy_visible(done, n);
+        if let Some(shadow) = shadow {
+            copy_shadow(shadow, done, n);
+        }
+        done += n;
+    }
+}
+
+fn null_fill_block_size(total: u32) -> u32 {
+    total.min(1 << 16)
+}
+
+/// Linear clamp for computed indices past the title's sampler slots.
+fn fallback_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
+        Filter: D3D12_FILTER_MIN_MAG_MIP_LINEAR,
+        AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        AddressW: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
+        MaxLOD: f32::MAX,
+        MaxAnisotropy: 1,
+        ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
+        ..Default::default()
+    }
+}
+
 /// A plain point sampler at `at`.
 fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
     let Some(host) = host() else { return };
-    let desc = D3D12_SAMPLER_DESC {
+    // SAFETY: a slot of a sampler heap of ours.
+    unsafe { host.device.CreateSampler(&point_sampler(), at) };
+}
+
+fn point_sampler() -> D3D12_SAMPLER_DESC {
+    D3D12_SAMPLER_DESC {
         Filter: D3D12_FILTER_MIN_MAG_MIP_POINT,
         AddressU: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
         AddressV: D3D12_TEXTURE_ADDRESS_MODE_CLAMP,
@@ -1083,9 +1129,7 @@ fn null_sampler(at: D3D12_CPU_DESCRIPTOR_HANDLE) {
         MaxAnisotropy: 1,
         ComparisonFunc: D3D12_COMPARISON_FUNC_NEVER,
         ..Default::default()
-    };
-    // SAFETY: a slot of a sampler heap of ours.
-    unsafe { host.device.CreateSampler(&desc, at) };
+    }
 }
 
 /// Diagnostics: what recording a draw's table entries costs, per frame
@@ -1744,7 +1788,7 @@ impl HostHeap {
     /// nor has any memory before the card buffer is made, when the heap is
     /// not fed, or when the slot is not the one shaders know.
     pub(crate) fn heap_view(&self, address: u64, size: u32) -> Option<u32> {
-        use std::sync::atomic::Ordering::{Acquire, Release};
+        use std::sync::atomic::Ordering::Acquire;
         let (range, tried) = &self.heap_view;
         let within = |start: u64, end: u64| {
             (address >= start && address + u64::from(size) <= end && (address - start).is_multiple_of(16))
@@ -1789,15 +1833,14 @@ impl HostHeap {
         };
         *tried = true;
         let len = len.min(larp_shader::emit::CONSTANTS_REACH);
-        self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let made = self.raw_at(self.dynamic_base, &buffer, 0, len);
+        let end = publish_heap_view(range, from, len, made)?;
         tracing::debug!(
             "heap view: a raw view of {from:#x}+{len:#x} of the title's graphics heap fed in the card's memory at \
              view heap slot {}; tables' constants there are read through it by offset",
             self.dynamic_base
         );
-        range[0].store(from, Release);
-        range[1].store(from + len, Release);
-        within(from, from + len)
+        within(from, end)
     }
 
     /// The null slot that ends the title's slots in a view heap, what a
@@ -1923,13 +1966,68 @@ impl HostHeap {
         true
     }
 
+    // Diagnostic worker only. Filter empty slots with the existing mirrors.
+    // Copy a live reference under the same locks as publication. Neither a
+    // driver query nor the view table lookup runs under those locks.
+    pub(super) fn alias_holders(
+        &self, ordinal: usize, heap: usize, candidates: &std::collections::HashSet<usize>,
+        report: &mut super::AliasHolders,
+    ) {
+        use std::sync::atomic::Ordering::Acquire;
+        use windows::core::Interface;
+        let mut inspect = |index: u32, title: bool| {
+            let Some(slot) = self.kept.get(index as usize) else { return };
+            let made = if title {
+                let Some(lock) = self.made.try_lock(index) else {
+                    report.busy += 1;
+                    return;
+                };
+                Some(lock)
+            } else {
+                None
+            };
+            let Ok(kept) = slot.try_lock() else {
+                report.busy += 1;
+                return;
+            };
+            let Some(entry) = kept.as_ref() else { return };
+            if !candidates.contains(&(entry.resource.as_raw() as usize)) {
+                return;
+            }
+            let resource = entry.resource.clone();
+            let key = made.as_ref().map(|m| {
+                let ready = self.made_ready[index as usize].load(Acquire);
+                if ready == m.get() { ready } else { 0 }
+            });
+            drop(kept);
+            drop(made);
+            if crate::poolheap::held_heap(&resource) == Some(heap) {
+                report.note(ordinal, index, key, |i, g| view_at(i, g).is_none());
+            }
+        };
+        for (i, (raw, _)) in self.kept_raw.iter().enumerate() {
+            let value = raw.load(Acquire);
+            if value != 0 && candidates.contains(&value) {
+                inspect(i as u32, true);
+            }
+        }
+        for (word, mask) in self.kept_dynamic.iter().enumerate() {
+            let mut bits = mask.load(Acquire);
+            while bits != 0 {
+                inspect(self.dynamic_base + word as u32 * 64 + bits.trailing_zeros(), false);
+                bits &= bits - 1;
+            }
+        }
+    }
+
     /// Only a published title slot made from an expired object view can
     /// qualify. Dynamic slots, address-only records and registry holds have
     /// independent lifetimes. The caller has drained the host queues.
     pub(super) fn unmake_reset_views(
         &self, start: u64, step: u64, keys: &std::collections::HashSet<u64>, retry: &mut std::collections::HashSet<u64>,
-    ) -> u32 {
+    ) -> (u32, u32) {
         let mut cleared = 0;
+        let mut deferred = 0;
         for (i, ready) in self.made_ready.iter().enumerate() {
             let key = ready.load(std::sync::atomic::Ordering::Acquire);
             if key == 0 || !keys.contains(&key) {
@@ -1948,6 +2046,7 @@ impl HostHeap {
                 ResetSlot::Retry => {
                     drop(made);
                     retry.insert(key);
+                    deferred += 1;
                 }
                 ResetSlot::Clear => {
                     self.clear_stale(&mut made, index);
@@ -1955,7 +2054,7 @@ impl HostHeap {
                 }
             }
         }
-        cleared
+        (cleared, deferred)
     }
 
     /// Invalidate the draw fast path before replacing the descriptor.
@@ -2359,15 +2458,17 @@ impl HostHeap {
     /// Makes slot `index` (a dynamic one) a raw buffer view of `len` bytes
     /// of `buffer` from byte `offset` (a multiple of 16): a root SRV with a
     /// size, whose reads past it return zeros instead of reaching whatever
-    /// the host placed after the buffer.
-    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) {
-        self.raw_at_fast(index, buffer, offset, len, true, true);
+    /// the host placed after the buffer. Returns false on refusal.
+    pub(crate) fn raw_at(&self, index: u32, buffer: &ID3D12Resource, offset: u64, len: u64) -> bool {
+        self.raw_at_fast(index, buffer, offset, len, true, true)
     }
 
     /// For a freshly allocated dynamic view slot. A direct write leaves the
     /// shadow stale: every future copy_slot or copy_bundle source needs
     /// write_shadow. Without keep_in_slot the list must already hold the
-    /// buffer through GPU completion, including on cache hits.
+    /// buffer through GPU completion, including on cache hits. Returns
+    /// whether the view was made. A refusal binds a null raw view for
+    /// this draw and must not be cached as the requested view.
     pub(crate) fn raw_at_fast(
         &self,
         index: u32,
@@ -2376,8 +2477,8 @@ impl HostHeap {
         len: u64,
         write_shadow: bool,
         keep_in_slot: bool,
-    ) {
-        let Some(host) = host() else { return };
+    ) -> bool {
+        let Some(host) = host() else { return false };
         debug_assert!(!self.sampler && index.wrapping_sub(self.dynamic_base) < self.dynamic);
         let elements = (len / 4).clamp(1, u64::from(u32::MAX)) as u32;
         let desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
@@ -2395,12 +2496,16 @@ impl HostHeap {
         };
         // Both heaps accept SRV creation via a CPU handle. Only the CPU-only
         // shadow is a valid source for CopyDescriptors(Simple).
-        write_raw_srv(
+        let made = write_raw_srv(
             self.cpu(index),
             self.shadow.as_ref().filter(|_| write_shadow).map(|s| s.at(index)),
             |at| crate::byteviews::srv(&host.device, buffer, &desc, 4, at),
             publish_view_descriptor,
+            || self.null_raw_at(index),
         );
+        if !made {
+            return false;
+        }
         self.set_shift(index, 0);
         self.set_slot_shape(index, 11);
         if keep_in_slot {
@@ -2409,6 +2514,7 @@ impl HostHeap {
             #[cfg(feature = "diagnostics")]
             crate::host::shown_after_let_go(buffer, index, "kept by list state");
         }
+        true
     }
 
     /// Makes slot `index` (a dynamic one) a raw buffer view that reads
@@ -2576,24 +2682,6 @@ impl HostHeap {
         self.set_shift(index, 0);
         self.set_slot_shape(index, recorded_shape);
         self.keep(index, None);
-    }
-
-    /// Copies the view of slot `from` to slot `to` (a dynamic one a list
-    /// holds), with what the heap's tables say of it.
-    #[allow(dead_code)]
-    pub(crate) fn copy_slot(&self, to: u32, from: u32) {
-        let Some(host) = host() else { return };
-        let Some(shadow) = &self.shadow else { return };
-        // SAFETY: the dynamic destination is distinct from the source. Publish
-        // from the copied CPU slot so it can itself be a later source.
-        unsafe {
-            host.device.CopyDescriptorsSimple(
-                1, shadow.at(to), shadow.at(from), D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-            );
-        }
-        self.publish_slot(to);
-        self.set_shift(to, u32::from(self.slot_shift(from)));
-        self.set_slot_shape(to, self.slot_shape(from));
     }
 
     /// Copies `from_slots` directly from the CPU shadow into consecutive dynamic
@@ -3832,17 +3920,37 @@ impl StagedTarget<'_> {
     }
 }
 
+/// Called once under the heap view lock. A null slot must never advertise
+/// usable offsets. Publish the end last so readers also see the start.
+fn publish_heap_view(range: &[std::sync::atomic::AtomicU64; 2], from: u64, len: u64, made: bool) -> Option<u64> {
+    use std::sync::atomic::Ordering::Release;
+    if !made {
+        range[0].store(u64::MAX, Release);
+        return None;
+    }
+    let end = from + len;
+    range[0].store(from, Release);
+    range[1].store(end, Release);
+    Some(end)
+}
+
+/// On refusal, replace the recycled slot before any stale shadow can be published.
 #[inline]
 fn write_raw_srv(
     visible: D3D12_CPU_DESCRIPTOR_HANDLE,
     shadow: Option<D3D12_CPU_DESCRIPTOR_HANDLE>,
-    create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE),
+    create: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE) -> bool,
     publish: impl FnOnce(D3D12_CPU_DESCRIPTOR_HANDLE, D3D12_CPU_DESCRIPTOR_HANDLE),
-) {
-    create(shadow.unwrap_or(visible));
+    null_raw: impl FnOnce(),
+) -> bool {
+    if !create(shadow.unwrap_or(visible)) {
+        null_raw();
+        return false;
+    }
     if let Some(src) = shadow {
         publish(visible, src);
     }
+    true
 }
 
 /// Copies one CBV/SRV/UAV descriptor from a CPU-only shadow heap to a
@@ -4396,6 +4504,8 @@ fn buffer_srv_on(
                 once!(
                     offset,
                     element,
+                    fed = shadow.fed(),
+                    has_grids = shadow.has_grids(),
                     "buffer view: not on an element of its host copy, left null"
                 );
                 let why = match () {
@@ -4454,7 +4564,9 @@ fn buffer_srv_on(
         () if stride > 0 => u64::from(stride),
         () => crate::resource::element(desc.Format.0 as u32).map_or(0, |e| e.0),
     };
-    crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at);
+    if !crate::byteviews::srv(&host.device, on_grid.as_ref().unwrap_or(&shadow.buffer), &desc, bytes, at) {
+        return None;
+    }
     #[cfg(feature = "diagnostics")]
     made_how(
         false,
@@ -4465,6 +4577,29 @@ fn buffer_srv_on(
     );
     let shape = srv_desc_shape(Some(&desc), None);
     Some((on_grid, shift, shape))
+}
+
+#[cfg(test)]
+pub(crate) fn check_rgb32_view(shadow: &crate::shadow::Shadow, address: u64) {
+    use windows::Win32::Graphics::Dxgi::Common::DXGI_FORMAT_R32G32B32_FLOAT;
+    let device = &host().expect("host").device;
+    let heap_desc = D3D12_DESCRIPTOR_HEAP_DESC {
+        Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
+        NumDescriptors: 1,
+        ..Default::default()
+    };
+    // SAFETY: the descriptor heap owns one CPU slot until the check finishes.
+    let heap: ID3D12DescriptorHeap = unsafe { device.CreateDescriptorHeap(&heap_desc) }.unwrap();
+    let at = unsafe { heap.GetCPUDescriptorHandleForHeapStart() };
+    let mut desc = D3D12_SHADER_RESOURCE_VIEW_DESC {
+        Format: DXGI_FORMAT_R32G32B32_FLOAT,
+        ViewDimension: D3D12_SRV_DIMENSION_BUFFER,
+        ..Default::default()
+    };
+    desc.Anonymous.Buffer = D3D12_BUFFER_SRV { NumElements: 1, ..Default::default() };
+    let (resource, shift, _) = buffer_srv_on(shadow, address, 12, desc, at).expect("RGB32 SRV");
+    assert!(resource.is_some(), "expected a placed alias");
+    assert_eq!(shift, 0);
 }
 
 /// An unordered access view of title buffer memory at `address` (`len`
@@ -6031,18 +6166,58 @@ mod tests {
     }
 
     #[test]
+    fn refused_heap_view_marks_the_attempt_without_publishing_offsets() {
+        use std::sync::atomic::Ordering::Acquire;
+        let refused = Default::default();
+        assert_eq!(publish_heap_view(&refused, 0x1000, 0x200, false), None);
+        assert_eq!(refused[0].load(Acquire), u64::MAX);
+        assert_eq!(refused[1].load(Acquire), 0);
+
+        let made = Default::default();
+        assert_eq!(publish_heap_view(&made, 0x1000, 0x200, true), Some(0x1200));
+        assert_eq!(made[0].load(Acquire), 0x1000);
+        assert_eq!(made[1].load(Acquire), 0x1200);
+    }
+
+    #[test]
     fn raw_srv_writes_visible_directly_or_publishes_from_shadow() {
         use std::cell::Cell;
         let visible = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
         let shadow = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1 };
         let slots = [Cell::new(0), Cell::new(0)];
-        write_raw_srv(visible, None, |at| slots[at.ptr].set(1), |_, _| panic!("unexpected copy"));
+        let set = |at: D3D12_CPU_DESCRIPTOR_HANDLE, value| {
+            slots[at.ptr].set(value);
+            true
+        };
+        let no_null = || panic!("unexpected null");
+        assert!(write_raw_srv(visible, None, |at| set(at, 1), |_, _| panic!("unexpected copy"), no_null));
         assert_eq!((slots[0].get(), slots[1].get()), (1, 0));
-        write_raw_srv(visible, Some(shadow), |at| slots[at.ptr].set(2), |dst, src| {
+        let copy = |dst: D3D12_CPU_DESCRIPTOR_HANDLE, src: D3D12_CPU_DESCRIPTOR_HANDLE| {
             assert_eq!((dst.ptr, src.ptr), (visible.ptr, shadow.ptr));
             slots[dst.ptr].set(slots[src.ptr].get());
-        });
+        };
+        assert!(write_raw_srv(visible, Some(shadow), |at| set(at, 2), copy, no_null));
         assert_eq!((slots[0].get(), slots[1].get()), (2, 2));
+    }
+
+    #[test]
+    fn refused_raw_srv_nulls_recycled_direct_and_shadow_slots() {
+        use std::cell::Cell;
+        let visible = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 0 };
+        let shadow = D3D12_CPU_DESCRIPTOR_HANDLE { ptr: 1 };
+        for source in [None, Some(shadow)] {
+            // Stale visible and shadow descriptors need not match after a direct write.
+            let slots = Cell::new((1, 2));
+            let made = write_raw_srv(
+                visible,
+                source,
+                |_| false,
+                |_, _| panic!("published a refused shadow"),
+                || slots.set((0, 0)),
+            );
+            assert!(!made);
+            assert_eq!(slots.get(), (0, 0));
+        }
     }
 
     #[cfg(windows)]
@@ -6063,7 +6238,7 @@ mod tests {
         };
         host.raw_at_fast(first, buffer, 0, 16, false, false);
         host.raw_at_fast(first + 1, buffer, 16, 16, true, false);
-        host.raw_at(first + 2, buffer, 32, 16);
+        assert!(host.raw_at(first + 2, buffer, 32, 16));
         assert!(!held(first) && !held(first + 1) && held(first + 2));
         host.copy_bundle(first + 3, &[first + 1, first + 2]);
         for index in first..first + 5 {
@@ -6168,6 +6343,71 @@ mod tests {
                 assert_eq!(reset_slot(key, key, true, expired, over), expected);
             }
         }
+    }
+
+    #[test]
+    fn sampler_initialization_preserves_linear_clamp_after_the_last_title_slot() {
+        use std::cell::Cell;
+        for count in [0, 1, 127, 128, SAMPLERS - 1, SAMPLERS] {
+            let slots = vec![Cell::new(None); SAMPLERS as usize];
+            initialize_slots(
+                true, count, SAMPLERS,
+                |i, desc| slots[i as usize].set(Some(*desc)),
+                |total| {
+                    assert_eq!(null_fill_block_size(total), count);
+                    for slot in &slots[..total as usize] {
+                        slot.set(Some(point_sampler()));
+                    }
+                    Ok(())
+                },
+            ).unwrap();
+            for (i, slot) in slots.iter().enumerate() {
+                let desc = slot.get().unwrap();
+                if i < count as usize {
+                    assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_POINT);
+                } else {
+                    assert_eq!(desc.Filter, D3D12_FILTER_MIN_MAG_MIP_LINEAR);
+                    assert_eq!((desc.MinLOD, desc.MaxLOD), (0.0, f32::MAX));
+                }
+                for mode in [desc.AddressU, desc.AddressV, desc.AddressW] {
+                    assert_eq!(mode, D3D12_TEXTURE_ADDRESS_MODE_CLAMP);
+                }
+                assert_eq!(desc.ComparisonFunc, D3D12_COMPARISON_FUNC_NEVER);
+                assert_eq!(desc.MaxAnisotropy, 1);
+            }
+        }
+    }
+
+    #[test]
+    fn null_fill_failure_rejects_both_heap_types() {
+        use windows::Win32::Foundation::E_OUTOFMEMORY;
+        for sampler in [true, false] {
+            let result = initialize_slots(sampler, 2, 4, |_, _| {}, |total| {
+                assert_eq!(total, if sampler { 2 } else { 4 });
+                Err(E_OUTOFMEMORY.into())
+            });
+            assert_eq!(result.unwrap_err().code(), E_OUTOFMEMORY);
+        }
+    }
+
+    #[test]
+    fn view_initialization_copies_the_last_partial_block_to_both_heaps() {
+        let mut visible = Vec::new();
+        let mut shadow = Vec::new();
+        initialize_slots(
+            false, 1024, 131_073,
+            |_, _| panic!("sampler in view heap"),
+            |total| {
+                copy_null_blocks(
+                    total, null_fill_block_size(total), Some(&()),
+                    |i, n| visible.push((i, n)),
+                    |_, i, n| shadow.push((i, n)),
+                );
+                Ok(())
+            },
+        ).unwrap();
+        assert_eq!(visible, [(0, 65536), (65536, 65536), (131072, 1)]);
+        assert_eq!(shadow, visible);
     }
 
     #[test]
@@ -6550,7 +6790,7 @@ mod tests {
 
     #[test]
     fn default_split_keeps_the_long_standing_staged_region() {
-        assert_eq!((SINGLES, STAGED), (131_072, 262_144));
+        assert_eq!((SINGLES, STAGED), (196_608, 196_608));
         assert_eq!(SINGLES + STAGED, LIST_SLOTS);
     }
 
@@ -6798,5 +7038,106 @@ mod tests {
         assert_eq!(buffers.collect_from(4096, 16), expected_live.iter().copied().filter(|&s| s >= 4096).take(16).collect::<Vec<_>>());
         assert!(changed.is_empty());
         assert!(drain_buffer_changes(&changed).is_empty());
+    }
+
+    /// A list's own view of one 64-byte record ends with it, as the title's does: a shader reads
+    /// zeros past it, though other records follow in the same copy. A view of two of them is the
+    /// control: it reads those bytes, as a word naming the record by its bytes' place does
+    /// (`crate::pipeline::host` `ended_entries`, `LARP_HIT_RECORD_ENDS`).
+    ///
+    /// Adapted from LarpCity `#1150` (`gamingwithhomie`, idea: `ZakME (clubsandwich)`,
+    /// `GPL-3.0-or-later`).
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires an isolated D3D12 device and buffer registry"]
+    fn a_lists_view_of_one_record_reads_zeros_past_it() {
+        use windows::Win32::Graphics::Direct3D::Fxc::D3DCompile;
+        const RECORD: usize = 16;
+        const READ: usize = 2 * RECORD;
+        let Some(host) = host() else {
+            eprintln!("skipped: no host GPU here");
+            return;
+        };
+        // Every dword of the title's buffer tells its place; none is zero.
+        let source: Vec<u32> = (0..1 << 14).map(|i| 0x5000_0000 | i).collect();
+        let base = source.as_ptr() as u64;
+        let len = size_of_val(&source[..]);
+        crate::shadow::register(1, base, len as u64);
+        let copy = crate::shadow::find(base, len as u64).expect("the buffer's copy");
+        // Its records from the third on, `count` of them.
+        let records = |count| {
+            let mut resource = [0; 14];
+            resource[0] = 1;
+            resource[4] = len as u32;
+            let mut desc = [0; 16];
+            (desc[1], desc[2], desc[4], desc[6], desc[7]) = (1, 0x1688, 2, count, 4 * RECORD as u32);
+            (desc[10], desc[11]) = (base as u32, (base >> 32) as u32);
+            View::Placed(false, resource, desc)
+        };
+        let heap = HostHeap::new(false, 2).expect("a host view heap");
+        let shown = [1, 2].map(|count| {
+            let (kept, kind) = heap.make_held(count - 1, &records(count)).expect("a view of the copy");
+            assert_eq!(kind, HeldViewKind::Made);
+            kept.expect("a view of the copy")
+        });
+        assert!(shown.iter().all(|kept| kept.matches(&copy.buffer, copy.direct_lease())));
+
+        let range = D3D12_DESCRIPTOR_RANGE {
+            RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_SRV,
+            NumDescriptors: 2,
+            ..Default::default()
+        };
+        let root = crate::host::root_signature_from_params(&host.device, &[
+            D3D12_ROOT_PARAMETER {
+                ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                Anonymous: D3D12_ROOT_PARAMETER_0 {
+                    DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE { NumDescriptorRanges: 1, pDescriptorRanges: &range },
+                },
+                ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+            },
+            crate::host::root_param_descriptor(D3D12_ROOT_PARAMETER_TYPE_UAV, 0),
+        ])
+        .expect("a root signature");
+        let shader = b"ByteAddressBuffer one : register(t0); ByteAddressBuffer two : register(t1);
+            RWByteAddressBuffer dst : register(u0);
+            [numthreads(32, 1, 1)] void main(uint i : SV_DispatchThreadID) {
+                dst.Store(i * 4, one.Load(i * 4)); dst.Store(128 + i * 4, two.Load(i * 4)); }";
+        let bytes = 2 * READ * 4;
+        let out = host.uav_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to write");
+        let back = host.read_back_buffer(crate::hostmem::Pool::FedHeap, bytes as u64).expect("a buffer to read back");
+        let mut read = [[0xffff_ffffu32; READ]; 2];
+        let list = host.new_list().expect("a list");
+        list.defer_refresh(&copy, base as usize, len, crate::askwhy::Ask::sized(crate::askwhy::Who::HeapViews, len as u64));
+        // SAFETY: the views, the signature and the shader match; the dispatch writes exactly
+        // `out`; everything lives until the read back, which `execute` waits for.
+        unsafe {
+            let mut code = None;
+            D3DCompile(shader.as_ptr().cast(), shader.len(), windows::core::s!("records"), None, None,
+                windows::core::s!("main"), windows::core::s!("cs_5_1"), 0, 0, &mut code, None).expect("the shader");
+            let code = code.expect("the shader");
+            let pipeline: ID3D12PipelineState = host.device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+                pRootSignature: std::mem::transmute_copy(&root),
+                CS: D3D12_SHADER_BYTECODE { pShaderBytecode: code.GetBufferPointer(), BytecodeLength: code.GetBufferSize() },
+                ..Default::default()
+            }).expect("a pipeline");
+            list.list.SetPipelineState(&pipeline);
+            list.list.SetComputeRootSignature(&root);
+            list.list.SetDescriptorHeaps(&[Some(heap.heap.clone())]);
+            list.list.SetComputeRootDescriptorTable(0, heap.heap.GetGPUDescriptorHandleForHeapStart());
+            list.list.SetComputeRootUnorderedAccessView(1, out.GetGPUVirtualAddress());
+            list.list.Dispatch(1, 1, 1);
+            list.list.ResourceBarrier(&[crate::host::transition(&out, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_COPY_SOURCE)]);
+            list.list.CopyBufferRegion(&back, 0, &out, 0, bytes as u64);
+            list.defer_read_back(back, read.as_mut_ptr().cast(), [bytes, 1, bytes]);
+            list.close();
+            host.execute(&[&list]);
+            drop(pipeline);
+        }
+        let [one, two] = read;
+        assert_eq!(two[..], source[2 * RECORD..][..READ], "the control: both records are in the copy");
+        assert_eq!(one[..RECORD], source[2 * RECORD..][..RECORD], "the record itself");
+        assert_eq!(one[RECORD..], [0; RECORD], "past the view's end");
+        list.release();
+        crate::shadow::unregister(1, base);
     }
 }

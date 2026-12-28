@@ -7,18 +7,50 @@ function preparationPaths(): string {
   return JSON.stringify([gameDir, larpExe, dataDir, cacheDir, shaderReplace])
 }
 
-function preparationInputs(): string {
+function preparationInputs(profile = state.config.launch.console): string {
   const effects = ['depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']
-  return JSON.stringify([preparationPaths(), state.config.launch.prepareMode,
-    ...effects.map(key => state.values[key])])
+  const { launch } = state.config
+  // Balanced and Full prepare pipelines for one console (`--console`). Fast has none.
+  return JSON.stringify([preparationPaths(), launch.prepareMode, launch.prepareMode === 'fast' ? null : profile,
+    ...effects.map(key => state.values[key]), ...(launch.renderer === 'native' ? ['native'] : [])])
 }
 
-let activeInputs: { paths: string; settings: string } | undefined
+let activeInputs: { paths: string; settings: string; profile: string } | undefined
+// Benchmark variants can use a different profile from the one currently selected.
+const preparedProfiles = new Map<string, string>()
 let preparedInputs: string | undefined
 let launchAfter = false
 
-function shadersReady(): boolean {
-  return !!preparedInputs && preparedInputs === preparationInputs()
+// What was prepared outlives the launcher: without this every start said
+// "Not checked" (#118). A new version, card or driver makes shaders anew.
+const PREPARED_KEY = 'vodka.prepared-shaders'
+
+function preparedFor(inputs: string): string {
+  return JSON.stringify([state.boot.appVersion, state.hardware?.gpu, state.hardware?.driverVersion, inputs])
+}
+
+function keptPreparations(): Record<string, string> {
+  try {
+    const kept: unknown = JSON.parse(localStorage.getItem(PREPARED_KEY) ?? '{}')
+    return kept && typeof kept === 'object' && !Array.isArray(kept) ? kept as Record<string, string> : {}
+  } catch { return {} }
+}
+
+function keepPreparation(profile: string, inputs?: string): void {
+  const kept = keptPreparations()
+  if (inputs) kept[profile] = preparedFor(inputs)
+  else delete kept[profile]
+  try { localStorage.setItem(PREPARED_KEY, JSON.stringify(kept)) } catch { /* This session still knows. */ }
+}
+
+function keptReady(profile: string): boolean {
+  if (!state.hardware || ['missing', 'error'].includes(state.pathStates.cacheDir.state)) return false
+  return keptPreparations()[profile] === preparedFor(preparationInputs(profile))
+}
+
+function shadersReady(profile?: string): boolean {
+  if (profile !== undefined) return preparedProfiles.get(profile) === preparationInputs(profile) || keptReady(profile)
+  return (!!preparedInputs && preparedInputs === preparationInputs()) || keptReady(state.config.launch.console)
 }
 
 function playWhenDone(): boolean {
@@ -30,7 +62,9 @@ function setPlayWhenDone(value: boolean): void {
 }
 
 function beginPreparation(): void {
-  activeInputs = { paths: preparationPaths(), settings: preparationInputs() }
+  activeInputs = { paths: preparationPaths(), settings: preparationInputs(), profile: state.config.launch.console }
+  preparedProfiles.delete(activeInputs.profile)
+  keepPreparation(activeInputs.profile)
   preparedInputs = undefined
 }
 
@@ -47,7 +81,11 @@ function finishPreparation(): boolean {
   const { done, total } = state.shaderStats
   if (total != null && (!total || done == null || done < total)) return false
   if (inputs.paths !== preparationPaths()) return false
-  if (state.shaderStats.newlyTranslated != null) preparedInputs = inputs.settings
+  if (state.shaderStats.newlyTranslated != null) {
+    preparedInputs = inputs.settings
+    preparedProfiles.set(inputs.profile, inputs.settings)
+    keepPreparation(inputs.profile, inputs.settings)
+  }
   return requested && state.ready && !state.cacheWrite && (!state.cacheEdit || state.cacheEdit.value === state.config.paths.cacheDir)
 }
 

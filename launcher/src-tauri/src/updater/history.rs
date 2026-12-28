@@ -234,8 +234,11 @@ fn elf_source_version(launcher: &[u8], expected_commit_prefix: &[u8]) -> Result<
     found.context("Missing Flint source version stamp")
 }
 
+/// The core and launcher of a package belong together and are the release `tag`
+/// names. One published under another version's tag would install, and then be
+/// offered again at every start.
 pub(super) fn verify_pair(tag: &str, core: &[u8], launcher: &[u8]) -> Result<()> {
-    let version = rollback_version(tag)?;
+    let version = stable(tag).context("Invalid release tag")?;
     ensure!(core.starts_with(b"MZ"), "Not a Flint core executable");
     let stamp = build_stamp(core)?;
     ensure!(

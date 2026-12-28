@@ -48,6 +48,7 @@ fn clamp_source(parts: u32) -> String {
         "static const uint SPLIT = {parts}u;\n\
          static const uint BUDGET = {BUDGET}u;\n\
          static const uint FINAL_GATHER = {FINAL_GATHER}u;\n\
+         static const uint RUN = {RUN}u;\n\
          static const uint PART = {PART}u;\n\
          static const uint PART_WORDS = {}u;\n{SOURCE}",
         PART_BYTES / 4
@@ -69,6 +70,7 @@ cbuffer Record : register(b0) {
     // the check below. Bit 4: zero-GS TOPO(19) DRAW expansion (3 -> 6
     // vertices/rect). Bit 5: zero-GS TOPO(19) DRAW_INDEXED -> packed
     // 16-byte DRAW expansion. Bit 6: FinalGather diagnostics.
+    // Bit 7: count_buf is our final run length for one repeated dispatch.
     uint has_count;
     // (In the check: the program's tag.)
     uint count_offset;
@@ -149,15 +151,18 @@ void main(uint3 id : SV_DispatchThreadID, uint gi : SV_GroupIndex) {
         return;
     }
     bool split = (has_count & 4u) != 0;
-    if ((has_count & 1u) != 0) {
+    bool repeat_record = (has_count & 128u) != 0;
+    if (repeat_record) {
+        eff_count = min(RUN, count_buf[count_offset / 4u]);
+    } else if ((has_count & 1u) != 0) {
         eff_count = min(eff_count, count_buf[count_offset / 4u]);
     }
-    // Threads past the records take part in the group's charge (cost 0)
-    // and store nothing.
+    // One lane per execution, including the budget charge. Repeats read
+    // the SAME validated 12 bytes. Even a rejected lane has its own output.
     bool active = id.x < eff_count;
     uint stride_words = stride / 4u;
-    uint src_at = (args_offset / 4u) + id.x * stride_words;
-    uint dst_at = id.x * stride_words;
+    uint src_at = (args_offset / 4u) + (repeat_record ? 0u : id.x * stride_words);
+    uint dst_at = id.x * (repeat_record && split ? SPLIT * PART_WORDS : stride_words);
     uint rkind = kind;
     uint cost = 0;
     uint asked = 0;
@@ -401,6 +406,18 @@ fn make_for(device: &ID3D12Device) -> windows::core::Result<Clamp> {
 
 /// The clamp compiled from `source`.
 fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp> {
+    let root = root_signature(device)?;
+    let pso = make_pass(device, source, &root)?;
+    Ok(Clamp { root, pso })
+}
+
+/// A compute pipeline over arguments from `source`, with `root`: made by any `D3DCompile`, so
+/// `source` keeps to what [`SOURCE`] does.
+pub(crate) fn make_pass(
+    device: &ID3D12Device,
+    source: &str,
+    root: &ID3D12RootSignature,
+) -> windows::core::Result<ID3D12PipelineState> {
     let mut code: Option<ID3DBlob> = None;
     let mut errors: Option<ID3DBlob> = None;
     // SAFETY: the source and names live through the call; out pointers ours.
@@ -428,25 +445,23 @@ fn make_from(device: &ID3D12Device, source: &str) -> windows::core::Result<Clamp
                     errors.GetBufferSize(),
                 )
             };
-            tracing::warn!("argument clamp: its shader did not compile: {}", String::from_utf8_lossy(text));
+            tracing::warn!("argument pass: its shader did not compile: {}", String::from_utf8_lossy(text));
         }
         return Err(e);
     }
     let code = code.ok_or_else(windows::core::Error::empty)?;
-    let root = root_signature(device)?;
     // SAFETY: the blob's own bytes.
     unsafe {
         let bytes =
             std::slice::from_raw_parts(code.GetBufferPointer().cast::<u8>(), code.GetBufferSize());
-        let pso = device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
-            pRootSignature: std::mem::transmute_copy(&root),
+        device.CreateComputePipelineState(&D3D12_COMPUTE_PIPELINE_STATE_DESC {
+            pRootSignature: std::mem::transmute_copy(root),
             CS: D3D12_SHADER_BYTECODE {
                 pShaderBytecode: bytes.as_ptr().cast(),
                 BytecodeLength: bytes.len(),
             },
             ..Default::default()
-        })?;
-        Ok(Clamp { root, pso })
+        })
     }
 }
 
@@ -606,25 +621,82 @@ fn parts_for_groups(groups: u64) -> u32 {
     if parts == 0 { SPLIT } else { parts.min(u64::from(SPLIT)) as u32 }
 }
 
-pub(crate) fn active_parts(
-    enabled: bool,
-    hash: &str,
-    threads: Option<[u32; 3]>,
-    inspect: impl FnOnce(TileList) -> Option<u64>,
-) -> u32 {
-    if !enabled {
-        return SPLIT;
-    }
-    let layout = match (hash, threads) {
+fn tile_list(hash: &str, threads: Option<[u32; 3]>) -> Option<TileList> {
+    Some(match (hash, threads) {
         ("2dc364df5d3278b8" | "940c2635dc1312f4", Some([8, 4, 1])) => TileList::Gather,
         ("1f1fbd86759b3da2" | "b96880482a17f632", Some([64, 1, 1])) => TileList::DecalReduce,
         ("c4183d3cbee28e8e" | "e4a9f58e3acfcf7b", Some([64, 1, 1])) => TileList::DecalResolve,
         // The shadow counts depend on content. Neither a reflection
         // texture (possibly half size) nor Transmission establishes the
         // writer's grid. This also leaves redirected water unchanged.
-        _ => return SPLIT,
-    };
-    inspect(layout).map_or(SPLIT, parts_for_groups)
+        _ => return None,
+    })
+}
+
+/// Only immutable stage properties belong here. The group-base, dispatch
+/// shape, bound views, water grid and runtime switches still gate each use.
+pub(crate) struct PipelineFlags {
+    pub(crate) bound: Option<Bound>,
+    pub(crate) guarded: bool,
+    /// [`CAPPED`]: bounded whatever `LARP_GUARD_RT_DISPATCH` says.
+    pub(crate) capped: bool,
+    pub(crate) water_resolve: bool,
+    pub(crate) hair_resolve: bool,
+    #[cfg_attr(not(test), allow(dead_code))]
+    pub(crate) hair_views: &'static [(usize, u64)],
+    window_mask: bool,
+    pub(crate) writes_buffers: bool,
+    pub(crate) rr_view: bool,
+    pub(crate) rr_hit_distance: bool,
+    pub(crate) rr_water_fallback: bool,
+    pub(crate) rr_water: bool,
+    pub(crate) split_flags: SplitFlags,
+    layout: Option<TileList>,
+    #[cfg(feature = "diagnostics")]
+    pub(crate) check_tag: u32,
+}
+
+impl PipelineFlags {
+    pub(crate) fn new(stages: &[crate::pipeline::host::Stage]) -> Self {
+        let first = stages.first();
+        let hash = first.map_or("", |s| s.shader.hash.as_str());
+        Self {
+            bound: first.and_then(|_| bounded(hash)),
+            guarded: guarded(hash),
+            capped: hash == CAPPED,
+            water_resolve: hash.eq_ignore_ascii_case("9a33a94e28209a2f"),
+            hair_resolve: crate::hairtables::resolves(hash),
+            hair_views: crate::hairtables::views(hash),
+            // PS_DistantWindowEmissivesDeferred reads arguments and instances
+            // written by window culling (#3340, #4360 by @BUZZARDGTA and @Obuk0).
+            window_mask: stages.iter().any(|s| s.shader.stage == "pixel" && s.shader.hash == "a09dcf112c9345a7"),
+            writes_buffers: stages.iter().any(|s| {
+                let t = s.translated();
+                t.stores || t.replaced
+            }),
+            rr_view: stages.iter().any(|s| s.shader.hash == "71883e40620a567a"),
+            rr_water_fallback: hash == "441c0b3940ddfa2d",
+            rr_hit_distance: stages.iter().any(|s| s.shader.hash == "63381c3250b287fa"),
+            // The title's water ray prepass, without and with screen-space hits.
+            rr_water: matches!(hash, "049459e0c78e0d50" | "11276d0c8bbe180a"),
+            split_flags: split_flags(hash),
+            layout: tile_list(hash, first.and_then(|s| s.translated().threads)),
+            #[cfg(feature = "diagnostics")]
+            check_tag: hash.get(..8).and_then(|s| u32::from_str_radix(s, 16).ok()).unwrap_or(u32::MAX),
+        }
+    }
+
+    pub(crate) fn active_parts(&self, enabled: bool, inspect: impl FnOnce(TileList) -> Option<u64>) -> u32 {
+        if enabled {
+            self.layout.and_then(inspect).map_or(SPLIT, parts_for_groups)
+        } else {
+            SPLIT
+        }
+    }
+
+    pub(crate) fn needs_window_mask_wait(&self, enabled: impl FnOnce() -> bool) -> bool {
+        self.window_mask && enabled()
+    }
 }
 
 /// Records, in `list`, the non-destructive clamp of the record at `src` of
@@ -637,13 +709,115 @@ pub(crate) fn active_parts(
 pub(crate) fn bound_split(
     list: &HostList,
     src: (&ID3D12Resource, u64),
-    hash: &str,
+    flags: SplitFlags,
 ) -> Option<(ID3D12Resource, u64)> {
     let spec = (2, PART_BYTES as u32, 1);
     validate_layout(spec, src.1, None)?;
     let (c, budget) = (clamp()?, list.budget()?);
     let (dst, at) = list.indirect_slot(SPLIT_BYTES)?;
-    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, split_flags(hash)).then_some((dst, at))
+    clamp_into_at(list, c, (&dst, at), budget, src, None, spec, flags.0).then_some((dst, at))
+}
+
+// A small bounded reservation in the existing 64 KiB indirect arena.
+// No additional shader permutations, command signatures or title ABI.
+const RUN: u32 = 4;
+const REPEAT_RECORD: u32 = 128;
+const _: () = assert!(RUN <= RECORDS_PER_GROUP);
+
+fn hoist_setting(value: Option<&str>) -> bool {
+    // Opt in until gameplay measurements establish a benefit.
+    value.is_some_and(|s| s.trim() == "1")
+}
+
+pub(crate) fn hoist_enabled() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| hoist_setting(std::env::var("LARP_CLAMP_HOIST").ok().as_deref()))
+}
+
+/// Only the exact same resolved source may be read at the earlier point.
+/// A new shadow can cover the same guest address, even on the same list.
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct RunKey {
+    refresh: (u64, u64),
+    epoch: u64,
+    shadow: u64,
+    resource: usize,
+    offset: u64,
+    flags: u32,
+}
+
+impl RunKey {
+    fn next(self, key: Self, used: u32) -> Option<u64> {
+        if self != key || used >= RUN {
+            return None;
+        }
+        let stride = if self.flags & IN_PARTS != 0 { SPLIT_BYTES } else { PART_BYTES };
+        Some(u64::from(used) * stride)
+    }
+}
+
+/// The first clamp has already been recorded, but this recording's
+/// private upload word is finalized before the list can be submitted.
+/// Replaying the closed list reads the same word and regenerates all lanes.
+pub(crate) struct ClampRun {
+    key: RunKey,
+    count: usize,
+    used: u32,
+    dst: ID3D12Resource,
+    at: u64,
+}
+
+// SAFETY: free-threaded D3D12 resource. Only the recording owner writes
+// the mapped word, after verifying the list's unique reset generation.
+unsafe impl Send for ClampRun {}
+
+/// A single dispatch with no title count. On a miss, reserve a short
+/// run only if the first consumer cannot write the next call's arguments.
+/// Return None *before* recording on failure so the caller can use the
+/// original one-record allocation.
+pub(crate) fn bound_run(
+    list: &HostList,
+    src: (&ID3D12Resource, u64),
+    shadow: u64,
+    split: Option<SplitFlags>,
+    can_extend: bool,
+    run: &mut Option<ClampRun>,
+) -> Option<(ID3D12Resource, u64, bool)> {
+    use windows::core::Interface;
+    let key = RunKey {
+        refresh: list.refresh_key(),
+        epoch: list.indirect_epoch(),
+        shadow,
+        resource: src.0.as_raw() as usize,
+        offset: src.1,
+        flags: split.map_or(0, |flags| flags.0),
+    };
+    if let Some(previous) = run.as_mut()
+        && let Some(delta) = previous.key.next(key, previous.used)
+    {
+        previous.used += 1;
+        // SAFETY: the reset generation still owns this aligned scratch word.
+        // This is an open, exclusively recorded list, never in flight.
+        unsafe { (previous.count as *mut u32).write(previous.used) };
+        return Some((previous.dst.clone(), previous.at + delta, false));
+    }
+    *run = None;
+    if !can_extend {
+        return None;
+    }
+    let spec = (2, PART_BYTES as u32, 1);
+    validate_layout(spec, src.1, None)?;
+    let (c, budget) = (clamp()?, list.budget()?);
+    let (count, offset, _, mapped) = list.scratch_words(1)?;
+    let stride = if split.is_some() { SPLIT_BYTES } else { PART_BYTES };
+    let (dst, at) = list.indirect_slot(u64::from(RUN) * stride)?;
+    // SAFETY: a fresh, 16-byte aligned list-owned upload allocation.
+    unsafe { mapped.cast::<u32>().write(1) };
+    if !clamp_into_at(list, c, (&dst, at), budget, src, Some((&count, offset)), spec, key.flags | REPEAT_RECORD) {
+        return None;
+    }
+    *run = Some(ClampRun { key, used: 1, count: mapped as usize, dst: dst.clone(), at });
+    Some((dst, at, true))
 }
 
 /// Bits of the clamp's `has_count`.
@@ -651,12 +825,17 @@ const IN_PARTS: u32 = 4;
 /// Bit 6 in diagnostics builds. A zero mask compiles the probe out of HLSL.
 const FINAL_GATHER: u32 = if cfg!(feature = "diagnostics") { 64 } else { 0 };
 
-fn split_flags(hash: &str) -> u32 {
-    if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
+/// Split scratch reservations must always use IN_PARTS, including on a
+/// hoist hit. Keep unrelated clamp flags out of these two recording paths.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct SplitFlags(u32);
+
+fn split_flags(hash: &str) -> SplitFlags {
+    SplitFlags(if FINAL_GATHER != 0 && matches!(hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
         IN_PARTS | FINAL_GATHER
     } else {
         IN_PARTS
-    }
+    })
 }
 
 /// The check of a record executed as made ([`record_check`]).
@@ -718,7 +897,7 @@ pub(crate) enum Bound {
     Writer = 1,
     /// The writer adds once per 16x16 tile (32,640 at padded 3840x2176).
     /// The separate packed lighting list also needs its X coordinate
-    /// widened past 4096 render pixels (larp-ultrawide's tiles module).
+    /// widened past 4096 render pixels (larp-shader's wide_tiles module).
     Screen = 2,
     /// No bound is read for it, and nothing read says its record can pass
     /// the limit (it is not one of [`OVER`]); a diagnostics build checks
@@ -733,10 +912,13 @@ pub(crate) enum Bound {
 const OVER: &[&str] = &[
     "0ea6fac38d096770", // DenoiseShadowMaskLDSPacked: by content
     "0f303afc7d91c03a", // TrailMapBlitBlurCombineFade_indirect: 65,536 at any size
+    "1069ceb574bc92ca", // raw reflections' alpha resolve: taken to go as 34992f2b65a789a5
     "1a90e86251be0059", // IndirectApplyDiffusionInScattering: 58,320 at 2160p Quality, ~130,000 native
     "1f1fbd86759b3da2", // ProjDecalReduceClassification_Scalarized: 129,600 at 2160p
     "2dc364df5d3278b8", // FinalGather_0_1_1_0: 115,200 at 1440p
     "34992f2b65a789a5", // TemporalResolve1_Alpha: 129,600 at 2160p
+    "4031c6c05fa7ec48", // raw reflections' opaque resolve: taken to go as 71883e40620a567a
+    "441c0b3940ddfa2d", // raw reflections' water resolve: taken to go as 9a33a94e28209a2f at full size
     "559d9f0184e15fe3", // TraceShadowRays_Checkerboard: by content
     "71883e40620a567a", // TemporalResolve2_Opaque_FrameStatistics: 129,600 at 2160p
     "731a39171b568298", // IndirectApplyDiffusionInScattering_HeatHaze: as 1a90e86251be0059
@@ -860,6 +1042,24 @@ const GUARDED: &[&str] = &[
     "f22a76fcb967ee59", // ScreenProbes_TraceRays_RayBinning_BVH_Mixed_ShaderBinning_WithFar
     "f76abe011ea678b3", // ScreenProbes_TraceRays_BVH_Mixed_ShaderBinning
 ];
+
+/// The program whose dispatches are always held to the clamp's limits, direct
+/// and indirect: `ptfx_CS_PreRenderViewportSprite`. Two device removals during
+/// explosions ended in it, once behind each kind of dispatch (issue #17).
+const CAPPED: &str = "186de5778eb555c8";
+
+/// The most groups of one dispatch, as the clamp has it (`GROUPS` in
+/// [`SOURCE`]); one of more runs empty.
+const MOST_GROUPS: u64 = 1 << 20;
+
+/// What [`bound_guarded`] makes of one record, for a direct dispatch: at most
+/// [`PART`] groups an axis, and none at all past [`MOST_GROUPS`].
+pub(crate) fn cap_direct(groups: [u32; 3]) -> [u32; 3] {
+    let groups = groups.map(|n| n.min(PART));
+    // Three axes of 16 bits each: the product fits.
+    let all: u64 = groups.into_iter().map(u64::from).product();
+    if all > MOST_GROUPS { [0; 3] } else { groups }
+}
 
 pub(crate) fn guard_enabled() -> bool {
     static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
@@ -1077,6 +1277,32 @@ mod guarded_tests {
     use super::*;
 
     #[test]
+    fn clamp_hoist_off_keeps_legacy_recording() {
+        assert!(!hoist_setting(None));
+        assert!(!hoist_setting(Some("unknown")));
+        assert!(hoist_setting(Some("1")));
+        assert!(!hoist_setting(Some(" 0 ")));
+    }
+
+    #[test]
+    fn clamp_hoist_separates_budgeted_outputs_and_rejects_stale_sources() {
+        let key = RunKey { refresh: (1, 2), epoch: 3, shadow: 4, resource: 5, offset: 8, flags: IN_PARTS };
+        for i in 1..RUN {
+            assert_eq!(key.next(key, i), Some(u64::from(i) * SPLIT_BYTES));
+            let guard = RunKey { flags: 0, ..key };
+            assert_eq!(guard.next(guard, i), Some(u64::from(i) * PART_BYTES));
+        }
+        assert_eq!(key.next(key, RUN), None);
+        for changed in [
+            RunKey { refresh: (2, 2), ..key }, RunKey { refresh: (1, 3), ..key },
+            RunKey { epoch: 4, ..key }, RunKey { shadow: 6, ..key },
+            RunKey { resource: 7, ..key }, RunKey { offset: 12, ..key }, RunKey { flags: 0, ..key },
+        ] {
+            assert_eq!(key.next(changed, 1), None);
+        }
+    }
+
+    #[test]
     fn guarded_is_sorted_and_unique() {
         assert!(GUARDED.windows(2).all(|w| w[0] < w[1]), "GUARDED must be sorted for its binary search");
     }
@@ -1089,6 +1315,27 @@ mod guarded_tests {
             assert!(guarded(h), "{h}");
         }
         assert!(!guarded("0000000000000000"));
+    }
+
+    #[test]
+    fn the_capped_program_is_in_no_other_list() {
+        // In parts it would pass the cap; among the guarded it would wait for the variable.
+        assert_eq!(bounded(CAPPED), Some(Bound::Unread));
+        assert!(!guarded(CAPPED));
+    }
+
+    #[test]
+    fn a_direct_dispatch_is_capped_as_the_clamp_caps_a_record() {
+        assert!(SOURCE.contains("static const uint GROUPS = 1u << 20;"));
+        assert_eq!(MOST_GROUPS, 1 << 20);
+        for kept in [[0; 3], [1; 3], [PART, 1, 1], [1024, 1024, 1], [0, PART, PART]] {
+            assert_eq!(cap_direct(kept), kept);
+        }
+        assert_eq!(cap_direct([PART + 1, 1, 1]), [PART, 1, 1]);
+        assert_eq!(cap_direct([u32::MAX, 0, 1]), [PART, 0, 1]);
+        for runaway in [[1024, 1024, 2], [1025, 1024, 1], [PART, 17, 1], [u32::MAX; 3]] {
+            assert_eq!(cap_direct(runaway), [0; 3], "{runaway:?}");
+        }
     }
 
     #[test]
@@ -1215,8 +1462,43 @@ mod tests {
         assert_eq!(decal_groups((u32::MAX, u32::MAX), 4, 16), None);
     }
 
+    fn dispatch_flags(hash: &str, threads: Option<[u32; 3]>) -> PipelineFlags {
+        PipelineFlags::new(&[crate::pipeline::host::Stage::test_stage("compute", hash, threads)])
+    }
+
+    #[test]
+    fn pipeline_flags_match_indirect_program_classification() {
+        let empty = PipelineFlags::new(&[]);
+        assert_eq!(empty.bound, None);
+        assert!(!empty.water_resolve && !empty.guarded && !empty.capped && !empty.writes_buffers && !empty.window_mask);
+        for hash in OVER.iter().copied().chain(BOUNDED.iter().map(|s| s.0)).chain(GUARDED.iter().copied())
+            .chain([CAPPED, "441c0b3940ddfa2d", "9a33a94e28209a2f", "9A33A94E28209A2F", "63381c3250b287fa", "049459e0c78e0d50", "11276d0c8bbe180a", "unknown"])
+        {
+            let flags = dispatch_flags(hash, None);
+            assert_eq!(flags.bound, bounded(hash), "{hash}");
+            assert_eq!(flags.guarded, guarded(hash), "{hash}");
+            assert_eq!(flags.capped, hash == CAPPED, "{hash}");
+            assert_eq!(flags.split_flags, split_flags(hash), "{hash}");
+            assert_eq!(flags.water_resolve, hash.eq_ignore_ascii_case("9a33a94e28209a2f"));
+            assert_eq!(flags.rr_water_fallback, hash == "441c0b3940ddfa2d");
+            assert_eq!(flags.rr_view, hash == "71883e40620a567a");
+            assert_eq!(flags.rr_hit_distance, hash == "63381c3250b287fa");
+            assert_eq!(flags.rr_water, ["049459e0c78e0d50", "11276d0c8bbe180a"].contains(&hash));
+            #[cfg(feature = "diagnostics")]
+            assert_eq!(flags.check_tag, hash.get(..8).and_then(|h| u32::from_str_radix(h, 16).ok()).unwrap_or(u32::MAX));
+        }
+    }
+
     #[test]
     fn adaptive_split_is_opt_in_and_requires_a_known_one_dimensional_list() {
+        fn active_parts(
+            enabled: bool,
+            hash: &str,
+            threads: Option<[u32; 3]>,
+            inspect: impl FnOnce(TileList) -> Option<u64>,
+        ) -> u32 {
+            dispatch_flags(hash, threads).active_parts(enabled, inspect)
+        }
         for &hash in OVER {
             let (shape, layout) = match hash {
                 "2dc364df5d3278b8" | "940c2635dc1312f4" => ([8, 4, 1], TileList::Gather),
@@ -1255,7 +1537,7 @@ mod tests {
         for hash in ["0f303afc7d91c03a", "1a90e86251be0059", "731a39171b568298"] {
             assert!(OVER.binary_search(&hash).is_ok(), "{hash}");
             assert_eq!(bounded(hash), None, "{hash}");
-            assert_eq!(split_flags(hash), IN_PARTS, "{hash}");
+            assert_eq!(split_flags(hash).0, IN_PARTS, "{hash}");
         }
     }
 
@@ -1264,11 +1546,11 @@ mod tests {
         assert!(OVER.windows(2).all(|pair| pair[0] < pair[1]));
         for hash in ["2dc364df5d3278b8", "940c2635dc1312f4"] {
             assert_eq!(bounded(hash), None, "{hash}");
-            assert_eq!(split_flags(hash), IN_PARTS | FINAL_GATHER);
+            assert_eq!(split_flags(hash).0, IN_PARTS | FINAL_GATHER);
         }
         for hash in OVER {
             if !matches!(*hash, "2dc364df5d3278b8" | "940c2635dc1312f4") {
-                assert_eq!(split_flags(hash), IN_PARTS);
+                assert_eq!(split_flags(hash).0, IN_PARTS);
             }
         }
         for (width, height, parts) in [
@@ -1309,6 +1591,23 @@ mod tests {
             // today's split wherever the unsplit one-group tile passes fit.
             assert_eq!(tiles <= PART, parts <= 8);
             assert_eq!(tiles * 4 <= SPLIT * PART, parts <= 8);
+        }
+    }
+
+    // Raw reflections cut the title's history, and it then resolves with these
+    // and not with the temporal ones. Taken to go by the same tiles, four
+    // groups each (no record of theirs was read): past one dispatch at native
+    // 4K, within it at Quality (issue #15). A smaller record is one part.
+    #[test]
+    fn raw_reflection_resolves_run_in_parts_like_the_temporal_ones() {
+        use crate::rrraw::state;
+        for program in [state::RESOLVE, state::WATER_RESOLVE, state::ALPHA_RESOLVE] {
+            let hash = format!("{program:016x}");
+            assert_eq!(bounded(&hash), None, "{hash}");
+        }
+        for (width, height, parts) in [(2560u32, 1440u32, 1), (3840, 2160, 2), (3840, 2176, 2)] {
+            let groups = width.div_ceil(16) * height.div_ceil(16) * 4;
+            assert_eq!(groups.div_ceil(PART), parts, "{width}x{height}");
         }
     }
 
@@ -1374,15 +1673,70 @@ mod tests {
         groups: u32,
         spent: u32,
     ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
-        use crate::host::transition;
-        use std::time::{Duration, Instant};
-        use windows::core::Interface;
-
         let clamp = if N == SPLIT as usize {
             make_for(device)?
         } else {
             make_from(device, &clamp_source(N as u32))?
         };
+        clamp_readback(device, &clamp, groups, spent, split_flags("2dc364df5d3278b8").0, None)
+    }
+
+    #[cfg(windows)]
+    #[test]
+    #[ignore = "requires a D3D12 adapter"]
+    fn repeat_record_d3d12_readback() -> windows::core::Result<()> {
+        use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0;
+        let mut device = None;
+        // SAFETY: request the default adapter directly, without initializing the game host.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_11_0, &mut device)? };
+        let device = device.ok_or_else(windows::core::Error::empty)?;
+        let clamp = make_for(&device)?;
+        for split in [false, true] {
+            let groups = if split { PART + 9 } else { 123 };
+            let cost = groups * 64;
+            let flags = REPEAT_RECORD | if split { IN_PARTS } else { 0 };
+            for lanes in 1..=RUN {
+                // Leave one unit too little for the last of the first three
+                // lanes, testing both the rejected lane and the spent tail.
+                for spent in [0, BUDGET - 3 * cost + 1] {
+                    let (records, words) = clamp_readback::<{ (RUN * SPLIT) as usize }>(
+                        &device, &clamp, groups, spent, flags, Some(lanes),
+                    )?;
+                    let fit = lanes.min((BUDGET - spent) / cost);
+                    assert_eq!(words[0], BUDGET.min(spent + lanes * cost));
+                    assert_eq!(words[5], lanes - fit);
+                    let stride = if split { SPLIT } else { 1 };
+                    for (i, &record) in records.iter().enumerate() {
+                        let lane = i as u32 / stride;
+                        let part = i as u32 % stride;
+                        let expected = if lane >= lanes {
+                            [u32::MAX; 3] // no write past the active lanes
+                        } else if lane >= fit {
+                            [0; 3]
+                        } else {
+                            [groups.saturating_sub(part * PART).min(PART), 1, 1]
+                        };
+                        assert_eq!(record, expected, "split={split} lanes={lanes} spent={spent} record={i}");
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[cfg(windows)]
+    fn clamp_readback<const N: usize>(
+        device: &ID3D12Device,
+        clamp: &Clamp,
+        groups: u32,
+        spent: u32,
+        flags: u32,
+        lanes: Option<u32>,
+    ) -> windows::core::Result<([[u32; 3]; N], [u32; 10])> {
+        use crate::host::transition;
+        use std::time::{Duration, Instant};
+        use windows::core::Interface;
+
         let split_bytes = N as u64 * PART_BYTES;
         // Only four tiny committed buffers. No global host, pools, or presentation.
         let buffer = |kind, bytes, state| -> windows::core::Result<ID3D12Resource> {
@@ -1409,9 +1763,11 @@ mod tests {
             resource.ok_or_else(windows::core::Error::empty)
         };
         const BUDGET_BYTES: u64 = 10 * 4;
+        const COUNT_AT: u64 = PART_BYTES + BUDGET_BYTES;
+        const SENTINEL_AT: u64 = COUNT_AT + 4;
         let upload = buffer(
             D3D12_HEAP_TYPE_UPLOAD,
-            PART_BYTES + BUDGET_BYTES,
+            SENTINEL_AT + split_bytes,
             D3D12_RESOURCE_STATE_GENERIC_READ,
         )?;
         let budget = buffer(
@@ -1422,7 +1778,7 @@ mod tests {
         let dst = buffer(
             D3D12_HEAP_TYPE_DEFAULT,
             split_bytes,
-            D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
+            D3D12_RESOURCE_STATE_COPY_DEST,
         )?;
         let back = buffer(
             D3D12_HEAP_TYPE_READBACK,
@@ -1431,7 +1787,8 @@ mod tests {
         )?;
         let uav = D3D12_RESOURCE_STATE_UNORDERED_ACCESS;
         let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
-        // SAFETY: the upload holds one argument and ten initialized budget words.
+        // SAFETY: the upload holds one argument, ten budget words, the run
+        // length and one sentinel per output word, all DWORD aligned.
         // All resources stay alive through submission and fence completion.
         unsafe {
             let mut ptr = std::ptr::null_mut();
@@ -1440,7 +1797,9 @@ mod tests {
             let mut initial = [0u32; 10];
             initial[0] = spent;
             ptr.cast::<u8>().add(PART_BYTES as usize).cast::<[u32; 10]>().write_unaligned(initial);
-            upload.Unmap(0, None);
+            let count = ptr.cast::<u8>().add(COUNT_AT as usize).cast::<u32>();
+            count.write(1);
+            ptr.cast::<u8>().add(SENTINEL_AT as usize).write_bytes(0xff, split_bytes as usize);
 
             let queue: ID3D12CommandQueue = device.CreateCommandQueue(&D3D12_COMMAND_QUEUE_DESC {
                 Type: direct,
@@ -1451,18 +1810,26 @@ mod tests {
                 device.CreateCommandList(0, direct, &allocator, None)?;
             let fence: ID3D12Fence = device.CreateFence(0, D3D12_FENCE_FLAG_NONE)?;
             list.CopyBufferRegion(&budget, 0, &upload, PART_BYTES, BUDGET_BYTES);
-            list.ResourceBarrier(&[transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav)]);
+            list.CopyBufferRegion(&dst, 0, &upload, SENTINEL_AT, split_bytes);
+            list.ResourceBarrier(&[
+                transition(&budget, D3D12_RESOURCE_STATE_COPY_DEST, uav),
+                transition(&dst, D3D12_RESOURCE_STATE_COPY_DEST, uav),
+            ]);
             // One clamp group only. The generated indirect records are never executed.
             assert!(record_clamp_at(
-                &clamp,
+                clamp,
                 &list,
                 (&dst, 0),
                 budget.GetGPUVirtualAddress(),
                 (&upload, 0),
-                None,
+                lanes.map(|_| (&upload, COUNT_AT)),
                 (2, PART_BYTES as u32, 1),
-                split_flags("2dc364df5d3278b8")
+                flags,
             ));
+            // Like bound_run, extend the private count after recording
+            // the clamp and before the GPU can see this list.
+            count.write(lanes.unwrap_or(1));
+            upload.Unmap(0, None);
             list.ResourceBarrier(&[
                 transition(&dst, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
                 transition(&budget, uav, D3D12_RESOURCE_STATE_COPY_SOURCE),
@@ -1476,7 +1843,7 @@ mod tests {
             while fence.GetCompletedValue() < 1 {
                 assert!(
                     start.elapsed() < Duration::from_secs(10),
-                    "AMD clamp fence timed out"
+                    "clamp fence timed out"
                 );
                 std::thread::sleep(Duration::from_millis(1));
             }
@@ -1491,11 +1858,10 @@ mod tests {
                 .cast::<[u32; 10]>()
                 .read_unaligned();
             back.Unmap(0, Some(&D3D12_RANGE::default()));
-            eprintln!("AMD clamp readback parts={N} groups={groups} spent={spent}: {records:?}, budget {words:?}");
-            let probe = cfg!(feature = "diagnostics");
+            let probe = flags & FINAL_GATHER != 0;
             assert_eq!(words[3], if probe { groups } else { 0 });
             assert_eq!(words[4], u32::from(probe && groups > N as u32 * PART));
-            assert_eq!(words[6], 1);
+            assert_eq!(words[6], lanes.unwrap_or(1));
             Ok((records, words))
         }
     }
@@ -1514,7 +1880,7 @@ mod tests {
         // SAFETY: the mapped upload buffer holds one dispatch record.
         unsafe { data.cast::<[u32; 3]>().write_unaligned(given) };
         let clamp = host.new_list().unwrap();
-        let (dst, at) = bound_split(&clamp, (&src, 0), hash).unwrap();
+        let (dst, at) = bound_split(&clamp, (&src, 0), split_flags(hash)).unwrap();
         clamp.close();
         host.execute(&[&clamp]);
 

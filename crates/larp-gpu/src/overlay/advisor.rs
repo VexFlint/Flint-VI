@@ -54,6 +54,29 @@ pub(crate) mod vram;
 /// by the pass recorder; F5, F6, F7, F9 and F10 are VODKA's too.
 pub const DISMISS_KEY: &str = "F11";
 
+static MENU_KEY: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0x79);
+
+pub fn menu_key() -> u8 {
+    MENU_KEY.load(Ordering::Relaxed)
+}
+
+pub fn set_menu_key(vk: u8) {
+    if MENU_KEY.swap(vk, Ordering::Relaxed) != vk {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+/// True while the user remapped the performance overlay key onto [`DISMISS_KEY`].
+static DISMISS_OVERRIDDEN: AtomicBool = AtomicBool::new(false);
+
+/// Updates whether [`DISMISS_KEY`] currently belongs to the performance overlay
+/// so advisor banners and menu status avoid advertising a shadowed shortcut.
+pub fn set_dismiss_overridden(overridden: bool) {
+    if DISMISS_OVERRIDDEN.swap(overridden, Ordering::Relaxed) != overridden {
+        GENERATION.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
 /// How often the worker samples and decides.
 pub const TICK: Duration = Duration::from_millis(500);
 /// A memory problem lasts this long before its alert shows.
@@ -524,6 +547,7 @@ impl Config {
         let mut features = vec![console.to_owned(), format!("{w}x{h}")];
         if self.rr {
             features.push("ray_reconstruction".into());
+            features.push(format!("rr_preset={}", crate::dlss::preset_name(crate::rr::preset())));
         }
         if self.neural {
             features.push("neural_rendering".into());
@@ -534,7 +558,7 @@ impl Config {
         if self.warp {
             features.push("frame_warp".into());
         }
-        if let Some(preset) = &self.preset {
+        if !self.rr && let Some(preset) = &self.preset {
             features.push(format!("dlss_preset={preset}"));
         }
         if self.heavy_preset(arch) {
@@ -565,6 +589,12 @@ fn current_arch() -> &'static str {
         .map_or("unknown", |desc| architecture(&String::from_utf16_lossy(&desc.Description)))
 }
 
+/// Whether the card is not one known to have FP8, which DLSS presets L and M are made for: an RTX
+/// 20 or 30 has none.
+pub(crate) fn without_fp8() -> bool {
+    !matches!(current_arch(), "ada" | "blackwell")
+}
+
 // Let frame generation, neural rendering and the in-world budget settle.
 fn ready_to_stamp(world: Option<Duration>) -> bool {
     world.is_some_and(|elapsed| elapsed >= Duration::from_secs(5))
@@ -577,8 +607,13 @@ impl Diagnosis {
             Self::Measuring => return None,
             Self::VramFull { usage, fix } => ("VRAM is full".into(), usage.map(Usage::figure), fix.advice()),
             Self::LowMemory { left, shared } => {
-                let what = if shared { "Shared GPU memory is low" } else { "System memory is low" };
-                (what.into(), Some(format!("{:.1} GB left", gb(left))), "Close background apps")
+                // The limit is for RAM and pagefile together: RAM alone can have plenty of room.
+                let (what, tip) = if shared {
+                    ("Shared GPU memory is low", "Close background apps")
+                } else {
+                    ("Windows memory limit nearly reached", "Close apps, or see PC recommendations in the launcher")
+                };
+                (what.into(), Some(format!("{:.1} GB left", gb(left))), tip)
             }
             Self::CompilingShaders { left } => (
                 "Preparing shaders".into(),
@@ -587,9 +622,9 @@ impl Diagnosis {
             ),
             Self::FrameCap { cap } => {
                 let tip = if cap < HIGHEST_CAP {
-                    "Raise the frame rate limit in F10"
+                    "Raise the frame rate limit in Settings"
                 } else {
-                    "F10 has no higher frame rate limit"
+                    "Settings has no higher frame rate limit"
                 };
                 (format!("Capped at {cap} FPS"), None, tip)
             }
@@ -604,11 +639,13 @@ impl Diagnosis {
             }
             Self::CpuBound { busy, frame_generation, upscaling } => {
                 let tip = if frame_generation {
-                    "Close background apps. Lower graphics won't help"
+                    // On 6 cores, 70 % draw distance with half the people and
+                    // traffic made 74 instead of about 60 FPS.
+                    "Lower draw distance and traffic. Close background apps"
                 } else if !upscaling {
                     "Turn on upscaling, then frame generation"
                 } else {
-                    "Turn on frame generation. Lower graphics won't help"
+                    "Turn on frame generation or lower draw distance and traffic"
                 };
                 ("CPU is the limit".into(), Some(format!("GPU {busy:.0}% busy")), tip)
             }
@@ -618,7 +655,16 @@ impl Diagnosis {
 
     /// A memory problem: the performance panel shows it even when small.
     pub fn is_memory(&self) -> bool {
-        matches!(self, Diagnosis::VramFull { .. } | Diagnosis::LowMemory { .. })
+        self.memory_alert().is_some()
+    }
+
+    fn memory_alert(&self) -> Option<AlertKind> {
+        match self {
+            Self::VramFull { .. } => Some(AlertKind::Vram),
+            Self::LowMemory { shared: false, .. } => Some(AlertKind::Memory),
+            Self::LowMemory { shared: true, .. } => Some(AlertKind::SharedMemory),
+            _ => None,
+        }
     }
 }
 
@@ -721,8 +767,9 @@ impl Track {
 #[derive(Debug)]
 pub struct Alerts {
     tracks: [Track; KINDS.len()],
-    /// Dismissed with [`DISMISS_KEY`] for this session (`auto`).
-    dismissed: bool,
+    /// Any dismissal silences Auto banners for the session. Remember which
+    /// warning it was so the compact panel can still report other problems.
+    dismissed: Option<AlertKind>,
     /// The bar hidden with [`DISMISS_KEY`] (`always`).
     bar_hidden: bool,
     /// The alert shown after the last step.
@@ -737,7 +784,7 @@ impl Default for Alerts {
 
 impl Alerts {
     pub const fn new() -> Alerts {
-        Alerts { tracks: [Track::NEW; KINDS.len()], dismissed: false, bar_hidden: false, shown: None }
+        Alerts { tracks: [Track::NEW; KINDS.len()], dismissed: None, bar_hidden: false, shown: None }
     }
 
     fn step_sample(&mut self, now: Instant, sample: &AdvisorSample, mode: Mode) {
@@ -757,7 +804,7 @@ impl Alerts {
         }
         self.shown = match mode {
             Mode::Off => None,
-            Mode::Auto if self.dismissed => None,
+            Mode::Auto if self.dismissed.is_some() => None,
             Mode::Always if self.bar_hidden => None,
             Mode::Auto | Mode::Always => KINDS.into_iter().zip(self.tracks).find(|(_, t)| t.active).map(|(k, _)| k),
         };
@@ -789,8 +836,7 @@ impl Alerts {
                 true
             }
             Mode::Auto if self.shown.is_some() => {
-                self.dismissed = true;
-                self.shown = None;
+                self.dismissed = self.shown.take();
                 true
             }
             Mode::Auto | Mode::Off => false,
@@ -810,6 +856,10 @@ impl Alerts {
 
 impl Cause {
     fn warning(self) -> Notice {
+        self.warning_with_dismiss(DISMISS_OVERRIDDEN.load(Ordering::Relaxed))
+    }
+
+    fn warning_with_dismiss(self, dismiss_overridden: bool) -> Notice {
         let (headline, detail) = match self {
             Self::Vram { usage, fix } => {
                 let headline = match usage {
@@ -820,8 +870,8 @@ impl Cause {
                 (headline, detail)
             }
             Self::LowCommit { left } => (
-                format!("System memory is low, {:.1} GB left", gb(left)),
-                "The game may stutter or crash. Close background apps or free up disk space.".into(),
+                format!("Windows memory limit nearly reached, {:.1} GB left", gb(left)),
+                "The game may crash even if memory looks free. Close apps, or see PC recommendations in the launcher.".into(),
             ),
             Self::SharedFull { usage } => (
                 format!("Shared GPU memory nearly full, {}", usage.figure()),
@@ -832,10 +882,10 @@ impl Cause {
                 "The game may stutter or show objects late until the shaders are ready.".into(),
             ),
         };
-        let keys = vec![
-            KeyHint { keys: vec!["F10".into()], action: "Settings".into() },
-            KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
-        ];
+        let mut keys = vec![KeyHint { keys: vec![format!("F{}", menu_key() - 0x6f)], action: "Settings".into() }];
+        if !dismiss_overridden {
+            keys.push(KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() });
+        }
         Notice::Warning { headline, detail, keys }
     }
 }
@@ -858,6 +908,19 @@ pub fn latest() -> Option<Diagnosis> {
     *LATEST.lock().unwrap_or_else(|e| e.into_inner())
 }
 
+/// F11 closes the Auto banner and its duplicate in compact F9. Full F9
+/// and F10 still report the live diagnosis, even after a dismissal.
+pub(super) fn panel_diagnosis(size: super::perf::Size) -> Option<Diagnosis> {
+    let diagnosis = latest()?;
+    if size == super::perf::Size::Simple && mode() == Mode::Auto
+        && let Some(kind) = diagnosis.memory_alert()
+        && STATE.lock().unwrap_or_else(|e| e.into_inner()).alerts.dismissed == Some(kind)
+    {
+        return None;
+    }
+    Some(diagnosis)
+}
+
 /// The settings menu redraws when the displayed limiter or alert status changes.
 pub fn generation() -> u64 {
     GENERATION.load(Ordering::Relaxed)
@@ -868,8 +931,14 @@ pub fn generation() -> u64 {
 pub fn status() -> String {
     let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
     match mode() {
-        Mode::Auto if state.alerts.dismissed => "Performance alerts dismissed until you restart the game.".into(),
-        Mode::Always if state.alerts.bar_hidden => format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again."),
+        Mode::Auto if state.alerts.dismissed.is_some() => "Performance alerts dismissed until you restart the game.".into(),
+        Mode::Always if state.alerts.bar_hidden => {
+            if DISMISS_OVERRIDDEN.load(Ordering::Relaxed) {
+                format!("Limiter bar hidden. Change Performance overlay key from {DISMISS_KEY} to show it again.")
+            } else {
+                format!("Limiter bar hidden. Press {DISMISS_KEY} to show it again.")
+            }
+        }
         _ => String::new(),
     }
 }
@@ -934,7 +1003,73 @@ pub(crate) fn start() {
     }
 }
 
+// A busy menu can look like world rendering. Wait for the builder to
+// report a result instead of deciding from the draw count alone.
+#[derive(Default)]
+enum LightingCheck {
+    #[default]
+    Pending,
+    Showing(Instant),
+    Done,
+}
+
+impl LightingCheck {
+    fn step(
+        &mut self,
+        now: Instant,
+        settled: bool,
+        status: impl FnOnce() -> crate::rt::Lighting,
+        show: impl FnOnce(Notice),
+    ) -> bool {
+        use crate::rt::Lighting;
+        match self {
+            Self::Pending if settled => match status() {
+                Lighting::Pending => {}
+                Lighting::Healthy => *self = Self::Done,
+                Lighting::Warning(headline) => {
+                    let detail = "Rooms may look blue or white. You can keep playing.";
+                    tracing::warn!("{headline}. {detail}");
+                    show(Notice::Warning {
+                        headline: headline.into(),
+                        detail: detail.into(),
+                        keys: Vec::new(),
+                    });
+                    *self = Self::Showing(now);
+                    return true;
+                }
+            },
+            Self::Showing(start) if now.duration_since(*start) < Duration::from_secs(10) => return true,
+            Self::Showing(_) => *self = Self::Done,
+            _ => {}
+        }
+        false
+    }
+}
+
+#[test]
+fn lighting_check_waits_for_play_and_never_repeats() {
+    use crate::rt::Lighting;
+    let now = Instant::now();
+    let mut check = LightingCheck::default();
+    let unexpected = |_: Notice| -> () { panic!("unexpected warning") };
+    assert!(!check.step(now, false, || panic!("loading"), unexpected));
+    assert!(!check.step(now, true, || Lighting::Pending, unexpected));
+    assert!(check.step(now, true, || Lighting::Warning("Unavailable"), |notice| {
+        let Notice::Warning { headline, detail, .. } = notice else { panic!("missing warning") };
+        assert_eq!(headline, "Unavailable");
+        assert!(detail.contains("blue or white"));
+    }));
+    assert!(check.step(now, true, || panic!("already showing"), unexpected));
+    assert!(!check.step(now + Duration::from_secs(10), true, || panic!("expired"), unexpected));
+    assert!(!check.step(now, true, || panic!("already warned"), unexpected));
+
+    let mut healthy = LightingCheck::default();
+    assert!(!healthy.step(now, true, || Lighting::Healthy, unexpected));
+    assert!(!healthy.step(now, true, || panic!("already checked"), unexpected));
+}
+
 fn run() {
+    let mut lighting = LightingCheck::default();
     let mut last = (Instant::now(), FRAMES.load(Ordering::Relaxed));
     let stamped = std::sync::OnceLock::new();
     loop {
@@ -944,23 +1079,29 @@ fn run() {
         let presented = frames.saturating_sub(last.1);
         let seconds = now.duration_since(last.0).as_secs_f32();
         last = (now, frames);
-        let result = std::panic::catch_unwind(|| {
+        let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
             if presented == 0 {
                 // Nothing presented: nothing to draw on, nothing queried.
                 let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
                 state.previous_cap = None;
                 state.alerts.pause();
             } else {
+                let settled = !crate::pipeline::startup_active() && ready_to_stamp(crate::world_drawn_for());
                 if stamped.get().is_none()
-                    && !crate::pipeline::startup_active()
-                    && ready_to_stamp(crate::world_drawn_for())
+                    && settled
                     && let Some((config, usage, arch)) = current_fit()
                 {
                     stamped.get_or_init(|| config.log(usage, arch));
                 }
-                tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                if !lighting.step(now, settled, crate::rt::lighting, |warning| {
+                    let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                    super::show_notice(warning.clone());
+                    state.drawn = Some(warning);
+                }) {
+                    tick(now, (seconds > 0.0).then(|| presented as f32 / seconds));
+                }
             }
-        });
+        }));
         if result.is_err() {
             tracing::warn!("performance advisor: a sample panicked");
         }
@@ -1264,7 +1405,7 @@ mod tests {
         );
         assert!(diagnose(&cpu).limiter().unwrap().tip.unwrap().contains("Turn on frame generation"));
         let cpu_fg = AdvisorSample { gpu_busy: Some(54.0), ..s };
-        assert!(diagnose(&cpu_fg).limiter().unwrap().tip.unwrap().contains("Close background apps"));
+        assert!(diagnose(&cpu_fg).limiter().unwrap().tip.unwrap().contains("Lower draw distance"));
         let capped = AdvisorSample { cap: Some(60), fps: Some(59.4), gpu_busy: Some(40.0), ..s };
         assert_eq!(diagnose(&capped), Diagnosis::FrameCap { cap: 60 });
         let under_cap = AdvisorSample { cap: Some(60), fps: Some(50.0), ..s };
@@ -1465,6 +1606,7 @@ mod tests {
 
     #[test]
     fn a_recovering_alert_keeps_saying_what_raised_it() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let t0 = Instant::now();
         let mut alerts = Alerts::default();
         // RAM and pagefile run low; the shared GPU memory is fine.
@@ -1497,6 +1639,7 @@ mod tests {
 
     #[test]
     fn a_new_memory_cause_must_sustain_while_the_previous_one_recovers() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let mut alerts = Alerts::default();
         let t0 = Instant::now();
         let low = AdvisorSample { commit_left: Some(GB), ..healthy() };
@@ -1519,6 +1662,7 @@ mod tests {
 
     #[test]
     fn pressure_and_recovery_keep_the_last_valid_vram_reading() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let mut alerts = Alerts::default();
         let t0 = Instant::now();
         let full = AdvisorSample { vram: usage(16 * GB, 15 * GB), ..healthy() };
@@ -1630,6 +1774,7 @@ mod tests {
 
     #[test]
     fn always_shows_the_bar_and_the_key_toggles_it() {
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         let s = healthy();
         let d = diagnose(&s);
         let mut alerts = Alerts::default();
@@ -1660,6 +1805,17 @@ mod tests {
             KeyHint { keys: vec!["F10".into()], action: "Settings".into() },
             KeyHint { keys: vec![DISMISS_KEY.into()], action: "Dismiss".into() },
         ]);
+        // When the performance overlay claims F11, omit the shadowed Dismiss hint.
+        let cause = alerts.tracks[AlertKind::Vram as usize].cause.expect("vram cause");
+        let Notice::Warning { keys: shadowed_keys, .. } = cause.warning_with_dismiss(true) else {
+            panic!("expected a warning");
+        };
+        assert_eq!(shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
+        set_dismiss_overridden(true);
+        let shadowed = alerts.banner(Mode::Always, &diagnose(&full)).unwrap();
+        let Notice::Warning { keys: live_shadowed_keys, .. } = shadowed else { panic!("expected a warning") };
+        set_dismiss_overridden(false);
+        assert_eq!(live_shadowed_keys, [KeyHint { keys: vec!["F10".into()], action: "Settings".into() }]);
     }
 
     #[test]
@@ -1716,7 +1872,7 @@ mod tests {
             assert!(tip.starts_with("Turn on upscaling") && !tip.contains("mode"), "{tip}");
         }
         let cap_tip = |cap| Diagnosis::FrameCap { cap }.limiter().unwrap().tip.unwrap();
-        assert_eq!(cap_tip(60), "Raise the frame rate limit in F10");
+        assert_eq!(cap_tip(60), "Raise the frame rate limit in Settings");
         for cap in [HIGHEST_CAP, 240] {
             assert!(!cap_tip(cap).starts_with("Raise"));
         }
@@ -1728,7 +1884,7 @@ mod tests {
             assert!(text.chars().any(|ch| ch.is_ascii_lowercase()), "{text:?}");
             for word in text.split(|c: char| !c.is_ascii_alphabetic()).filter(|word| word.len() > 1) {
                 assert!(
-                    matches!(word, "CPU" | "GPU" | "VRAM" | "FPS" | "GB") || word != word.to_ascii_uppercase(),
+                    matches!(word, "CPU" | "GPU" | "VRAM" | "FPS" | "GB" | "PC") || word != word.to_ascii_uppercase(),
                     "{text}"
                 );
             }
@@ -1795,6 +1951,44 @@ mod tests {
     }
 
     #[test]
+    fn auto_dismissal_hides_only_the_matching_compact_warning() {
+        use crate::overlay::perf::Size::{Full, Simple};
+        let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
+        let ram = Diagnosis::LowMemory { left: 1 << 30, shared: false };
+        let shared = Diagnosis::LowMemory { left: 1 << 30, shared: true };
+        let vram = Diagnosis::VramFull { usage: None, fix: VramFix::TextureDetail };
+        set_mode(Mode::Auto);
+        for kind in KINDS {
+            reset();
+            publish(Some(ram));
+            assert!(!hotkey());
+            assert_eq!(panel_diagnosis(Simple), Some(ram));
+            {
+                let mut state = STATE.lock().unwrap_or_else(|e| e.into_inner());
+                let now = Instant::now();
+                let on = causes(KINDS.map(|k| k == kind));
+                state.alerts.step(now, on, Mode::Auto);
+                assert_eq!(state.alerts.step(now + kind.sustain(), on, Mode::Auto), Some(kind));
+            }
+            assert!(hotkey());
+            for (warning, diagnosis) in [
+                (AlertKind::Memory, ram), (AlertKind::SharedMemory, shared), (AlertKind::Vram, vram),
+            ] {
+                publish(Some(diagnosis));
+                assert_eq!(panel_diagnosis(Simple), (kind != warning).then_some(diagnosis));
+                assert_eq!(panel_diagnosis(Full), Some(diagnosis));
+                assert_eq!(latest(), Some(diagnosis));
+                for mode in [Mode::Always, Mode::Off] {
+                    set_mode(mode);
+                    assert_eq!(panel_diagnosis(Simple), Some(diagnosis));
+                }
+                set_mode(Mode::Auto);
+            }
+        }
+        reset();
+    }
+
+    #[test]
     fn reset_forgets_the_session_but_not_the_settings() {
         let _globals = GLOBALS.lock().unwrap_or_else(|e| e.into_inner());
         set_mode(Mode::Auto);
@@ -1810,7 +2004,7 @@ mod tests {
         assert_eq!(status(), "");
         assert_eq!(mode(), Mode::Auto);
         let state = STATE.lock().unwrap_or_else(|e| e.into_inner());
-        assert!(!state.alerts.dismissed && state.alerts.shown.is_none() && state.drawn.is_none());
+        assert!(state.alerts.dismissed.is_none() && state.alerts.shown.is_none() && state.drawn.is_none());
         assert!(state.alerts.tracks.iter().all(|t| !t.active && t.cause.is_none()));
     }
 }

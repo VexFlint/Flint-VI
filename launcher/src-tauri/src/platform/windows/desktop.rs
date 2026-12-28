@@ -26,17 +26,21 @@ fn window_error_message(error: &str, runtime_available: bool) -> String {
 }
 
 fn show_window_error(error: &str) {
-    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MessageBoxW};
+    startup_message(&window_error_message(error, tauri::webview_version().is_ok()));
+}
+
+pub(crate) fn startup_message(message: &str) {
+    use windows::Win32::UI::WindowsAndMessaging::{MB_ICONERROR, MB_OK, MB_SETFOREGROUND, MB_TOPMOST, MessageBoxW};
     use windows::core::{HSTRING, w};
 
-    let message = window_error_message(error, tauri::webview_version().is_ok());
-    // The webview failed to open, so there is no parent window or web UI to show this error.
+    // Startup can fail before a window or web UI is available.
+    // Without an owner, the box can open behind other windows and look like a silent exit.
     unsafe {
         let _ = MessageBoxW(
             None,
             &HSTRING::from(message),
             w!("Flint Launcher"),
-            MB_OK | MB_ICONERROR,
+            MB_OK | MB_ICONERROR | MB_SETFOREGROUND | MB_TOPMOST,
         );
     }
 }

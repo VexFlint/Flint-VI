@@ -6,10 +6,12 @@ import { el, tx } from '../render'
 import { state } from '../state'
 import { esc } from '../ui'
 import { views } from '../views'
+import { crashReports } from '../reports'
 
 export function renderCrashCard(crash: Crash): string {
-  const code = crash.exitCode == null ? '' : '0x' + crash.exitCode.toString(16).toUpperCase().padStart(8, '0')
-  const details = [code, crash.faultingModule].filter(Boolean).join(' · ')
+  const status = crash.exceptionCode ?? crash.exitCode
+  const code = status == null ? '' : '0x' + status.toString(16).toUpperCase().padStart(8, '0')
+  const details = [code, crash.removalReason, crash.faultingModule].filter(Boolean).join(' · ')
   const title = crash.confidence === 'unknown'
     ? tx('Possible cause · {0}', t(crash.likelyCause))
     : tx(crash.likelyCause)
@@ -20,7 +22,9 @@ export function renderCrashCard(crash: Crash): string {
     </div>
     <ol>${crash.nextSteps.map(step => `<li><bdi>${tx(step)}</bdi></li>`).join('')}</ol>
     <div class="console-actions">
+      ${crash.id === 'mission-call' || crash.id === 'mission-read' ? `<button type="button" class="btn sm" data-tab="Saves">${icons.folder}<span>${tx('Saves')}</span></button>` : ''}
       <button type="button" class="btn sm primary" data-action="copy-diagnostics">${icons.copy}<span>${tx('Copy report')}</span></button>
+      ${state.boot?.reports && crashReports() !== true ? `<button type="button" class="btn sm" data-action="send-report">${tx('Send a report')}</button>` : ''}
       <button type="button" class="btn sm" data-action="report-issue">${tx('Report issue')}</button>
       <button type="button" class="btn sm" id="view-crash-log" data-tab="Logs">${icons.console}<span>${tx('View log')}</span></button>
       ${details ? `<code dir="ltr">${esc(details)}</code>` : ''}

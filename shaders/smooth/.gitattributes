@@ -1,0 +1,2 @@
+# Compiled DXIL. eol=lf from the root file would strip bytes from it.
+*.dxil binary

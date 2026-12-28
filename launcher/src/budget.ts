@@ -5,6 +5,13 @@ import m from './vram-model.json' with { type: 'json' }
 type Segment = { id: string; labelKey: string; gb: number; kind: 'base' | 'feature' | 'experimental' }
 type Reason = { key: string; params: string[] }
 export const presetAdvice = 'DLSS preset {0} is demanding on this GPU. Try preset K.'
+export const int8Advice = 'Ray Reconstruction is heavy on this card. Set DLSS INT8 acceleration to {0} to make it faster.'
+
+// RTX 20 and 30 cards run the standard Ray Reconstruction model slowly.
+export function suggestInt8(launch: LaunchOptions, hw: Hardware | undefined, rayReconstruction: string, linux: boolean) {
+  return !linux && launch.dlssInt8 === 'off' && rayReconstruction === 'on'
+    && (hw?.arch === 'turing' || hw?.arch === 'ampere')
+}
 const trims = [
   ['neural_rendering', 'off'], ['ray_reconstruction', 'off'], ['frame_warp', 'off'],
   ['dlssInt8', 'off'], ['dlssPreset', 'default'], ['texture_detail', '1 level down'],
@@ -34,13 +41,15 @@ export interface ConfigFit {
 function signatureFields(hw: Hardware | undefined, launch: LaunchOptions, v: Values) {
   return {
     console: launch.console, resolution: outputSize(launch.console, launch.resolution, hw, launch.ultrawide),
-    dlssPreset: launch.dlssPreset, dlssInt8: launch.dlssInt8,
+    dlssPreset: launch.dlssPreset, rrPreset: launch.rrPreset, dlssInt8: launch.dlssInt8,
     streamBudget: launch.streamBudget ?? 0, cardBudget: launch.cardBudget ?? 0, keptMipsMb: launch.keptMipsMb ?? 0,
     upscaler: v.upscaler ?? 'default', upscalerMode: v.upscaler_mode ?? 'default', scalingMode: v.scaling_mode ?? 'default',
     rayReconstruction: v.ray_reconstruction ?? 'default', frameGeneration: v.frame_generation ?? 'default',
     frameGenerator: v.frame_generator ?? 'default', textureDetail: v.texture_detail ?? 'default',
     frameWarp: v.frame_warp ?? 'default', neuralRendering: v.neural_rendering ?? 'default',
     neuralRenderingScale: v.neural_rendering_scale ?? 'default',
+    neuralRenderingPasses: v.neural_rendering_passes === '2x' || v.neural_rendering_passes === '3x'
+      ? v.neural_rendering_passes : '1x',
     bvhQuality: v.bvh_quality ?? 'default', vehicleMaxTextureQuality: v.vehicle_max_texture_quality ?? 'default',
     proDetail: launch.console === 'series-x' && v.bvh_quality === 'ultra' && v.vehicle_max_texture_quality === 'ultra',
   }
@@ -76,7 +85,7 @@ function autoStreamMiB(bytes: number, budget: number, nvidiaWine: boolean, x: bo
   return Math.min(Math.floor(available * 16 / divisor) / 16, cap)
 }
 
-function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values, linux: boolean, observedBudget: number): ConfigFit {
+function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values, linux: boolean, observedBudget: number, correction = 0, pressured = false): ConfigFit {
   const arch = hw?.arch ?? 'unknown'
   const total = Math.round((hw?.vramBytes ?? 0) / 2 ** 20)
   const reserve = clamp(Math.floor(total * m.reserve_percent / 100), m.reserve_min, m.reserve_max)
@@ -104,7 +113,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   const delta = out - m.output_pixels / 1e6
   const output = clamp(round(delta * m.output_rate), m.output_min, m.output_max)
   const internal = clamp(round((out * scale * scale - m.internal_pixels / 1e6) * m.internal_rate), m.internal_min, m.internal_max)
-  let base = (x ? m.series_x : m.series_s)[tier] + Math.min(output, 0) + Math.min(internal, 0)
+  let base = (x ? m.series_x : m.series_s)[tier] + Math.min(output, 0) + Math.min(internal, 0) + correction
   if (amd) base += m.amd[tier]
   if (s.textureDetail === '1 level down') base -= m.texture_one[tier]
   if (s.textureDetail === '2 levels down') base -= m.texture_two[tier]
@@ -133,8 +142,11 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
     m.rr[tier] - (s.dlssInt8 !== 'off' ? m.int8_discount : 0) + extra, 'experimental')
   if (nvidia && enabled && s.neuralRendering === 'on' && !linux) {
     const nr = ['25%', '50%', '75%'].includes(s.neuralRenderingScale) ? parseInt(s.neuralRenderingScale) / 100 : 1
+    const work = pixels * nr * nr
+    const passes = (hw?.vramBytes ?? 0) > 8 * 2 ** 30 ? parseInt(s.neuralRenderingPasses) : 1
+    const ping = passes > 1 ? Math.ceil(work * 4 / 2 ** 20) : 0
     add('neural_rendering', 'Neural Rendering',
-      m.neural_base + round(m.neural_rate * (out / (m.output_pixels / 1e6)) * nr * nr), 'experimental')
+      passes * (m.neural_base + round(m.neural_rate * (work / m.output_pixels))) + ping, 'experimental')
   }
   // An imported DLSS preference falls back to FSR without changing the saved signature.
   const fallback = !nvidia && s.frameGenerator === 'dlss'
@@ -148,7 +160,7 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   }
 
   const over = budget > 0 && estimate >= budget + m.over
-  const tight = budget > 0 && estimate + Math.max(Math.floor(budget / m.margin_divisor), m.margin_min) >= budget
+  const tight = budget > 0 && (pressured || estimate + Math.max(Math.floor(budget / m.margin_divisor), m.margin_min) >= budget)
   const flagged_controls: string[] = []
   const reasons: Reason[] = []
   if (tight) {
@@ -173,15 +185,40 @@ function measure(hw: Hardware | undefined, launch: LaunchOptions, values: Values
   }
 }
 
+export function ranShort(o: VramObserved): boolean {
+  return o.maxPressureLevel > 1 || o.overTargetSamples * 100 > o.totalSamples
+}
+
+// How far the last run's median use exceeded the model for that run's own settings, in MiB.
+// Never lower the estimate: a full card or a short run reports less than the game wants.
+function observedCorrection(hw: Hardware | undefined, o: VramObserved | undefined, linux: boolean) {
+  if (!o?.medianUsedMb) return 0
+  const launch = {
+    console: o.console, resolution: o.resolution, dlssPreset: o.dlssPreset, dlssInt8: o.dlssInt8,
+    streamBudget: o.streamBudget, cardBudget: o.cardBudget, keptMipsMb: o.keptMipsMb,
+  } as LaunchOptions
+  const values: Values = {
+    upscaler: o.upscaler, upscaler_mode: o.upscalerMode, scaling_mode: o.scalingMode,
+    ray_reconstruction: o.rayReconstruction, frame_generation: o.frameGeneration, frame_generator: o.frameGenerator,
+    texture_detail: o.textureDetail, frame_warp: o.frameWarp, neural_rendering: o.neuralRendering,
+    neural_rendering_scale: o.neuralRenderingScale, neural_rendering_passes: o.neuralRenderingPasses ?? '1x',
+    bvh_quality: o.bvhQuality, vehicle_max_texture_quality: o.vehicleMaxTextureQuality,
+  }
+  return Math.max(0, o.medianUsedMb - round(measure(hw, launch, values, linux, o.medianBudgetMb).estimated_gb * 1024))
+}
+
 export function evaluateConfigFit(hw: Hardware | undefined, config: Config, settings: Values, last?: VramObserved): ConfigFit {
   const launch = { ...config.launch }
   const values: Values = { ...settings, ...config.linux?.pins }
   const observed = last?.schema === 1 && last.windows >= 3 && last.gpu && last.gpu === hw?.gpu
     && last.driverVersion && last.driverVersion === hw.driverVersion ? last : undefined
-  const measureCurrent = () => measure(hw, launch, values, !!config.linux, observed?.medianBudgetMb ?? 0)
-  const fit = measureCurrent()
-  if (observed && Object.entries(signatureFields(hw, launch, values)).every(([key, value]) =>
-    observed[key as keyof VramObserved] === value)) fit.observed = observed
+  const correction = observedCorrection(hw, observed, !!config.linux)
+  const measureCurrent = (pressured = false) =>
+    measure(hw, launch, values, !!config.linux, observed?.medianBudgetMb ?? 0, correction, pressured)
+  const same = observed && Object.entries(signatureFields(hw, launch, values)).every(([key, value]) =>
+    (key === 'neuralRenderingPasses' ? observed.neuralRenderingPasses ?? '1x' : key === 'rrPreset' ? observed.rrPreset ?? 'auto' : observed[key as keyof VramObserved]) === value)
+  const fit = measureCurrent(same && ranShort(observed))
+  if (same) fit.observed = observed
   let current = fit
   for (const [key, value] of trims) {
     if (current.verdict === 'fits') break

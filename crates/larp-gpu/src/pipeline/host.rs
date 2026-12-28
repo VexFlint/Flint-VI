@@ -8,8 +8,8 @@
 use std::borrow::Cow;
 use std::collections::HashMap;
 use std::ffi::{CStr, CString};
-use std::sync::atomic::{AtomicU8, Ordering::Relaxed};
-use std::sync::{Arc, OnceLock, RwLock};
+use std::sync::atomic::{AtomicBool, AtomicU8, Ordering::Relaxed};
+use std::sync::{Arc, Mutex, OnceLock, RwLock};
 
 use larp_shader::emit::{ROOT_CBV_SPACE, SAMPLER_SPACE, USER_DATA_SPACE};
 use larp_shader::emit::host::PipelineDesc;
@@ -19,7 +19,9 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{Interface, PCSTR};
 
 use super::{Shader, Translated};
-use crate::host::host;
+use super::inline_v2::diagnostics as tracing;
+
+pub(crate) use super::make::{QuadVariant, quad_variant};
 
 #[path = "compiler_guard.rs"]
 pub(crate) mod compiler_guard;
@@ -652,6 +654,10 @@ pub(crate) fn table_srv_range_flags(
 /// What a bind of a stage reads of its program alone, laid out once when
 /// the host pipeline is made (`crate::draw`'s `bind` and `table_lists`).
 pub(crate) struct Plan {
+    /// Immutable for the selected translation, including any lean retry.
+    pub(crate) inline: Option<Box<InlinePlan>>,
+    /// Retain the requirement even if a malformed stage fails to decode.
+    pub(crate) needs_inline_v2: bool,
     /// Derived from the finished stage, shared by pipelines using this
     /// translation. Root parameter numbers vary, title table slots do not.
     promoted_slots: OnceLock<Option<smallvec::SmallVec<[u8; 4]>>>,
@@ -692,7 +698,8 @@ pub(crate) struct TablePlan {
     pub(crate) halves: Vec<u32>,
     pub(crate) half_dwords: Vec<u32>,
     /// The entries whose dword the shader takes as a view's slot alone
-    /// (`slot_views`), as bits (entry k is bit k % 64 of word k / 64);
+    /// (`slot_views`), and those whose reads need the view's end
+    /// ([`ended_entries`]), as bits (entry k is bit k % 64 of word k / 64);
     /// `every_slot`: every entry of the table. At the others a buffer
     /// view's bytes may be named by their place.
     pub(crate) slot_bits: Vec<u64>,
@@ -704,8 +711,131 @@ pub(crate) struct TablePlan {
     pub(crate) constant_reads: Vec<(u32, u32, u32)>,
 }
 
+pub(crate) struct InlinePlan {
+    pub(crate) v2: bool,
+    pub(crate) views: Box<[InlineView]>,
+    pub(crate) reads: Box<[ViewUse]>,
+    pub(crate) tables: u8,
+}
+
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct InlineView {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    pub(crate) index: u8,
+    pub(crate) shape: u8,
+    pub(crate) kind: larp_shader::ResourceType,
+    pub(crate) fed: bool,
+}
+
+impl InlinePlan {
+    pub(super) fn decode(s: &larp_shader::emit::HostShader) -> Option<Self> {
+        use super::inline_cs::{BASE, FED, UAV, tagged, valid_shape};
+        use larp_shader::{HwStage, ResourceType, RootType};
+        use super::inline_v2;
+        let v2 = s.user_data.iter().any(|u| inline_v2::tagged(u.root));
+        if v2 {
+            if !matches!(s.stage, HwStage::Cs | HwStage::Vs | HwStage::Ps | HwStage::Ms)
+                || s.half_accesses != 0 || s.user_data.iter().any(|u| tagged(u.root))
+                || s.promoted_bundle as usize > s.promoted_table_srvs.len()
+                || s.stage != HwStage::Cs && (!s.promoted_table_uavs.is_empty() || !s.root_uavs.is_empty())
+            { return None }
+        } else if s.stage != HwStage::Cs || !s.packed_shifts || !s.user_data.iter().any(|u| tagged(u.root))
+            || s.root_srvs.contains(&larp_shader::emit::SLOT_TABLES)
+            || !s.promoted_table_srvs.is_empty() || !s.promoted_table_uavs.is_empty()
+        { return None }
+        if s.user_data.is_empty()
+            || s.user_data.iter().any(|u| u.index >= 64) || s.root_dwords() > 64
+            || !s.root_indexed_views.is_empty() || !s.half_views.is_empty()
+        {
+            return None;
+        }
+        let mut views = Vec::<InlineView>::new();
+        let mut indices = 0u64;
+        let mut tables = 0;
+        for u in &s.user_data {
+            if indices & (1 << u.index) != 0 { return None }
+            indices |= 1 << u.index;
+            if !tagged(u.root) && !inline_v2::tagged(u.root) { continue }
+            let RootType::Other(tag) = u.root else { return None };
+            let (class, shape) = (tag & !255, tag as u8);
+            if !(valid_shape(class, shape) || inline_v2::valid_shape(class, shape))
+                || class == inline_v2::UAV && (s.stage != HwStage::Cs || !s.promoted_table_uavs.is_empty())
+                || v2 && s.promoted_table_srvs.iter().chain(&s.promoted_table_uavs)
+                    .any(|&(_, slot, entry, _)| slot == u.slot && entry == u.dword / 8)
+                || !u.dword.is_multiple_of(8) || views.len() >= VIEW_INPUTS
+                || views.iter().any(|v| v.slot == u.slot && v.entry == u.dword / 8)
+            {
+                return None;
+            }
+            tables += u8::from(!views.iter().any(|v| v.slot == u.slot));
+            views.push(InlineView {
+                slot: u.slot, entry: u.dword / 8, index: u.index as u8, shape,
+                kind: match class {
+                    BASE | FED | inline_v2::SRV => ResourceType::Srv,
+                    UAV | inline_v2::UAV => ResourceType::Uav,
+                    _ => return None,
+                },
+                fed: class == FED,
+            });
+        }
+        // Ordinals are allocated in the planner's SRV then UAV order.
+        views.sort_unstable_by_key(|v| (v.kind == ResourceType::Uav, v.index));
+        let reads = views.iter().take_while(|v| v.kind == ResourceType::Srv)
+            .enumerate().map(|(i, v)| ViewUse { slot: v.slot, entry: v.entry, input: i as u8 }).collect();
+        if v2 {
+            let first = s.user_data.iter().filter(|u| !inline_v2::tagged(u.root)).map(|u| u.index).max()? + 1;
+            if views.iter().enumerate().any(|(i,v)| u32::from(v.index) != first + i as u32) { return None }
+        }
+        Some(Self { v2, views: views.into_boxed_slice(), reads, tables })
+    }
+}
+
+/// Whether the records of [`ended_entries`] get views with an end: on unless
+/// `LARP_HIT_RECORD_ENDS=0` (or another off word).
+///
+/// Adapted from LarpCity `#1150` (`gamingwithhomie`, idea: `ZakME (clubsandwich)`,
+/// `GPL-3.0-or-later`).
+fn parse_hit_record_ends(raw: Option<&std::ffi::OsStr>) -> bool {
+    const WORDS: &[&str] = &["0", "off", "false", "no", "1", "on", "true", "yes"];
+    !matches!(
+        larp_core::switch::word_in("LARP_HIT_RECORD_ENDS", raw, WORDS),
+        Some("0" | "off" | "false" | "no")
+    )
+}
+
+fn hit_record_ends() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| parse_hit_record_ends(std::env::var_os("LARP_HIT_RECORD_ENDS").as_deref()))
+}
+
+/// The table entries (root parameter, entry) whose reads may pass the end of the title's view
+/// and rely on the zeros the console gives there. A buffer view named by its bytes' place has no
+/// end (`larp_shader::emit::BYTES_IN_HEAP`): such a read would return whatever memory follows.
+///
+/// They are the 64-byte records of the programs that look up what a ray hit: an object drawn in
+/// a batch reads its paint there by its number in the batch, and where the batch has no paint of
+/// its own the title binds one record, so that every object but the first reads past it. The
+/// programs are known by the two lists of the scene's records that only they read, of 68 and of
+/// 116 bytes each.
+fn ended_entries(table_used: &[larp_shader::UsedResource]) -> Vec<(u8, u32)> {
+    let records = |stride| {
+        table_used
+            .iter()
+            .filter(move |u| u.kind == larp_shader::ResourceType::Srv && u.stride == stride)
+    };
+    if records(68).next().is_none() || records(116).next().is_none() {
+        return Vec::new();
+    }
+    records(64).map(|u| (u.slot, u.table_offset_dwords / 8)).collect()
+}
+
 impl Plan {
     pub(super) fn of(t: &Translated) -> Plan {
+        Self::of_with(t, hit_record_ends())
+    }
+
+    fn of_with(t: &Translated, end_hit_records: bool) -> Plan {
         use larp_shader::RootType;
         use larp_shader::emit::{SLOT_MEMORY, SLOT_TABLES, USER_VIEW_BIAS, sites};
         let host = &t.host;
@@ -722,6 +852,7 @@ impl Plan {
                 .map(|u| (u.slot, u.dword));
         }
         let table_used: Vec<_> = t.used.iter().filter(|u| u.root == RootType::Table).copied().collect();
+        let ended = if end_hit_records { ended_entries(&table_used) } else { Vec::new() };
         let mut slots: Vec<u8> = host
             .user_data
             .iter()
@@ -731,6 +862,14 @@ impl Plan {
             .collect();
         slots.sort_unstable();
         slots.dedup();
+        let needs_inline_v2 = host.user_data.iter().any(|u| super::inline_v2::tagged(u.root));
+        let inline = if needs_inline_v2 || host.stage == larp_shader::HwStage::Cs && super::inline_cs::opted_in() {
+            InlinePlan::decode(host).map(Box::new)
+        } else {
+            None
+        };
+        // Keep the original tables for pass recording and diagnostics.
+        // Only the selected shader's SLOT_TABLES root enables list building.
         let tables = slots
             .into_iter()
             .map(|slot| {
@@ -761,7 +900,13 @@ impl Plan {
                     half_dwords,
                     slot_bits: {
                         let mut bits = Vec::new();
-                        for v in host.slot_views.iter().filter(|v| v.0 == slot && v.1 != larp_shader::emit::EVERY_ENTRY) {
+                        for v in host
+                            .slot_views
+                            .iter()
+                            .filter(|v| v.1 != larp_shader::emit::EVERY_ENTRY)
+                            .chain(&ended)
+                            .filter(|v| v.0 == slot)
+                        {
                             let at = v.1 as usize / 64;
                             if bits.len() <= at {
                                 bits.resize(at + 1, 0u64);
@@ -782,6 +927,8 @@ impl Plan {
             })
             .collect();
         Plan {
+            inline,
+            needs_inline_v2,
             promoted_slots: OnceLock::new(),
             lists: host.root_srvs.contains(&SLOT_TABLES),
             memory: host.root_srvs.contains(&SLOT_MEMORY),
@@ -896,6 +1043,145 @@ impl BindTrace {
     }
 }
 
+/// Serializes the first `SetPipelineState` of each host PSO across threads
+/// (#2624, #911).
+///
+/// With deferred lists several translation threads can bind the same new PSO
+/// at the same moment. On NVIDIA drivers (seen on 621.24 and 621.47, RTX 3080
+/// to RTX 5050) two such first binds have faulted together on one driver
+/// object: `nvwgf2umx.dll` reads `0x444` from a null pointer, or the driver
+/// fast-fails (0xC0000409) a moment later. D3D12 allows the overlap; the
+/// driver presumably finishes per-PSO work on its first bind and does not
+/// guard that against a second thread. One thread now binds first while the
+/// others for that PSO wait; every later bind skips the lock after a single
+/// acquire load. The locks are striped by PSO address so first
+/// binds of different PSOs mostly still run in parallel.
+///
+/// On NVIDIA first binds of PSOs with a shader in common take turns too. The
+/// fault at `0x444` kept coming with a lock per PSO (RTX 5060 and 5060 Ti with
+/// DLSS frame generation, driver 621.47): such PSOs can share the driver's
+/// object, which a lock by PSO address cannot see. That is the suspected
+/// cause, the fault has not been reproduced here. One turn for all of them
+/// cost a hitch of 100 ms where many new PSOs came at once.
+/// `LARP_PSO_FIRST_BIND_LOCK=0` turns this off, `pso` locks each PSO alone,
+/// `all` takes one turn for all.
+#[derive(Default)]
+pub(crate) struct FirstBind(AtomicBool);
+
+/// Lock stripes for [`FirstBind`]: a power of two.
+const FIRST_BIND_STRIPES: usize = 256;
+
+static FIRST_BIND_LOCKS: [Mutex<()>; FIRST_BIND_STRIPES] =
+    [const { Mutex::new(()) }; FIRST_BIND_STRIPES];
+
+/// Which first binds wait for each other.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum FirstBindLock {
+    Off,
+    /// Those of one PSO.
+    PerPso,
+    /// Those of PSOs with a shader in common.
+    Shaders,
+    /// All of them.
+    OneTurn,
+}
+
+impl FirstBindLock {
+    /// The stripes to take, in the one order every thread takes them in.
+    /// `shaders` is the pipeline's name, `[vertex <hash>, pixel <hash>]`.
+    fn stripes(self, key: usize, shaders: &str) -> Vec<usize> {
+        match self {
+            Self::Off => Vec::new(),
+            Self::PerPso => vec![first_bind_stripe(key)],
+            Self::OneTurn => vec![0],
+            Self::Shaders => {
+                let mut stripes: Vec<usize> = shaders
+                    .split(|c: char| !c.is_ascii_hexdigit())
+                    .filter(|hash| hash.len() == 16)
+                    .filter_map(|hash| u64::from_str_radix(hash, 16).ok())
+                    .map(|hash| first_bind_stripe(hash as usize))
+                    .collect();
+                if stripes.is_empty() {
+                    stripes.push(first_bind_stripe(key));
+                }
+                stripes.sort_unstable();
+                stripes.dedup();
+                stripes
+            }
+        }
+    }
+}
+
+fn first_bind_lock() -> FirstBindLock {
+    static LOCK: OnceLock<FirstBindLock> = OnceLock::new();
+    *LOCK.get_or_init(|| {
+        parse_first_bind_lock(std::env::var("LARP_PSO_FIRST_BIND_LOCK").ok().as_deref(), crate::vendor::nvidia())
+    })
+}
+
+/// Off with `0`, `off`, `false` or `no`, else as `pso` or `all` ask, and by
+/// shared shaders on NVIDIA alone.
+fn parse_first_bind_lock(raw: Option<&str>, nvidia: bool) -> FirstBindLock {
+    let raw = raw.map_or("", str::trim);
+    if ["0", "off", "false", "no"].iter().any(|off| raw.eq_ignore_ascii_case(off)) {
+        FirstBindLock::Off
+    } else if raw.eq_ignore_ascii_case("all") {
+        FirstBindLock::OneTurn
+    } else if nvidia && !raw.eq_ignore_ascii_case("pso") {
+        FirstBindLock::Shaders
+    } else {
+        FirstBindLock::PerPso
+    }
+}
+
+/// The stripe for the object at `key`: its low bits are alignment, so mix
+/// the address before taking the stripe.
+fn first_bind_stripe(key: usize) -> usize {
+    let mixed = (key as u64 >> 4).wrapping_mul(0x9E37_79B9_7F4A_7C15);
+    (mixed >> 56) as usize & (FIRST_BIND_STRIPES - 1)
+}
+
+impl FirstBind {
+    /// Runs `bind` for the object at `key`, made of `shaders`: under its
+    /// stripes' locks until a first bind of it has returned, then without any.
+    pub(crate) fn run<R>(&self, key: usize, shaders: &str, bind: impl FnOnce() -> R) -> R {
+        self.run_with(first_bind_lock, key, shaders, bind)
+    }
+
+    /// [`FirstBind::run`], with the lock that `lock` names, which is asked
+    /// only while no first bind has returned.
+    #[inline]
+    fn run_with<R>(
+        &self, lock: impl FnOnce() -> FirstBindLock, key: usize, shaders: &str, bind: impl FnOnce() -> R,
+    ) -> R {
+        // Acquire: whatever the finished first bind did happens before ours.
+        if self.0.load(std::sync::atomic::Ordering::Acquire) {
+            return bind();
+        }
+        match lock() {
+            FirstBindLock::Off => bind(),
+            lock => self.run_locked(&lock.stripes(key, shaders), bind),
+        }
+    }
+
+    #[cold]
+    #[inline(never)]
+    fn run_locked<R>(&self, stripes: &[usize], bind: impl FnOnce() -> R) -> R {
+        // `SetPipelineState` returns nothing and does not call back into the
+        // layer, so a poisoned stripe guards nothing broken.
+        let _held: Vec<_> =
+            stripes.iter().map(|&s| FIRST_BIND_LOCKS[s].lock().unwrap_or_else(|e| e.into_inner())).collect();
+        let result = bind();
+        self.0.store(true, std::sync::atomic::Ordering::Release);
+        result
+    }
+
+    #[cfg(test)]
+    fn done(&self) -> bool {
+        self.0.load(std::sync::atomic::Ordering::Acquire)
+    }
+}
+
 /// Device objects and binding locations produced by the root/PSO builder.
 pub(crate) struct BuiltPipeline {
     pub(crate) bind_trace: Option<Box<BindTrace>>,
@@ -944,8 +1230,201 @@ pub(crate) struct BuiltPipeline {
 /// data volatility depending on the other stage.
 pub(crate) struct HostPipeline {
     built: BuiltPipeline,
+    /// Record-time decisions for the final selection of stages and translations.
+    pub(crate) indirect: crate::indirect::PipelineFlags,
+    pub(crate) bindings: BindingPlan,
+    /// The raw reflection form of one of Beer RR's five programs.
+    pub(crate) raw: Option<Box<super::rr_raw::RawSibling>>,
+    /// Whether any thread has finished binding the stock PSO yet ([`FirstBind`]).
+    pub(crate) first_bind: FirstBind,
     pub(crate) static_data_params: u64,
     pub(crate) rtas_params: u64,
+    /// Parallel to built.stages, empty unless sharing or content replay needs it.
+    pub(crate) view_uses: Box<[StageViews]>,
+    pub(crate) share_inputs: bool,
+}
+
+// 2026-12-26: prepare binding decisions with the final pipeline, following
+// CoinTosser and contributors' Hustler (GPL-3.0-or-later), via Darner.
+// https://git.gtahub.st/skodar/CoinTosser/src/commit/9defafee4e0b46765a5570410f801e10ba3e9fa3/crates/hustler-pc/src/render/plan.rs
+/// Only the shape of a bind. Heap availability, epochs and cache hits stay live.
+#[derive(Default)]
+pub(crate) struct BindingPlan {
+    pub(crate) view_heap: bool,
+    pub(crate) epochs: bool,
+    pub(crate) root_srvs: bool,
+    // Compute, or vertex/mesh and an optional pixel stage (including a quad variant).
+    stages: [StageBindings; 2],
+}
+
+#[derive(Clone, Copy, Default)]
+pub(crate) struct StageBindings {
+    pub(crate) views: bool,
+    /// Only promoted UAVs affect this decision.
+    pub(crate) read_only: bool,
+    pub(crate) fits_cache: bool,
+}
+
+impl StageBindings {
+    fn new(stage: &Stage) -> Self {
+        let read_only = stage.promoted_table_uavs.is_empty() && stage.promoted_uav_bundle.is_none();
+        let views = stage.plan.inline.as_ref().is_some_and(|p| p.v2)
+            || !stage.promoted_table_srvs.is_empty() || stage.promoted_bundle.is_some() || !read_only;
+        let args = stage.promoted_srvs.len() + stage.promoted_table_srvs.len()
+            + usize::from(stage.promoted_bundle.is_some()) + stage.promoted_cbvs.len();
+        Self { views, read_only, fits_cache: (1..=crate::draw::PROMOTED_STAGE_MAX_ARGS).contains(&args) }
+    }
+}
+
+impl BindingPlan {
+    fn new(stages: &[Stage]) -> Self {
+        let mut plan = Self::default();
+        for (i, stage) in stages.iter().enumerate() {
+            let binding = StageBindings::new(stage);
+            // Both inline versions request heap setup. Only v2 itself adds promoted views.
+            plan.view_heap |= stage.plan.lists || stage.plan.inline.is_some() || binding.views;
+            plan.root_srvs |= !stage.promoted_srvs.is_empty();
+            plan.epochs |= !stage.promoted_cbvs.is_empty();
+            if let Some(slot) = plan.stages.get_mut(i) {
+                *slot = binding;
+            }
+        }
+        plan.epochs |= plan.view_heap || plan.root_srvs;
+        plan
+    }
+
+    #[inline]
+    pub(crate) fn stage(&self, index: usize, stage: &Stage) -> StageBindings {
+        // If the builder grows another stage, keep binding it directly.
+        self.stages.get(index).copied().unwrap_or_else(|| StageBindings::new(stage))
+    }
+}
+
+/// Index into the finished stage's consumer arrays. They already carry
+/// the exact parameter, shape, shift and byte bound. Keep that single
+/// source of truth instead of encoding a second set of binding rules.
+#[derive(Clone, Copy)]
+pub(crate) enum ViewGroup {
+    RootSrv,
+    TableSrv,
+    BundleSrv,
+    Cbv,
+    Inline,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct ViewUse {
+    pub(crate) slot: u8,
+    pub(crate) entry: u32,
+    /// Pipeline-wide ordinal for the *input record*, never a host view.
+    pub(crate) input: u8,
+}
+
+#[derive(Default)]
+pub(crate) struct StageViews {
+    uses: Box<[ViewUse]>,
+    /// Static list entries that also feed a promotion in this pipeline.
+    pub(crate) list_sources: Box<[ViewUse]>,
+    ends: [usize; 5],
+    content: bool,
+}
+
+impl StageViews {
+    /// Every promoted record, in consumer order. No inline or writable views.
+    pub(crate) fn content(&self) -> Option<&[ViewUse]> {
+        self.content.then_some(&self.uses)
+    }
+
+    pub(crate) fn group(&self, group: ViewGroup) -> &[ViewUse] {
+        let i = group as usize;
+        let start = if i == 0 { 0 } else { self.ends[i - 1] };
+        &self.uses[start..self.ends[i]]
+    }
+}
+
+pub(crate) const VIEW_INPUTS: usize = 32;
+
+/// Only trust the final root layout. Another stage can make this stage's
+/// buffer and table data volatile even when this shader itself never writes.
+fn content_read_only(stage: &Stage, static_data: u64) -> bool {
+    let t = stage.translated();
+    let stable = |param| 1u64.checked_shl(param).is_some_and(|bit| static_data & bit != 0);
+    !t.stores && !t.stores_by_address && !t.stores_images && !t.replaced
+        && !t.used.iter().any(|r| r.kind == larp_shader::ResourceType::Uav)
+        && stage.root_uavs.is_empty() && stage.promoted_table_uavs.is_empty()
+        && stage.promoted_uav_bundle.is_none() && stage.plan.inline.is_none()
+        && stage.promoted_srvs.iter().all(|v| stable(v.4))
+        && stage.promoted_table_srvs.iter().all(|v| stable(v.4))
+        && stage.promoted_cbvs.iter().all(|v| stable(v.2))
+        && stage.promoted_bundle.as_ref().is_none_or(|b| {
+            stable(b.param) && !b.entries.is_empty() && b.entries.len() <= crate::draw::BUNDLE_RECORDS
+                && usize::from(b.count) <= crate::draw::BUNDLE_RECORDS
+        })
+}
+
+/// Called once after all fallback and root-budget retries. Each range is
+/// in exact consumer order. No new plan map or sorting on recording threads.
+fn derive_view_uses(stages: &[Stage], unified: bool, content_static: Option<u64>) -> (Box<[StageViews]>, bool) {
+    if !unified && content_static.is_none() {
+        return (Box::default(), false);
+    }
+    let mut sources = smallvec::SmallVec::<[(u8, u32); 16]>::new();
+    let mut shared = false;
+    let mut plans = Vec::new();
+    for stage in stages {
+        let t = stage.translated();
+        if t.replaced || stage.plan.memory || stage.plan.structures || stage.heap_structures
+            || stage.plan.tables.iter().any(|p| p.every_slot || !p.indexed.is_empty() || !p.halves.is_empty())
+        {
+            plans.push(StageViews::default());
+            continue;
+        }
+        let mut uses = Vec::new();
+        let mut ends = [0; 5];
+        let mut input = |slot, entry| {
+            let key = (slot, entry);
+            let ordinal = if let Some(i) = sources.iter().position(|&other| other == key) {
+                shared = true;
+                i
+            } else {
+                shared |= stages.iter().any(|s| s.plan.lists && s.plan.tables.iter().any(|p| p.slot == slot));
+                sources.push(key);
+                sources.len() - 1
+            };
+            ViewUse { slot, entry, input: ordinal.min(VIEW_INPUTS) as u8 }
+        };
+        uses.extend(stage.promoted_srvs.iter().map(|&(_, slot, entry, ..)| input(slot, entry)));
+        ends[0] = uses.len();
+        uses.extend(stage.promoted_table_srvs.iter().map(|&(_, slot, entry, ..)| input(slot, entry)));
+        ends[1] = uses.len();
+        if let Some(bundle) = &stage.promoted_bundle {
+            uses.extend(bundle.entries.iter().map(|&(_, _, slot, entry, _)| input(slot, entry)));
+        }
+        ends[2] = uses.len();
+        uses.extend(stage.promoted_cbvs.iter().map(|&(slot, entry, _)| input(slot, entry)));
+        ends[3] = uses.len();
+        if let Some(plan) = stage.plan.inline.as_ref().filter(|p| p.v2) {
+            uses.extend(plan.reads.iter().map(|v| input(v.slot, v.entry)));
+        }
+        ends[4] = uses.len();
+        let content = !uses.is_empty() && uses.len() <= VIEW_INPUTS
+            && content_static.is_some_and(|mask| content_read_only(stage, mask));
+        plans.push(StageViews { uses: uses.into_boxed_slice(), ends, content, ..Default::default() });
+    }
+    let share_inputs = unified && shared;
+    if sources.len() > VIEW_INPUTS || (!share_inputs && !plans.iter().any(|p| p.content)) {
+        return (Box::default(), false);
+    }
+    for (stage, views) in stages.iter().zip(&mut plans) {
+        if share_inputs && stage.plan.lists {
+            views.list_sources = sources.iter().enumerate().filter_map(|(input, &(slot, entry))| {
+                let table = stage.plan.tables.iter().find(|p| p.slot == slot)?;
+                (entry < 64 && !table.every_slot && table.indexed.is_empty() && table.halves.is_empty())
+                    .then_some(ViewUse { slot, entry, input: input as u8 })
+            }).collect();
+        }
+    }
+    (plans.into_boxed_slice(), share_inputs)
 }
 
 impl std::ops::Deref for HostPipeline {
@@ -1048,6 +1527,68 @@ fn sun_tile_lean_compute_guard(shaders: &[Arc<Shader>]) -> bool {
     matches!(shaders, [cs] if cs.stage == "compute" && SUN_TILE_HASHES.contains(&cs.hash.as_str()))
 }
 
+/// Shader hashes from `LARP_LEAN_SHADERS` (skuza-oss/vodka#2171): a pipeline with any of
+/// them runs every stage unpromoted and unreplaced, like the sun-tile guard,
+/// on any GPU. The unpromoted translation is made on first use, so
+/// narrowing down a promoted-binding artifact needs no Prepare Shaders run,
+/// unlike `LARP_PROMOTE_BINDINGS=0`.
+fn lean_shader_list() -> &'static [String] {
+    static LIST: std::sync::OnceLock<Vec<String>> = std::sync::OnceLock::new();
+    LIST.get_or_init(|| {
+        let list = parse_lean_shaders(std::env::var("LARP_LEAN_SHADERS").ok().as_deref());
+        if !list.is_empty() {
+            tracing::info!(?list, "LARP_LEAN_SHADERS: these shaders run with unpromoted bindings");
+        }
+        list
+    })
+}
+
+/// The 16-digit hex hashes in `value`, separated by commas, semicolons or
+/// whitespace. A `0x` prefix and case are ignored; anything else is skipped
+/// with a warning.
+fn parse_lean_shaders(value: Option<&str>) -> Vec<String> {
+    let mut list = Vec::new();
+    for item in value.unwrap_or("").split(|c: char| c == ',' || c == ';' || c.is_whitespace()) {
+        if item.is_empty() {
+            continue;
+        }
+        let hash = item.strip_prefix("0x").or_else(|| item.strip_prefix("0X")).unwrap_or(item).to_ascii_lowercase();
+        if hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            if !list.contains(&hash) {
+                list.push(hash);
+            }
+        } else {
+            tracing::warn!(item, "LARP_LEAN_SHADERS: skipped, not a 16-digit shader hash");
+        }
+    }
+    list
+}
+
+/// Whether a pipeline with these shaders has a listed one (`lean_shader_list`).
+fn listed_lean(shaders: &[Arc<Shader>], list: &[String]) -> bool {
+    !list.is_empty() && shaders.iter().any(|s| list.iter().any(|h| *h == s.hash))
+}
+
+/// Why a new host pipeline runs its unpromoted translation, if it does.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Lean {
+    /// The sun-tile guard (`sun_tile_lean_compute_guard`).
+    SunTile,
+    /// A shader listed in `LARP_LEAN_SHADERS`.
+    Listed,
+}
+
+/// What [`HostPipeline::new`] builds with: the sun-tile guard first, then the list.
+fn lean_for(shaders: &[Arc<Shader>], list: &[String]) -> Option<Lean> {
+    if sun_tile_lean_compute_guard(shaders) {
+        Some(Lean::SunTile)
+    } else if listed_lean(shaders, list) {
+        Some(Lean::Listed)
+    } else {
+        None
+    }
+}
+
 /// #2810: enumerate complete stage translations in a fixed order. Each
 /// retry rebuilds the root layout and PSO from the original shader pair.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
@@ -1092,14 +1633,37 @@ impl LeanStages {
     }
 }
 
+// The pinned builder knows about the original promotion vectors. When the
+// last of those moved into b0, let its normal invalid-layout handling consume
+// exactly one retry. Scope this to the calling worker and restore on unwind.
+thread_local! {
+    static INLINE_RETRY: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+
+fn with_inline_retry<T>(f: impl FnOnce() -> T) -> T {
+    struct Restore(bool);
+    impl Drop for Restore {
+        fn drop(&mut self) {
+            INLINE_RETRY.set(self.0);
+        }
+    }
+    let _restore = Restore(INLINE_RETRY.replace(true));
+    f()
+}
+
 /// Retry only an invalid layout that still has promotions to remove.
 /// A lean build cannot take this path again.
 fn retry_lean(can_reduce: bool, error: &windows::core::Error) -> bool {
-    can_reduce && error.code() == windows::Win32::Foundation::E_INVALIDARG
+    !super::inline_v2::trying_pair() && error.code() == windows::Win32::Foundation::E_INVALIDARG
+        && (can_reduce || INLINE_RETRY.replace(false))
 }
 
 /// Logs a pipeline that gets no host pipeline, once per reason.
 fn refuse(reason: &'static str, shaders: &[Arc<Shader>]) -> Option<BuiltPipeline> {
+    if super::inline_v2::trying_pair() {
+        tracing::debug!(?shaders, reason, "inline v2 candidate refused");
+        return None;
+    }
     static SEEN: std::sync::Mutex<Vec<&str>> = std::sync::Mutex::new(Vec::new());
     let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
     if !seen.contains(&reason) {
@@ -1114,15 +1678,42 @@ impl HostPipeline {
     /// state `g`, or for one compute shader. With `quad`, the quad mask
     /// variant of the graphics one (`super::quad_pipeline`).
     pub(crate) fn new(shaders: &[Arc<Shader>], g: Option<&GraphicsState>, quad: bool) -> Option<HostPipeline> {
-        let guarded = sun_tile_lean_compute_guard(shaders);
-        if guarded {
+        let reason = lean_for(shaders, lean_shader_list());
+        if reason == Some(Lean::SunTile) {
             static LOGGED: std::sync::Once = std::sync::Once::new();
             LOGGED.call_once(|| {
                 tracing::info!(?shaders, "sun-tile guard active: using unpromoted bindings");
             });
         }
+        if reason == Some(Lean::Listed) {
+            // Once per listed shader: a shared vertex shader can be in thousands of pipelines.
+            static SEEN: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+            let mut seen = SEEN.lock().unwrap_or_else(|e| e.into_inner());
+            for s in shaders.iter().filter(|s| lean_shader_list().contains(&s.hash)) {
+                if !seen.contains(&s.hash) {
+                    seen.push(s.hash.clone());
+                    tracing::info!(?shaders, "LARP_LEAN_SHADERS: first pipeline with {} uses unpromoted bindings", s.hash);
+                }
+            }
+        }
+        // Either reason keeps the whole pipeline on unpromoted, uninlined stages.
+        let guarded = reason.is_some();
         let lean = if guarded { LeanStages::All } else { LeanStages::None };
-        let built = BuiltPipeline::build(shaders, g, quad, false, lean)?;
+        let build = || BuiltPipeline::build(shaders, g, quad, false, lean);
+        let inline_only = !guarded && matches!(shaders, [cs] if cs.stage == "compute"
+            && (super::inline_cs::enabled() || super::inline_v2::compute())
+            && cs.translated().is_some_and(|t| !t.host.has_promotions() && t.plan().inline.is_some()));
+        let candidate = if !guarded && !quad && super::inline_v2::graphics()
+            && g.is_some_and(|g| g.topology.0 != RECTANGLES)
+        {
+            super::inline_v2::try_pair(shaders, |selected| BuiltPipeline::build(selected, g, false, false, lean))
+        } else { None };
+        let built = match candidate {
+            Some(p) => p,
+            None if super::inline_v2::graphics() && blobs::passed_over() => return None,
+            None if inline_only => with_inline_retry(build)?,
+            None => build()?,
+        };
         // Derive bind-only metadata after all root-budget and fallback retries.
         for stage in &built.stages {
             stage.plan.promoted_slots.get_or_init(|| {
@@ -1135,7 +1726,55 @@ impl HostPipeline {
             });
         }
         let (static_data_params, rtas_params) = derive_static_param_masks(&built.stages);
-        Some(HostPipeline { built, static_data_params, rtas_params })
+        let (view_uses, share_inputs) = derive_view_uses(
+            &built.stages, crate::draw::bind_unified(),
+            crate::draw::promoted_content_replay_enabled().then_some(static_data_params),
+        );
+        let bindings = BindingPlan::new(&built.stages);
+        let indirect = crate::indirect::PipelineFlags::new(&built.stages);
+        let raw = match &built.stages[..] {
+            [stage] if built.compute => super::rr_raw::RawSibling::of(stage, &built.root),
+            _ => None,
+        };
+        Some(HostPipeline {
+            built, indirect, bindings, raw, first_bind: FirstBind::default(), static_data_params, rtas_params, view_uses, share_inputs,
+        })
+    }
+}
+
+impl HostPipeline {
+    /// Select the first-bind guard together with its pipeline. A missing or
+    /// refused raw variant falls back to both stock values.
+    #[inline]
+    pub(crate) fn bound_pso(&self, token: crate::rrraw::state::Token) -> (&ID3D12PipelineState, &FirstBind) {
+        self.raw.as_ref().and_then(|raw| raw.bound(token)).unwrap_or((&self.pso, &self.first_bind))
+    }
+
+    pub(crate) fn raw_program(&self) -> Option<u64> {
+        self.raw_programs().next()
+    }
+
+    pub(crate) fn raw_programs(&self) -> impl Iterator<Item = u64> + Clone + '_ {
+        self.stages.iter().filter_map(super::rr_raw::program_of)
+    }
+
+    pub(crate) fn raw_executed(
+        &self,
+        list: &crate::host::HostList,
+        program: u64,
+        token: crate::rrraw::state::Token,
+        boot: Option<crate::rrraw::state::BootFrame>,
+        pso: usize,
+    ) {
+        use crate::rrraw::state::{BootNote, Taint, boot_note, note_bound, taint};
+        let sibling = self.raw.as_ref().and_then(|raw| raw.bound(token))
+            .is_some_and(|(raw, _)| raw.as_raw() as usize == pso);
+        match boot {
+            Some(frame) => boot_note(list, frame, BootNote::Dispatch { program, sibling }),
+            None if sibling => note_bound(program, token),
+            None if token.raw => taint(Taint::Refused(crate::rrraw::SIBLING_ABSENT)),
+            None => {}
+        }
     }
 }
 
@@ -1144,6 +1783,7 @@ use super::{blobs, quad_mask_stage, samplers};
 mod builder {
 use super::*;
 use super::BuiltPipeline as HostPipeline;
+use super::tracing::{self, pipeline_host as host};
 
 impl HostPipeline {
     /// With `fallback`, replaced stages run their translation instead; with
@@ -1665,8 +2305,9 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
-            places.extend(super::samplers::places(&host.device, &t.static_samplers));
-            for (n, s) in t.static_samplers.iter().enumerate() {
+            let own_samplers = super::samplers::asked(&t.static_samplers);
+            places.extend(super::samplers::places(&host.device, &own_samplers));
+            for (n, s) in own_samplers.iter().enumerate() {
                 samplers.push(D3D12_STATIC_SAMPLER_DESC {
                     Filter: D3D12_FILTER(s.filter as i32),
                     AddressU: D3D12_TEXTURE_ADDRESS_MODE(s.address[0] as i32),
@@ -2527,7 +3168,7 @@ fn root_signature(
 }
 
 #[cfg(test)]
-mod tests {
+pub(super) mod tests {
     use super::*;
 
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
@@ -2544,7 +3185,18 @@ mod tests {
         })
     }
 
-    fn binding_stage(stores: bool) -> Stage {
+    impl Stage {
+        pub(crate) fn test_stage(kind: &'static str, hash: &str, threads: Option<[u32; 3]>) -> Self {
+            let mut stage = binding_stage(false);
+            let shader = Arc::get_mut(&mut stage.shader).unwrap();
+            shader.stage = kind;
+            shader.hash = hash.to_owned();
+            shader.translated.get_mut().unwrap().as_mut().unwrap().threads = threads;
+            stage
+        }
+    }
+
+    pub(in crate::pipeline) fn binding_stage(stores: bool) -> Stage {
         use larp_shader::emit::{SLOT_MEMORY, SLOT_SHIFTS, SLOT_STRIDES, SLOT_TABLES, sites::SLOT_RTAS};
         let shader = guard_shader("pixel", "0000000000000000");
         let translated = Translated {
@@ -2609,6 +3261,160 @@ mod tests {
     }
 
     #[test]
+    fn binding_plan_tracks_final_stages_and_promotion_limits() {
+        let mut s = binding_stage(false);
+        let plan = BindingPlan::new(std::slice::from_ref(&s));
+        let first = plan.stage(0, &s);
+        assert!(plan.epochs && plan.view_heap && plan.root_srvs);
+        assert!(first.views && !first.read_only && first.fits_cache);
+
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        s.promoted_table_srvs.clear();
+        s.promoted_bundle = None;
+        s.promoted_srvs.clear();
+        s.promoted_cbvs.clear();
+        let stages = [s, binding_stage(false)];
+        let plan = BindingPlan::new(&stages);
+        let first = plan.stage(0, &stages[0]);
+        assert!(!first.views && first.read_only && !first.fits_cache);
+        assert!(plan.view_heap && plan.epochs && plan.root_srvs);
+        assert!(!plan.stage(1, &stages[1]).read_only);
+
+        let [mut s, ..] = stages;
+        let initial = BindingPlan::new(std::slice::from_ref(&s));
+        assert!(!initial.epochs && !initial.view_heap && !initial.root_srvs);
+        for count in [1, crate::draw::PROMOTED_STAGE_MAX_ARGS, crate::draw::PROMOTED_STAGE_MAX_ARGS + 1] {
+            s.promoted_cbvs.resize(count, (0, 0, 0));
+            let plan = BindingPlan::new(std::slice::from_ref(&s));
+            assert!(plan.epochs && !plan.view_heap && !plan.root_srvs);
+            assert_eq!(plan.stage(0, &s).fits_cache, count <= crate::draw::PROMOTED_STAGE_MAX_ARGS);
+        }
+    }
+
+    #[test]
+    fn binding_plan_distinguishes_lists_and_inline_versions() {
+        let mut s = binding_stage(false);
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        s.promoted_table_srvs.clear();
+        s.promoted_bundle = None;
+        s.promoted_srvs.clear();
+        s.promoted_cbvs.clear();
+        for inline in [None, Some(false), Some(true)] {
+            let mut plan = Plan::of_with(s.translated(), false);
+            plan.lists = inline.is_none();
+            plan.inline = inline.map(|v2| Box::new(InlinePlan {
+                v2, views: Box::default(), reads: Box::default(), tables: 0,
+            }));
+            s.plan = Arc::new(plan);
+            let bindings = BindingPlan::new(std::slice::from_ref(&s));
+            assert!(bindings.view_heap && bindings.epochs);
+            assert_eq!(bindings.stage(0, &s).views, inline == Some(true));
+        }
+    }
+
+    #[test]
+    fn indirect_buffer_writes_include_replacements_and_later_stages() {
+        use crate::indirect::PipelineFlags;
+        let mut stages = [binding_stage(false), binding_stage(false)];
+        assert!(!PipelineFlags::new(&stages).writes_buffers);
+        stages[1] = binding_stage(true);
+        assert!(PipelineFlags::new(&stages).writes_buffers);
+        let shader = Arc::get_mut(&mut stages[1].shader).unwrap();
+        let t = shader.translated.get_mut().unwrap().as_mut().unwrap();
+        t.stores = false;
+        t.replaced = true;
+        assert!(PipelineFlags::new(&stages).writes_buffers);
+    }
+
+    #[test]
+    fn content_plans_cover_static_reads_without_enabling_cross_stage_sharing() {
+        let mut s = binding_stage(false);
+        s.root_uavs.clear();
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        let stages = [s];
+        let (mask, _) = derive_static_param_masks(&stages);
+        let (plans, shared) = derive_view_uses(&stages, false, Some(mask));
+        assert!(!shared);
+        let views = plans[0].content().unwrap();
+        assert_eq!(views.len(), 4);
+        for (i, group) in [ViewGroup::RootSrv, ViewGroup::TableSrv, ViewGroup::BundleSrv, ViewGroup::Cbv]
+            .into_iter().enumerate()
+        {
+            assert_eq!(plans[0].group(group), &[views[i]]);
+        }
+        assert!(derive_view_uses(&stages, false, None).0.is_empty());
+        assert!(derive_view_uses(&stages, true, None).0[0].content().is_none());
+        // The same read-only shader under a different pipeline layout.
+        for param in [2, 9, 10, 11] {
+            assert!(!content_read_only(&stages[0], mask & !(1 << param)));
+        }
+        let mixed = [stages.into_iter().next().unwrap(), binding_stage(true)];
+        assert!(!content_read_only(&mixed[0], derive_static_param_masks(&mixed).0));
+    }
+
+    #[test]
+    fn content_plans_exclude_all_writing_and_uav_paths() {
+        let mut s = binding_stage(false);
+        s.root_uavs.clear();
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = None;
+        let eligible = |s: &Stage| content_read_only(s, u64::MAX);
+        assert!(eligible(&s));
+        s.root_uavs.push((0, 1));
+        assert!(!eligible(&s));
+        s.root_uavs.clear();
+        s.promoted_table_uavs.push((0, 1, 2, 3, 4));
+        assert!(!eligible(&s));
+        s.promoted_table_uavs.clear();
+        s.promoted_uav_bundle = binding_stage(false).promoted_uav_bundle;
+        assert!(!eligible(&s));
+        s.promoted_uav_bundle = None;
+        let translation = |s: &mut Stage, edit: fn(&mut Translated)| {
+            let shader = Arc::get_mut(&mut s.shader).unwrap();
+            edit(shader.translated.get_mut().unwrap().as_mut().unwrap());
+        };
+        translation(&mut s, |t| t.stores = true);
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores = false; t.stores_images = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores_images = false; t.stores_by_address = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| { t.stores_by_address = false; t.replaced = true });
+        assert!(!eligible(&s));
+        translation(&mut s, |t| {
+            t.replaced = false;
+            t.used.push(larp_shader::UsedResource {
+                kind: larp_shader::ResourceType::Uav, root: larp_shader::RootType::Table, table_offset_dwords: 0,
+                lower_bound: 0, stride: 8, dwords: 8, user_data: 0, slot: 0,
+            });
+        });
+        assert!(!eligible(&s));
+    }
+
+    #[test]
+    fn unified_view_uses_share_sources_across_final_stage_destinations() {
+        let first = binding_stage(false);
+        let mut next = binding_stage(false);
+        next.promoted_srvs[0].4 = 20;
+        next.promoted_table_srvs[0].3 = 7;
+        next.promoted_cbvs[0].1 = 2;
+        let (plans, shared) = derive_view_uses(&[first, next], true, None);
+        assert!(shared);
+        assert_eq!(plans.len(), 2);
+        let source = plans[0].group(ViewGroup::RootSrv)[0];
+        for plan in &plans {
+            for group in [ViewGroup::RootSrv, ViewGroup::TableSrv, ViewGroup::BundleSrv] {
+                assert_eq!(plan.group(group), &[source]);
+            }
+        }
+        assert_ne!(plans[0].group(ViewGroup::Cbv)[0].input, plans[1].group(ViewGroup::Cbv)[0].input);
+        assert_ne!(plans[0].group(ViewGroup::Cbv)[0].input, source.input);
+    }
+
+    #[test]
     fn static_param_masks_use_final_indices_and_pipeline_wide_stores() {
         let read = binding_stage(false);
         let always = (1 << 1) | (1 << 2) | (1 << 4) | (1 << 5);
@@ -2639,6 +3445,53 @@ mod tests {
         masks.table(3, uav, D3D12_DESCRIPTOR_RANGE_FLAG_DATA_STATIC_WHILE_SET_AT_EXECUTE);
         masks.table(4, D3D12_DESCRIPTOR_RANGE_TYPE_SAMPLER, D3D12_DESCRIPTOR_RANGE_FLAG_DESCRIPTORS_VOLATILE);
         assert_eq!((masks.data, masks.rtas), (0b01100, 0));
+    }
+
+    #[test]
+    fn inline_compute_retry_only_consumes_one_invalid_layout() {
+        use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
+        with_inline_retry(|| {
+            assert!(!retry_lean(false, &E_OUTOFMEMORY.into()));
+            assert!(retry_lean(false, &E_INVALIDARG.into()));
+            assert!(!retry_lean(false, &E_INVALIDARG.into()));
+        });
+        with_inline_retry(|| {});
+        assert!(!retry_lean(false, &E_INVALIDARG.into()));
+    }
+
+    #[test]
+    fn inline_compute_decodes_in_order_and_rejects_malformed_or_over_budget_plans() {
+        use super::super::inline_cs::{BASE, FED, UAV};
+        use larp_shader::{HwStage, RootType};
+        use larp_shader::emit::{UserData, SLOT_SHIFTS, SLOT_TABLES};
+        let mut host = binding_stage(false).translated().host.clone();
+        host.stage = HwStage::Cs;
+        host.packed_shifts = true;
+        let word = |index, slot, dword, tag| UserData { index, slot, dword, root: RootType::Other(tag) };
+        let valid = vec![word(4, 3, 0, UAV + 11), word(0, 1, 8, FED + 11), word(2, 1, 0, BASE + 2)];
+        host.user_data = valid.clone();
+        let plan = InlinePlan::decode(&host).unwrap();
+        assert_eq!(plan.tables, 2);
+        assert_eq!(plan.reads.len(), 2);
+        assert_eq!(plan.views.iter().map(|v| v.index).collect::<Vec<_>>(), [0, 2, 4]);
+        assert!(plan.views[0].fed && !plan.views[2].fed);
+        for invalid in [
+            word(9, 1, 0, BASE + 2), word(2, 3, 8, UAV + 11), word(64, 4, 0, BASE + 2),
+            word(9, 3, 4, UAV + 2), word(9, 3, 8, FED + 2), word(9, 3, 8, BASE + 16),
+        ] {
+            host.user_data.push(invalid);
+            assert!(InlinePlan::decode(&host).is_none());
+            host.user_data.pop();
+        }
+        host.user_data[0].index = 60;
+        assert_eq!(host.user_data_dwords(), 64);
+        assert!(InlinePlan::decode(&host).is_some());
+        host.root_srvs.push(SLOT_SHIFTS);
+        assert_eq!(host.root_dwords(), 66);
+        assert!(InlinePlan::decode(&host).is_none());
+        host.user_data = valid;
+        host.root_srvs.push(SLOT_TABLES);
+        assert!(InlinePlan::decode(&host).is_none());
     }
 
     #[test]
@@ -2738,6 +3591,45 @@ mod tests {
     }
 
     #[test]
+    fn lean_shader_list_parses_hashes_and_skips_the_rest() {
+        assert!(parse_lean_shaders(None).is_empty());
+        assert!(parse_lean_shaders(Some("  ")).is_empty());
+        assert_eq!(
+            // A valid hash, its duplicate, a second one in upper case, 17 digits, a doubled
+            // prefix, junk, too short.
+            parse_lean_shaders(Some(
+                "0x2620618869072A85, 2620618869072a85;eb9a057a81d18c42 \t0XEB9A057A81D18C42 26206188690772a85 0x0x2620618869072a85 nope 1234"
+            )),
+            vec!["2620618869072a85".to_owned(), "eb9a057a81d18c42".to_owned()]
+        );
+    }
+
+    #[test]
+    fn listed_lean_matches_any_stage_of_the_pipeline() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42"));
+        let vs = guard_shader("vertex", "1111222233334444");
+        let ps = guard_shader("pixel", "eb9a057a81d18c42");
+        assert!(listed_lean(&[vs.clone(), ps.clone()], &list));
+        assert!(listed_lean(&[guard_shader("compute", "eb9a057a81d18c42")], &list));
+        assert!(!listed_lean(&[vs.clone()], &list));
+        assert!(!listed_lean(&[vs, ps], &[]));
+    }
+
+    #[test]
+    fn new_pipelines_choose_the_sun_tile_guard_then_the_list() {
+        let list = parse_lean_shaders(Some("eb9a057a81d18c42,2f03a2df10503cef"));
+        let sun = [guard_shader("compute", "2f03a2df10503cef")];
+        let listed = [guard_shader("vertex", "1111222233334444"), guard_shader("pixel", "eb9a057a81d18c42")];
+        let other = [guard_shader("compute", "1111222233334444")];
+        // The guard wins on every vendor, even when its shader is also listed.
+        assert_eq!(lean_for(&sun, &list), Some(Lean::SunTile));
+        assert_eq!(lean_for(&sun, &[]), Some(Lean::SunTile));
+        assert_eq!(lean_for(&listed, &list), Some(Lean::Listed));
+        assert_eq!(lean_for(&listed, &[]), None);
+        assert_eq!(lean_for(&other, &list), None);
+    }
+
+    #[test]
     fn invalid_pso_can_retry_only_while_promotions_remain() {
         use windows::Win32::Foundation::{E_INVALIDARG, E_OUTOFMEMORY};
         assert!(retry_lean(true, &E_INVALIDARG.into()));
@@ -2812,6 +3704,128 @@ mod tests {
         assert!(host.IndependentBlendEnable.as_bool());
         assert!(!host.RenderTarget[0].BlendEnable.as_bool());
         assert_eq!(host.RenderTarget[1], g.blend.RenderTarget[0]);
+    }
+
+    #[test]
+    fn first_bind_lock_is_on_unless_turned_off_and_by_shaders_on_nvidia() {
+        use FirstBindLock::*;
+        for raw in [None, Some(""), Some("1"), Some("on"), Some(" yes ")] {
+            assert_eq!(parse_first_bind_lock(raw, true), Shaders, "{raw:?}");
+            assert_eq!(parse_first_bind_lock(raw, false), PerPso, "{raw:?}");
+        }
+        assert_eq!(parse_first_bind_lock(Some(" PSO\r"), true), PerPso);
+        assert_eq!(parse_first_bind_lock(Some("All"), true), OneTurn);
+        for raw in [Some("0"), Some(" off\r"), Some("FALSE"), Some("No")] {
+            for nvidia in [false, true] {
+                assert_eq!(parse_first_bind_lock(raw, nvidia), Off, "{raw:?}");
+            }
+        }
+    }
+
+    #[test]
+    fn psos_with_a_shader_in_common_share_a_stripe_and_others_do_not() {
+        let lock = |shaders| FirstBindLock::Shaders.stripes(0x7ff0_1234_5670, shaders);
+        let both = lock("[vertex 7affbd5bbaa830f3, pixel 7c649c422f6208e4]");
+        assert_eq!(both.len(), 2);
+        assert!(both.is_sorted(), "one order for all threads: {both:?}");
+        assert!(lock("[vertex 9d0d11bffca13720, pixel 7c649c422f6208e4]").iter().any(|s| both.contains(s)));
+        assert!(lock("[compute 9bdd33d77fb8ca0f]").iter().all(|s| !both.contains(s)));
+        assert_eq!(lock("a name without one"), [first_bind_stripe(0x7ff0_1234_5670)]);
+    }
+
+    #[test]
+    fn first_binds_of_different_psos_with_one_shader_never_overlap() {
+        use std::sync::atomic::{AtomicUsize, Ordering::SeqCst};
+        let names = [
+            "[vertex 7affbd5bbaa830f3, pixel 7c649c422f6208e4]",
+            "[vertex 9d0d11bffca13720, pixel 7c649c422f6208e4]",
+        ];
+        let (running, most, start) = (AtomicUsize::new(0), AtomicUsize::new(0), std::sync::Barrier::new(8));
+        std::thread::scope(|scope| {
+            for i in 0..8 {
+                let (running, most, start) = (&running, &most, &start);
+                scope.spawn(move || {
+                    let first = FirstBind::default();
+                    start.wait();
+                    first.run_with(|| FirstBindLock::Shaders, 0x7ff0_1234_5670 + i * 0x100, names[i % 2], || {
+                        most.fetch_max(running.fetch_add(1, SeqCst) + 1, SeqCst);
+                        std::thread::sleep(std::time::Duration::from_millis(2));
+                        running.fetch_sub(1, SeqCst);
+                    });
+                    assert!(first.done());
+                });
+            }
+        });
+        assert_eq!(most.into_inner(), 1);
+    }
+
+    #[test]
+    fn first_bind_stripes_spread_aligned_addresses() {
+        let used: std::collections::HashSet<usize> =
+            (0..256usize).map(|i| first_bind_stripe(0x1_2340_0000 + i * 0x100)).collect();
+        assert!(used.iter().all(|&s| s < FIRST_BIND_STRIPES));
+        assert!(used.len() > FIRST_BIND_STRIPES / 2, "{} stripes used", used.len());
+    }
+
+    #[test]
+    fn first_binds_of_one_pso_never_overlap_and_later_binds_skip_the_lock() {
+        use std::sync::atomic::{AtomicBool, Ordering::SeqCst};
+        use std::sync::mpsc::channel;
+        let key = 0x7ff0_1234_5670;
+        let stripe = &FIRST_BIND_LOCKS[first_bind_stripe(key)];
+        let (first, finished) = (&FirstBind::default(), &AtomicBool::new(false));
+        std::thread::scope(|scope| {
+            let (entered, is_in) = channel();
+            let (let_go, go) = channel::<()>();
+            scope.spawn(move || {
+                first.run_with(|| FirstBindLock::PerPso, key, "", || {
+                    entered.send(()).unwrap();
+                    go.recv().unwrap();
+                    finished.store(true, SeqCst);
+                });
+            });
+            is_in.recv().unwrap();
+            // The first bind is held open: it runs under its stripe, and
+            // none has returned, so the others below have to take that too.
+            assert!(stripe.try_lock().is_err(), "the first bind runs without its lock");
+            assert!(!first.done(), "done before it returned");
+            let (asked, asking) = channel();
+            let others: Vec<_> = (0..7)
+                .map(|_| {
+                    let asked = asked.clone();
+                    scope.spawn(move || {
+                        // `lock` is asked on the way to the lock alone.
+                        let lock = || {
+                            asked.send(()).unwrap();
+                            FirstBindLock::PerPso
+                        };
+                        first.run_with(lock, key, "", || finished.load(SeqCst))
+                    })
+                })
+                .collect();
+            for _ in &others {
+                asking.recv().unwrap();
+            }
+            // All seven saw no bind done and are on the locked path.
+            let_go.send(()).unwrap();
+            for other in others {
+                assert!(other.join().unwrap(), "a bind ran beside the first");
+            }
+        });
+        assert!(first.done());
+        // Once a bind has finished, others run side by side, even while the
+        // stripe is held (here by this thread), and do not ask for the policy.
+        let _held = stripe.lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_with(|| unreachable!(), key, "", || 7), 7);
+    }
+
+    #[test]
+    fn a_first_bind_with_the_lock_turned_off_takes_none() {
+        let key = 0x7ff0_1234_5670;
+        let first = FirstBind::default();
+        let _held = FIRST_BIND_LOCKS[first_bind_stripe(key)].lock().unwrap_or_else(|e| e.into_inner());
+        assert_eq!(first.run_with(|| FirstBindLock::Off, key, "", || 7), 7);
+        assert!(!first.done(), "nothing is noted of it");
     }
 
     #[test]
@@ -3306,5 +4320,84 @@ mod tests {
             vis: D3D12_SHADER_VISIBILITY_ALL.0,
         };
         assert_ne!(k1, k14);
+    }
+
+    /// Only the programs that read the scene's records of 68 and of 116 bytes get a view of their
+    /// own for each list of 64-byte records.
+    #[test]
+    fn programs_that_look_up_ray_hits_get_an_end_on_their_64_byte_records() {
+        use larp_shader::ResourceType::{Srv, Uav};
+        let list = |kind, slot, entry: u32, stride| larp_shader::UsedResource {
+            kind,
+            root: larp_shader::RootType::Table,
+            table_offset_dwords: entry * 8,
+            lower_bound: entry,
+            stride,
+            dwords: 8,
+            user_data: 0,
+            slot,
+        };
+        let bits = |used: &[larp_shader::UsedResource], slot_views: &[(u8, u32)], end_hit_records: bool| {
+            let mut host = binding_stage(false).translated().host.clone();
+            host.stage = larp_shader::HwStage::Cs;
+            host.slot_views = slot_views.to_vec();
+            let translated = Translated {
+                host,
+                used: used.to_vec(),
+                stores: false,
+                stores_by_address: false,
+                stores_images: false,
+                threads: None,
+                replaced: false,
+                dxil: Default::default(),
+                plan: OnceLock::new(),
+            };
+            let plan = Plan::of_with(&translated, end_hit_records);
+            let mut entries: Vec<(u8, usize)> = Vec::new();
+            for table in &plan.tables {
+                assert!(!table.every_slot);
+                for (at, word) in table.slot_bits.iter().enumerate() {
+                    entries.extend((0..64).filter(|k| word & (1 << k) != 0).map(|k| (table.slot, at * 64 + k)));
+                }
+            }
+            entries
+        };
+        let lookup = [
+            list(Srv, 2, 7, 64),
+            list(Srv, 2, 13, 4),
+            list(Srv, 2, 28, 116),
+            list(Srv, 2, 29, 68),
+            list(Srv, 2, 70, 64),
+            list(Uav, 2, 31, 64),
+            list(Srv, 3, 5, 64),
+        ];
+        assert_eq!(bits(&lookup, &[], true), [(2, 7), (2, 70), (3, 5)]);
+        // The entries the program itself takes as slots stay beside them.
+        assert_eq!(bits(&lookup, &[(2, 13), (2, 7)], true), [(2, 7), (2, 13), (2, 70), (3, 5)]);
+        // LARP_HIT_RECORD_ENDS=0 leaves only the shader's own slot views.
+        assert_eq!(bits(&lookup, &[], false), []);
+        assert_eq!(bits(&lookup, &[(2, 13)], false), [(2, 13)]);
+        // Without one of the two lists the program looks no hit up, though it reads the same paint.
+        for left_out in [2, 3] {
+            let mut draw = lookup.to_vec();
+            draw.remove(left_out);
+            assert_eq!(bits(&draw, &[], true), []);
+            assert_eq!(bits(&draw, &[(2, 13)], true), [(2, 13)]);
+        }
+        // A written list of the right size is not one of the scene's.
+        let mut written = lookup;
+        written[2].kind = Uav;
+        assert_eq!(bits(&written, &[], true), []);
+    }
+
+    #[test]
+    fn hit_record_ends_switch_is_on_by_default_and_turns_off_on_off_words() {
+        use std::ffi::OsStr;
+        for raw in [None, Some(""), Some("  "), Some("1"), Some("on"), Some("TRUE"), Some(" yes "), Some("garbage")] {
+            assert!(parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
+        for raw in [Some("0"), Some("off"), Some("OFF"), Some(" false "), Some("No"), Some("0\r")] {
+            assert!(!parse_hit_record_ends(raw.map(OsStr::new)), "{raw:?}");
+        }
     }
 }

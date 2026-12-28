@@ -1,5 +1,6 @@
 import { backendText } from './backend-text'
 import { icons } from './controls'
+import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { setNotice } from './feedback'
 import { t } from './i18n'
 import { flushPendingWrites } from './pages/settings'
@@ -18,7 +19,7 @@ function dismissUpdate(): void {
   state.dismissedVersion = version
   try { localStorage.setItem(laterKey, version) } catch { /* session only */ }
   drawUpdateUi()
-  el('rail-update-btn')?.focus({ preventScroll: true })
+  menuOpener('update-menu', 'rail-update-btn')?.focus({ preventScroll: true })
 }
 
 function updateBusy(): boolean {
@@ -37,7 +38,7 @@ function updateMenu(): string {
     <div class="action-menu" popover id="update-menu" role="group" aria-label="${tx('Flint update')}">
       <p>${tx('Installed v{0}', state.boot.appVersion)}</p>
       ${state.boot.platform?.updateMode === 'manual' ? `
-      <p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>
+      ${state.boot.platform.archive.endsWith('.tar.gz') ? `<p>${tx('Download {0} and extract it into a new folder.', state.boot.platform.archive)}</p>` : ''}
       <button type="button" data-action="open-link" data-link="releases">${icons.download}${tx('Open releases')}</button>` : `
       <button type="button" data-action="review-update" id="menu-update" hidden></button>
       <button type="button" data-action="check-update" id="menu-check">${icons.refresh}${tx('Check for updates')}</button>
@@ -46,20 +47,34 @@ function updateMenu(): string {
     </div>`
 }
 
-export function positionUpdateMenu(): void {
-  const menu = el('update-menu')
-  const trigger = el('rail-update-btn')
+let opener: HTMLElement | null = null
+
+/** Menus open at the button that was used: the bar and Play both have one. */
+export function noteMenuOpener(target: Element): void {
+  opener = target.closest<HTMLElement>('[popovertarget]') ?? opener
+}
+
+export function menuOpener(menu: string, usual: string): HTMLElement | null {
+  return opener?.isConnected && opener.getAttribute('popovertarget') === menu ? opener : el(usual)
+}
+
+/** Next to its button, above or below, wherever there is room. */
+export function placeMenu(menu: HTMLElement | null, trigger: HTMLElement | null, end = false): void {
   if (!menu?.matches(':popover-open') || !trigger) return
   const anchor = trigger.getBoundingClientRect()
   const { width, height } = menu.getBoundingClientRect()
   const margin = 12
   const gap = 6
-  const left = document.documentElement.dir === 'rtl' ? anchor.right - width : anchor.left
+  const left = (document.documentElement.dir === 'rtl') !== end ? anchor.right - width : anchor.left
   const above = anchor.top - height - gap
   const below = anchor.bottom + gap
-  const top = above >= margin || anchor.top > window.innerHeight - anchor.bottom ? above : below
+  const top = anchor.top > window.innerHeight - anchor.bottom ? above : below
   menu.style.left = Math.max(margin, Math.min(left, window.innerWidth - width - margin)) + 'px'
   menu.style.top = Math.max(margin, Math.min(top, window.innerHeight - height - margin)) + 'px'
+}
+
+export function positionUpdateMenu(): void {
+  placeMenu(el('update-menu'), menuOpener('update-menu', 'rail-update-btn'))
 }
 
 function drawUpdateUi(): void {
@@ -68,8 +83,9 @@ function drawUpdateUi(): void {
   const info = state.updateInfo
   const available = state.boot.platform?.updateMode !== 'manual' && info?.updateAvailable ? info : null
   const version = state.boot.appVersion
-  const rail = el<HTMLButtonElement>('rail-update-btn')
-  if (rail) {
+  for (const id of ['rail-update-btn', 'home-version']) {
+    const rail = el<HTMLButtonElement>(id)
+    if (!rail) continue
     rail.disabled = state.updateInstalling
     rail.classList.toggle('has-update', !!available && !state.updateInstalling)
     const label = state.updateInstalling ? t('Updating…') : state.updateChecking ? t('Checking…')
@@ -218,7 +234,7 @@ function setUpdateEditingLocked(locked: boolean): void {
     if (cache) cache.value = cache.title = state.config.paths.cacheDir
     state.capturingBind = null
   }
-  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, #pane, .actionbar, #palette-drawer')) {
+  for (const region of document.querySelectorAll<HTMLElement>('.rail, .page-head, .page > .pane, .home, .actionbar, #palette-drawer')) {
     region.inert = locked
   }
 }
@@ -252,7 +268,10 @@ async function showPreviousVersions(): Promise<void> {
   const [cancel, next] = dialog.querySelectorAll('button')
   dialog.onkeydown = guardRepeat
   cancel.onclick = () => dialog.close()
-  dialog.onclose = () => dialog.remove()
+  dialog.onclose = () => {
+    closeDropdown(dialog)
+    dialog.remove()
+  }
   document.querySelector('#app')!.append(dialog)
   dialog.showModal()
   try {
@@ -272,12 +291,14 @@ async function showPreviousVersions(): Promise<void> {
     }
     picker.parentElement!.hidden = next.hidden = false
     picker.onchange = () => { next.disabled = !picker.value }
-    picker.focus()
+    syncDropdowns(picker)
+    dropdownTarget(picker)?.focus()
     next.onclick = () => {
       const version = picker.value
       if (!versions.some(v => v.latestVersion === version)) return
       title.textContent = t('Install Flint v{0}?', version)
       status.textContent = t('This replaces Flint and its launcher. Your game and saves stay in place. Older versions may ignore newer settings.')
+      closeDropdown(dialog)
       picker.parentElement!.hidden = true
       next.textContent = t('Install and restart')
       cancel.focus()

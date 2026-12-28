@@ -2,7 +2,7 @@
 .SYNOPSIS
 Downloads and verifies the Windows x64 runtimes from their publishers.
 .PARAMETER Destination
-Directory containing vodka.exe. Defaults to the parent of the scripts directory.
+Directory containing flint-vi.exe. Defaults to the parent of the scripts directory.
 .PARAMETER Components
 Runtimes to install as an array or comma-separated list.
 Defaults to D3D12, DLSS, Streamline, MFG, FSR, XeSS, and SDL3.
@@ -147,12 +147,12 @@ $runtimes = @{
         )
     }
     MFG = @{
-        Label = 'Universal MFG-Unlocker 1.7.3 (dashdogy/MFG-Unlocker)'
+        Label = 'Universal MFG-Unlocker 1.8.1 (dashdogy/MFG-Unlocker)'
         Folder = 'mfg'
-        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.7.3/MFGUnlocker-v1.7.3.zip'
-        ArchiveSha256 = '004A22747FD00AA0EA906B5D9A6F2F7EF35578631B7F3849DA73CBA811CD1222'
+        Archive = 'https://github.com/dashdogy/MFG-Unlocker/releases/download/v1.8.1/MFGUnlocker-v1.8.1.zip'
+        ArchiveSha256 = '76C935760981F9870F63D5D0295AE75D4EEB69C97CCC6BDFC32FCDFAB414FD1A'
         Files = @(
-            (New-RuntimeFile 'MFGUnlocker.dll' 'AE31D1D40AD47C017E7A61C94B40EE828475EBC544BF4A84711C70B7FA46DB7C')
+            (New-RuntimeFile 'MFGUnlocker.dll' '9E2173A119684B0352F3390CD762905239FFCC23AD52B1011949700C5D1E8FA7')
         )
     }
     FSR = @{

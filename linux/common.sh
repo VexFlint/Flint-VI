@@ -299,7 +299,7 @@ larp_proton_radv_skip() {
   # GE-Proton 11 before 11-16 crashes RADV once host ray tracing starts
   # (11-3 seen). Match both GE-Proton11-3 and official tarball names like
   # GE-Proton11-3-x86_64.
-  if [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+  if [[ "$name" =~ ^GE-Proton11-([0-9]+)([-.]|$) ]]; then
     minor="${BASH_REMATCH[1]}"
     if ((10#$minor < 16)); then
       return 0
@@ -311,7 +311,7 @@ larp_proton_radv_skip() {
   # ahead of late-Nov/Dec builds with updated vkd3d-proton.
   if [[ "$name" == proton-cachyos* ]] && [[ -f "$cand/version" ]]; then
     ver="$(<"$cand/version")"
-    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})(-|$) ]]; then
+    if [[ "$ver" =~ cachyos-11\.0-([0-9]{8})([-.]|$) ]]; then
       cachy_date="${BASH_REMATCH[1]}"
       if ((10#$cachy_date < 20261120)); then
         return 0
@@ -327,7 +327,7 @@ larp_proton_radv_skip() {
 # ones translate some of the title's shaders into SPIR-V a driver can crash on.
 larp_ge_proton_fixed() {
   local name="${1##*/}"
-  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)(-|$) ]]; then
+  if [[ "$name" =~ ^GE-Proton([0-9]+)-([0-9]+)([-.]|$) ]]; then
     local major="${BASH_REMATCH[1]}" minor="${BASH_REMATCH[2]}"
     if ((10#$major > 11)) || { ((10#$major == 11)) && ((10#$minor >= 16)); }; then
       return 0
@@ -354,7 +354,7 @@ larp_find_fsr4_proton() {
     # dxil-spirv mistranslates some of the title's shaders on any driver.
     # The proton-cachyos date guard stays RADV-only.
     if [[ "$name" =~ ^GE-Proton ]] && ! larp_ge_proton_fixed "$name" \
-      && [[ "$name" =~ ^GE-Proton11-([0-9]+)(-|$) ]]; then
+      && [[ "$name" =~ ^GE-Proton11-([0-9]+)([-.]|$) ]]; then
       continue
     fi
     if [[ "$use_radv" -eq 1 ]] && larp_proton_radv_skip "$cand"; then

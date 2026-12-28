@@ -1,5 +1,7 @@
 import { pinKeys, type Pin } from '../../runner-settings'
+import { refreshDisplays } from '../../displays'
 import { flashSaved } from '../../feedback'
+import { fixedPages, playPageOn, setFixedPages, setPlayPage } from '../../long-page'
 import { activeConsoleProfile, consoleProfileEdit } from '../../graphics-presets'
 import { clearTrimUndo } from '../../vram-fit'
 import { t } from '../../i18n'
@@ -9,7 +11,11 @@ import { isFieldModified, tx } from '../../render'
 import { applyUiScale, readUiScale, writeUiScale } from '../../scale'
 import { state } from '../../state'
 import { views } from '../../views'
+import { keepNews, setKeepNews } from '../../whats-new'
+import { crashReports, setCrashReports } from '../../reports'
 import { persistBindings, refreshBindings } from '../keybinds'
+import { setQuitGame } from '../quit-game'
+import { remapActionMoved, stageRemapReset } from '../remap'
 import { bindingDefaults, bindingChanged, resetBinding } from './bindings'
 import { settingsSections, type Section } from './sections'
 
@@ -19,6 +25,8 @@ export function changedSettings(sections: Section[]): Set<string> {
     for (const key of section.keys) {
       if (section.id === 'keybinds' || Object.hasOwn(bindingDefaults, key)) {
         if (state.bindingsState && bindingChanged(state.bindingsState, key)) changed.add(key)
+      } else if (key.startsWith('pad:')) {
+        if (remapActionMoved(key)) changed.add(key)
       } else if (key.startsWith('runner-') && state.config.linux) {
         const id = key.slice(7) as Pin
         if (state.config.linux.pins[id] !== state.boot.platform.defaultPins?.[id]) changed.add(key)
@@ -30,9 +38,21 @@ export function changedSettings(sections: Section[]): Set<string> {
         if (readUiScale() !== 'auto') changed.add(key)
       } else if (key === 'rememberWindowState') {
         if (state.config.rememberWindowState === false) changed.add(key)
+      } else if (key === 'longPage') {
+        if (fixedPages()) changed.add(key)
+      } else if (key === 'playPage') {
+        if (!playPageOn()) changed.add(key)
+      } else if (key === 'clearNews') {
+        if (keepNews()) changed.add(key)
+      } else if (key === 'crashReports') {
+        if (state.boot.reports && crashReports()) changed.add(key)
+      } else if (key === 'quitGame') {
+        if (state.mods?.quitGame?.enabled) changed.add(key)
       } else if (key === 'bindings' || key === 'shaderReplace') {
         // Required install paths have no factory value. Optional overrides do.
         if (state.config.paths[key]) changed.add(key)
+      } else if (key === 'gameDisplay' && state.config.linux) {
+        continue // Not offered there.
       } else if ((state.definitions.has(key) || Object.hasOwn(state.boot.defaultLaunch, key)) && isFieldModified(key)) {
         changed.add(key)
       }
@@ -71,7 +91,7 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const sections = settingsSections(state.definitions.values(), state.config?.linux ? pinKeys : [])
   const section = sections.find(item => item.id === state.settingsTab)!
   if (state.search.trim() || state.changedOnly || !await confirmSection(section.label)) return
-  if (state.updateInstalling || state.tab !== 'Settings' || state.settingsTab !== section.id) return
+  if (state.updateInstalling || state.settingsTab !== section.id) return
   if (section.id === 'keybinds') {
     state.capturingBind = null
     if (state.bindingsLoading) return
@@ -107,7 +127,10 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
       }
     }
   }
+  // The actions' buttons, in every seat's set.
+  if (keys.some(key => key.startsWith('pad:'))) stageRemapReset()
   for (const key of keys) {
+    if (key.startsWith('pad:')) continue
     if (section.id === 'controls' && state.bindingsState && Object.hasOwn(bindingDefaults, key)) {
       resetBinding(state.bindingsState, key)
       bindingsChanged = true
@@ -122,11 +145,12 @@ export async function resetActiveSettingsTab(hooks: ResetHooks): Promise<void> {
   const label = t('{0} reset', t(section.label))
   const writes: Promise<void>[] = [flushSettingWrites(label)]
   if (launchChanged) writes.push(saveConfig(label))
+  if (keys.includes('gameDisplay')) void refreshDisplays()
   if (bindingsChanged) writes.push(persistBindings(label))
   views.drawSettingsTabContent()
   await Promise.all(writes)
   for (const key of keys) {
-    if (bindingsChanged && Object.hasOwn(bindingDefaults, key)) continue
+    if (key.startsWith('pad:') || (bindingsChanged && Object.hasOwn(bindingDefaults, key))) continue
     if (!state.definitions.has(key) && !Object.hasOwn(state.boot.defaultLaunch, key)) await resetSetting(key, hooks)
   }
 }
@@ -138,7 +162,15 @@ export async function resetSetting(key: string, hooks: ResetHooks): Promise<void
     await hooks.changePath(key, '')
     return
   }
-  if (key === 'rememberWindowState') {
+  if (key === 'quitGame') return setQuitGame(false)
+  if (key === 'longPage') setFixedPages(false)
+  else if (key === 'clearNews') setKeepNews(false)
+  else if (key === 'crashReports') setCrashReports(false)
+  else if (key === 'playPage') {
+    setPlayPage(true)
+    views.renderPane('Play')
+  }
+  else if (key === 'rememberWindowState') {
     await saveConfig(undefined, { key, value: true })
     flashSaved(t('Saved'))
   } else if (key === 'uiScale') {
@@ -172,7 +204,7 @@ async function resetOverrides(keys: string[]): Promise<void> {
     await saveConfig('Launch overrides', { key: 'linux', value: next })
   } finally {
     state.setupBusy = null
-    if (state.tab === 'Settings') views.drawSettingsTabContent()
+    views.drawSettingsTabContent()
     views.updateChrome()
   }
 }

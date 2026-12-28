@@ -19,9 +19,12 @@ const profiles = [
     hint: 'Best mix of sharpness and FPS.' },
   { id: 'quality', label: 'Quality', mode: 'quality', draw: '100%', density: '100%',
     hint: 'Full draw distance, crowds, and sharp upscaling.' },
+  { id: 'max-quality', label: 'Max Quality', mode: 'native', draw: '125%', density: '100%',
+    hint: 'Full resolution and more distant detail. For high-end cards.' },
 ]
 
-// Adapted from recompdev/tequila v0.3.0 (49973e7, GPL-3.0) and LMB v0.6.3.
+// Detail overrides adapted on 2026-12-17 from recompdev/tequila v0.3.0
+// (49973e7, GPL-3.0) and larp-more-better v0.6.3 (GPL-3.0-or-later).
 // Only the console selector owns these detail overrides.
 const proDetail: Values = {
   bvh_quality: 'ultra',
@@ -29,7 +32,8 @@ const proDetail: Values = {
   rt_lod_light_shadows: 'on',
   rt_dynamic_shadows: 'on',
   global_illumination_quality: 'high',
-  reflection_quality: 'high',
+  reflection_quality: 'ultra',
+  full_reflections: 'on',
   mirror_quality: 'high',
   directional_shadow_quality: 'high',
   local_shadow_quality: 'high',
@@ -40,7 +44,7 @@ const proDetail: Values = {
   subsurface_scatter_quality: 'high',
   tessellation: 'high',
   texture_quality: 'high',
-  volumetrics_quality: 'medium',
+  volumetrics_quality: 'high',
   water_quality: 'high',
   async_compute_enabled: 'on',
   damage_models_enabled: 'on',
@@ -50,9 +54,9 @@ const proDetail: Values = {
   fur_display_quality: 'high',
   hair_gpu_memory_budget: 'high',
   hair_simulation_quality: 'high',
-  texture_streaming_quality: 'medium',
-  ped_max_texture_quality: 'high',
-  ped_prop_max_texture_quality: 'high',
+  texture_streaming_quality: 'high',
+  ped_max_texture_quality: 'ultra',
+  ped_prop_max_texture_quality: 'ultra',
   pom_quality: 'high',
   shadow_alpha_shadow_quality: 'high',
   shadow_alpha_tinted_shadows: 'on',
@@ -67,30 +71,67 @@ const proDetail: Values = {
   water_lighting_quality: 'high',
   water_simulation_quality: 'high',
   water_surface_wave_sim_quality: 'high',
-  weapon_max_texture_quality: 'medium',
+  weapon_max_texture_quality: 'high',
   map_msaa: 'on',
-  vrs_enabled: 'on',
+  vrs_enabled: 'off',
   timecycle_quality: 'medium',
+}
+
+// Previous 0.9.0 Pro values so existing Pro profiles keep generation-specific
+// ownership without flagging unchanged settings or clearing manual upgrades.
+const legacyProDetail: Values = Object.fromEntries(
+  Object.entries({
+    ...proDetail,
+    reflection_quality: 'high',
+    volumetrics_quality: 'medium',
+    texture_streaming_quality: 'medium',
+    ped_max_texture_quality: 'high',
+    ped_prop_max_texture_quality: 'high',
+    weapon_max_texture_quality: 'medium',
+    vrs_enabled: 'on',
+  }).filter(([key]) => key !== 'full_reflections'),
+)
+
+function currentProTracked(): boolean {
+  return beforePro != null
+    && beforePro.profile === state.config.activeProfile
+    && beforePro.dataDir === state.config.paths?.dataDir
+}
+
+function proDetailScore(detail: Values): number {
+  return Object.entries(detail).filter(([key, value]) => settingValue(key) === value).length
+}
+
+function activeProDetail(): Values | undefined {
+  if (state.config.launch.console !== 'series-x') return undefined
+  // Pro is stored as Series X plus overrides, with no separate profile ID.
+  // A majority distinguishes a customized Pro from isolated Series X tweaks.
+  const current = proDetailScore(proDetail)
+  if (currentProTracked()) {
+    return current > Object.keys(proDetail).length / 2 ? proDetail : undefined
+  }
+  const legacy = proDetailScore(legacyProDetail)
+  if (legacy > current && legacy > Object.keys(legacyProDetail).length / 2) {
+    return legacyProDetail
+  }
+  return current > Object.keys(proDetail).length / 2 ? proDetail : undefined
 }
 
 export function activeConsoleProfile() {
   if (state.config.launch.console !== 'series-x') return 'series-s'
-  // Pro is stored as Series X plus overrides, with no separate profile ID.
-  // A majority distinguishes a customized Pro from isolated Series X tweaks.
-  const entries = Object.entries(proDetail)
-  const matches = entries.filter(([key, value]) => settingValue(key) === value)
-  return matches.length > entries.length / 2 ? 'ps5-pro' : 'series-x'
+  return activeProDetail() ? 'ps5-pro' : 'series-x'
 }
 
 export function consoleProfileEdit(id: string): GraphicsPreset {
   const pro = id === 'ps5-pro'
-  if (!pro && activeConsoleProfile() !== 'ps5-pro') {
+  const owned = pro ? proDetail : activeProDetail()
+  if (!owned) {
     return { launch: { console: id }, settings: {} }
   }
   const nvidia = isNvidiaGpu()
   const dlss = nvidia && ['default', 'dlss'].includes(settingValue('upscaler'))
   const settings: Values = {
-    ...proDetail,
+    ...owned,
     ray_reconstruction: nvidia ? 'on' : 'default',
     reflex: nvidia ? 'boost' : 'default',
   }
@@ -109,7 +150,7 @@ export function presetOverrides() {
 }
 
 export function smartFrameGeneration(enabled = true): GraphicsPreset {
-  // Keep the unlocker choice: RTX 20/30 load it at launch to switch DLSS on in F10.
+  // Keep the saved unlocker preference for the next DLSS launch.
   if (!enabled) return { launch: {}, settings: { frame_generation: 'default' } }
   const multiplier = state.config.linux?.pins.frame_generation ?? '2x'
   const { provider, streamlineReady, mfgReady } = dlssFgStackState(multiplier, 'dlss')
@@ -122,20 +163,20 @@ export function smartFrameGeneration(enabled = true): GraphicsPreset {
   }
 }
 
+// A preset leaves frame generation as the player has it: it adds delay, and
+// DLSS frame generation is part of the most reported driver crash.
 export function graphicsPresets() {
   const nvidia = isNvidiaGpu()
-  const fg = smartFrameGeneration()
   const pins = presetOverrides()
   return profiles.map(profile => {
     const settings: Values = {
-      ...fg.settings,
       upscaler: nvidia ? 'dlss' : 'fsr', upscaler_mode: profile.mode,
       texture_detail: profile.id === 'max-fps' ? '1 level down' : 'full',
       draw_scale: profile.draw, lod_scale: 'default',
       crowd_density: profile.density, traffic_density: profile.density,
     }
     for (const key of pins) delete settings[key]
-    return { ...profile, launch: fg.launch, settings }
+    return { ...profile, launch: {}, settings }
   })
 }
 
@@ -159,23 +200,28 @@ export function recommendedForPc(): GraphicsPreset | undefined {
     return { launch, settings: { ...settings, crowd_density: '75%', traffic_density: '75%' } }
   }
   const tier = graphicsPresets().find(item => item.id === 'max-fps')!
-  Object.assign(settings, tier.settings, { frame_rate: '30' })
+  // The tiers leave frame generation alone; the 30 FPS limit here counts on it to show 60.
+  const fg = smartFrameGeneration()
+  Object.assign(settings, tier.settings, fg.settings, { frame_rate: '30' })
   if (vram < 7) {
     // Frame generation takes about 300 MB these cards do not have.
     settings.texture_detail = '2 levels down'
     delete settings.frame_generator
-    if (settings.frame_generation) settings.frame_generation = 'default'
-  }
+    settings.frame_generation = 'default'
+  } else Object.assign(launch, fg.launch)
+  for (const key of presetOverrides()) delete settings[key]
   if (state.config.linux?.pins.frame_rate) delete settings.frame_rate
   if (vram < 5) launch.resolution = '1280x720'
   else if ((state.hardware?.displayHeight ?? 0) > 1080) launch.resolution = '1920x1080'
-  return { launch: { ...tier.launch, ...launch }, settings }
+  return { launch, settings }
 }
 
 export function matchesRecommended(edit: GraphicsPreset): boolean {
   const { console, resolution } = edit.launch
   const launch = state.config.launch
-  return launch.console === console && (!resolution || launch.resolution === resolution) && matchesPreset(edit)
+  // Frame generation is independently adjustable and runtime availability can change.
+  const { frame_generation: _fg, frame_generator: _type, ...settings } = edit.settings
+  return launch.console === console && (!resolution || launch.resolution === resolution) && matchesPreset({ launch: {}, settings })
 }
 
 export function applyRecommended(): void {
@@ -199,8 +245,17 @@ export function applyFirstRunPreset(): void {
 // Frame generation is independently adjustable and runtime availability can change.
 export function matchesPreset({ settings }: GraphicsPreset): boolean {
   return !state.hardwarePending &&
-    Object.entries(settings).every(([key, value]) =>
-      key === 'frame_generation' || key === 'frame_generator' || settingValue(key) === value)
+    Object.entries(settings).every(([key, value]) => settingValue(key) === value)
+}
+
+/** Where the Performance tier clearly helps and keeps the picture clean: cards of up
+ * to 8 GB, and processors of up to 12 threads (on 6 cores it made 74 instead of about 60 FPS). */
+export function recommendedTier(): { id: string, why: string } | undefined {
+  const bytes = state.hardware?.vramBytes
+  const threads = state.hardware?.logicalCores
+  if (bytes != null && bytes > 0 && bytes < 8.5 * 2 ** 30) return { id: 'performance', why: 'Recommended for 8 GB' }
+  if (threads != null && threads > 0 && threads <= 12) return { id: 'performance', why: 'Recommended for your CPU' }
+  return undefined
 }
 
 export function needsMoreVram(id: string): boolean {
@@ -253,22 +308,93 @@ export function presetUndo(edit: GraphicsPreset): GraphicsPreset {
   }
 }
 
+// Keep the original custom mix across tier changes and launcher restarts.
+// The immediate Undo action still belongs to the most recent edit.
+const sessionMixes = new Map<string, string>()
+
+function mixKey(): string {
+  const { activeProfile, paths } = state.config
+  return 'vodka.custom-preset.v1:' + JSON.stringify([paths.dataDir, activeProfile])
+}
+
+function rememberCustom(undo: GraphicsPreset): void {
+  const key = mixKey()
+  const snapshot = JSON.stringify(undo)
+  try {
+    localStorage.setItem(key, snapshot)
+    sessionMixes.delete(key)
+  } catch {
+    // Storage may be disabled. Keep restoration available during this session.
+    sessionMixes.set(key, snapshot)
+  }
+}
+
+export function customPreset(): GraphicsPreset | undefined {
+  const key = mixKey()
+  try {
+    const saved = JSON.parse(sessionMixes.get(key) ?? localStorage.getItem(key) ?? 'null')
+    if (!saved?.settings) return
+    // Only restore keys still owned by a tier, excluding current Linux pins.
+    const settings: Values = {}
+    const pins: string[] = presetOverrides()
+    // Up to 1.1.2 Beta 2 the tiers switched frame generation too. A mix saved then gives it back.
+    const earlier = ['frame_generator', 'frame_generation'].filter(name => Object.hasOwn(saved.settings, name) && !pins.includes(name))
+    for (const name of [...Object.keys(graphicsPresets()[0].settings), ...earlier]) {
+      if (!Object.hasOwn(saved.settings, name) && ['upscaler', 'upscaler_mode'].includes(name)) continue
+      const value = saved.settings[name]
+      if (typeof value !== 'string' || !value || /[\r\n\0]/.test(value)) return
+      settings[name] = value
+    }
+    const unlocker = saved.launch?.useMfgUnlocker
+    return { launch: typeof unlocker === 'boolean' ? { useMfgUnlocker: unlocker } : {}, settings }
+  } catch {
+    return undefined
+  }
+}
+
 export function applyWithUndo(edit: GraphicsPreset, label: string, tier?: string): void {
   if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
   const undo = presetUndo(edit)
   const id = tier ?? presetHistory()?.id ?? graphicsPresets().find(matchesPreset)?.id
+  const leavingCustom = tier && !graphicsPresets().some(matchesPreset)
   if (state.config.activeProfile === 'Default') forkDefaultProfile()
+  if (leavingCustom) rememberCustom(undo)
   historyEntry = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, id, undo, recommended: tier === 'recommended' }
   applyPreset(edit, label)
   views.refreshSettingsViewPreservingFocus()
 }
 
+// The saved values the console row's Pro replaced, given back once when the row leaves Pro.
+// Only keys still at their Pro value use them.
+let beforePro: { profile: string; dataDir: string; settings: Values } | undefined
+
 export function applyConsoleProfile(id: string): void {
   if (!['series-s', 'series-x', 'ps5-pro'].includes(id)) return
-  applyWithUndo(consoleProfileEdit(id), t('Console profile'))
+  if (state.hardwarePending || !state.settingsLoaded || state.editingProfile) return
+  const edit = consoleProfileEdit(id)
+  const entering = id === 'ps5-pro' && activeConsoleProfile() !== 'ps5-pro'
+  const replaced = entering ? presetUndo(edit).settings : undefined
+  const { activeProfile, paths: { dataDir } } = state.config
+  if (id !== 'ps5-pro' && beforePro?.profile === activeProfile && beforePro.dataDir === dataDir) {
+    // Only keys still at their Pro value are in the edit; edits made under Pro stay.
+    for (const key of Object.keys(edit.settings)) {
+      const value = beforePro.settings[key]
+      if (value && value !== 'default') edit.settings[key] = value
+    }
+    // Once: no control returns to Pro after the row leaves it, so later values would be stale.
+    beforePro = undefined
+  }
+  applyWithUndo(edit, t('Console profile'))
+  // After the edit, which may have forked the Default profile.
+  if (replaced) beforePro = { profile: state.config.activeProfile, dataDir: state.config.paths.dataDir, settings: replaced }
 }
 
 export function applyGraphicsPreset(id: string): void {
+  if (id === 'custom') {
+    const saved = customPreset()
+    if (saved && graphicsPresets().some(matchesPreset)) applyWithUndo(saved, t('Custom'))
+    return
+  }
   const preset = graphicsPresets().find(item => item.id === id)
   if (preset) applyWithUndo(preset, t(preset.label), id)
 }
@@ -284,9 +410,9 @@ export function undoGraphicsPreset(): void {
 
 export function experimentalOverrides(): string[] {
   // A Pro profile can have extra overrides. Keep its curated detail intact.
-  const pro = activeConsoleProfile() === 'ps5-pro'
+  const owned = activeProDetail()
   return [...state.definitions.values()]
-    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && !(pro && settingValue(key) === proDetail[key]))
+    .filter(({ advanced, key }) => advanced && settingValue(key) !== 'default' && settingValue(key) !== owned?.[key])
     .map(def => def.key)
 }
 

@@ -225,10 +225,11 @@ fn parse_semver(raw: &str) -> Option<SemVer> {
 }
 
 pub fn is_newer(current: &str, latest: &str) -> bool {
-    match (parse_semver(current), parse_semver(latest)) {
-        (Some(cur), Some(lat)) => lat > cur,
-        _ => false,
-    }
+    compare_versions(current, latest) == Some(Ordering::Less)
+}
+
+pub(crate) fn compare_versions(current: &str, latest: &str) -> Option<Ordering> {
+    Some(parse_semver(current)?.cmp(&parse_semver(latest)?))
 }
 
 fn parse_checksum(contents: &str, filename: &str) -> Option<String> {
@@ -577,6 +578,20 @@ fn valid_shader_subpath<'a>(mut iter: impl Iterator<Item = Component<'a>>) -> bo
     iter.next().is_none()
 }
 
+/// The native renderer's folder, beside the core in a release that carries it:
+/// its programs and what has to be said of them.
+const NATIVE_FILES: [&str; 9] = [
+    "vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe",
+    "README.md", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt",
+];
+
+fn valid_native_subpath<'a>(mut iter: impl Iterator<Item = Component<'a>>) -> bool {
+    iter.next()
+        .and_then(|c| c.as_os_str().to_str())
+        .is_some_and(|name| NATIVE_FILES.contains(&name))
+        && iter.next().is_none()
+}
+
 /// Relative path allowed to be extracted from a Flint release archive.
 /// Never touches `data/`, `cache/`, optional user runtime DLL folders (`bin/dlss`,
 /// `bin/streamline`, `bin/D3D12`, `bin/mfg`), `launcher-config.json`, or game files.
@@ -651,6 +666,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
                 Some(clean)
             }
             "shader-replace" if valid_shader_subpath(iter) => Some(clean),
+            "native" if valid_native_subpath(clean.components().skip(2)) => Some(clean),
             _ => None,
         },
         ("linux", Some(file))
@@ -685,6 +701,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
                         | "Intel-XeSS-LICENSE.txt"
                         | "Intel-XeSS-third-party-programs.txt"
                         | "NIS-LICENSE.txt"
+                        | "Outfit-OFL.txt"
                         | "SDL3-zlib-LICENSE.txt"
                         | "VI-Ultrawide-CREDITS.txt"
                         | "libdeflate-COPYING.txt"
@@ -693,6 +710,7 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
         {
             Some(clean)
         }
+        ("native", Some(_)) if valid_native_subpath(clean.components().skip(1)) => Some(clean),
         ("shader-replace", Some(_)) if valid_shader_subpath(clean.components().skip(1)) => {
             Some(clean)
         }
@@ -709,7 +727,8 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
     let mut prefix_seen: Option<&'static str> = None;
     for i in 0..archive.len() {
         let member = archive.by_index_raw(i)?;
-        let normalized = member.name().replace('\\', "/");
+        let name = member.name().context("Reading the name of a ZIP entry")?.into_owned();
+        let normalized = name.replace('\\', "/");
         let inner = strip_release_prefix_str(normalized.trim_start_matches("./"));
         let shader_prefix = if inner.starts_with("bin/shader-replace/") {
             "bin/shader-replace"
@@ -726,7 +745,7 @@ fn shader_inventory(file: File) -> Result<BTreeSet<PathBuf>> {
             "Conflicting shader-replace directories in archive"
         );
         prefix_seen = Some(shader_prefix);
-        let path = allowed_release_entry(member.name()).with_context(|| {
+        let path = allowed_release_entry(&name).with_context(|| {
             format!("Unsupported shader file {inner}. Extract the complete release manually.")
         })?;
         let rel = path.strip_prefix(shader_prefix)?;
@@ -989,7 +1008,9 @@ pub fn install_and_restart(app: &AppHandle, base: &Path, core_exe: &Path, versio
         let temp = download_verified_zip(app, &client, info, &install_dir)?;
         let shaders = shader_inventory(temp.reopen()?)?;
         let archive = temp.reopen().context("Reopening downloaded update archive")?;
-        Ok((install::unpack(archive, version)?, shaders))
+        let package = install::unpack(archive, version)?;
+        package.verify(&format!("v{}", info.latest_version))?;
+        Ok((package, shaders))
     };
     let (info, (package, shaders)) = download_with_fallback(info, download)?;
 
@@ -1190,7 +1211,7 @@ mod tests {
 
     #[test]
     fn release_allowlist_accepts_only_named_licenses_in_the_licenses_folder() {
-        for name in ["Archivo-OFL.txt", "NIS-LICENSE.txt"] {
+        for name in ["Archivo-OFL.txt", "Outfit-OFL.txt", "NIS-LICENSE.txt"] {
             assert!(allowed_release_entry(&format!("licenses/{name}")).is_some());
             assert!(allowed_release_entry(&format!("licenses/{name}.bak")).is_none());
             assert!(allowed_release_entry(&format!("licenses/extra/{name}")).is_none());
@@ -1506,7 +1527,7 @@ mod tests {
             writer.write_all(b"complete").unwrap();
         }
         let mut zip = ZipArchive::new(writer.finish().unwrap()).unwrap();
-        let offset = zip.by_index(2).unwrap().data_start();
+        let offset = zip.by_index(2).unwrap().data_start().unwrap();
         let mut file = zip.into_inner();
         file.seek(SeekFrom::Start(offset)).unwrap();
         file.write_all(b"partial").unwrap();
@@ -1664,6 +1685,35 @@ mod tests {
             e.file_name().to_string_lossy().starts_with("flint-previous-shaders-")
         }).unwrap();
         assert_eq!(fs::read(backup.path().join(stale[0])).unwrap(), stale[0].as_bytes());
+    }
+
+    #[test]
+    fn the_native_folder_is_updated_beside_either_core_and_nothing_else_in_it() {
+        for folder in ["native", "bin/native"] {
+            for name in NATIVE_FILES {
+                let path = format!("{folder}/{name}");
+                assert_eq!(allowed_release_entry(&path), Some(PathBuf::from(&path)));
+            }
+            for other in ["larp.exe", "data/x", "hustler.exe/x", "../hustler.exe", "", "render.pack"] {
+                let path = format!("{folder}/{other}");
+                assert_eq!(allowed_release_entry(&path), None, "{path}");
+            }
+            assert_eq!(allowed_release_entry(folder), None);
+        }
+    }
+
+    #[test]
+    fn other_projects_cannot_supply_updates() {
+        assert!(allowed_update_url(Source::GitHub.api()));
+        for origin in [
+            "https://git.gtahub.st/ClemEsBot1/vodka-continued/releases",
+            "https://git.gtahub.st/api/v1/repos/ClemEsBot1/vodka-continued/releases",
+            "https://lucia.st/git/ClemEsBot1/vodka-continued/",
+            "https://git.vodka.build", "https://download.vodka.build", "https://codefloe.com",
+        ] {
+            assert!(!allowed_update_url(origin), "{origin}");
+            assert!(!allowed_redirect(&[url(Source::GitHub.api())], &url(origin)), "{origin}");
+        }
     }
 
     #[test]

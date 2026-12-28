@@ -2,7 +2,7 @@ import assert from 'node:assert/strict'
 import test from 'node:test'
 import { Script } from 'node:vm'
 import ts from 'typescript'
-import { runtimeHighlights } from '../src/controls.ts'
+import { runtimeHighlights, segmentedTitleControls } from '../src/controls.ts'
 import { runtimePlan } from '../src/runtimePlan.ts'
 import { launcherScript, statements } from './launcher-source.mjs'
 
@@ -13,7 +13,7 @@ import { launcherScript, statements } from './launcher-source.mjs'
 const names = [
   'eligible', 'candidates', 'automaticRuntimeIds', 'createRuntimeAuto', 'selectedRuntimes', 'settingValue',
   'runtimeDisclosure', 'confirmRuntimeDownload', 'installRuntimeIds', 'finishRuntimeInstall', 'refreshRuntimes',
-  'runRuntimeAction', 'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified',
+  'runRuntimeAction', 'launchProcess', 'isBusyProcess', 'requiredSetupFailure', 'saveConfig', 'isLaunchModified', 'isNvidiaGpu', 'vendor',
   'formatBytes', 'esc',
 ]
 const functions = statements.filter(node => ts.isFunctionDeclaration(node) && names.includes(node.name?.text))
@@ -40,7 +40,7 @@ function fixture(missing = ['dlss', 'streamline']) {
     values: { frame_generation: '2x' }, pendingSettingWrites: {}, configQueue: Promise.resolve(), savingCount: 0,
     structuredClone, updateSyncPill() {}, pathsReady: () => true, flushPendingWrites: async () => {}, telemetry: {},
     renderPane() {}, updateChrome() {}, applyFirstRunPreset() {}, drawRuntimeProgress() {}, updateQuickGraphics() {}, updateFactsBar() {},
-    getLanguage: () => 'en',
+    drawSettingsTabContent() {}, refreshSettingsViewPreservingFocus() {}, getLanguage: () => 'en',
     t: (key, value) => value !== undefined ? key.replace('{0}', String(value)) : key,
     setNotice(text, error) {
       s.notice = text && { text, error }
@@ -72,6 +72,35 @@ function fixture(missing = ['dlss', 'streamline']) {
   s.runtimeAuto = s.createRuntimeAuto()
   return s
 }
+
+test('a saved Frame Warp preference only recommends Latewarp for compatible settings', () => {
+  const s = fixture(['dlss-latewarp'])
+  const ids = () => Array.from(s.selectedRuntimes().pending, pkg => pkg.id)
+  s.hardware = { vendorId: 0x10de, arch: 'ampere' }
+  s.config.launch.dlssInt8 = 'auto-precision'
+  Object.assign(s.values, { frame_warp: 'on', upscaler: 'off' })
+  assert.deepEqual(ids(), [])
+  assert.ok(s.selectedRuntimes().optional.some(pkg => pkg.id === 'dlss-latewarp'))
+  for (const alternate of ['fsr', 'xess']) {
+    Object.assign(s.values, { upscaler: alternate, frame_generator: alternate, frame_generation: '2x' })
+    assert.deepEqual(ids(), [])
+    for (const rate of ['default', 'off']) {
+      s.values.frame_generation = rate
+      assert.deepEqual(ids(), ['dlss-latewarp'])
+    }
+    for (const generator of ['default', 'dlss']) {
+      s.values.frame_generator = generator
+      for (const { value } of segmentedTitleControls.frame_generation) {
+        s.values.frame_generation = value
+        assert.deepEqual(ids(), ['dlss-latewarp'])
+      }
+    }
+  }
+  s.hardware = { vendorId: 0x1002, arch: 'rdna3' }
+  Object.assign(s.values, { upscaler: 'fsr', frame_generation: 'off' })
+  assert.deepEqual(ids(), [])
+  assert.equal(s.values.frame_warp, 'on')
+})
 
 test('startup, settings changes and Play never trigger silent downloads even if autoRuntimes is set true', async () => {
   const s = fixture(['agility', 'sdl', 'dlss', 'streamline'])

@@ -27,6 +27,8 @@ const UNVERIFIED: &str = "Cannot verify all local copies of nvngx_dlssnr.dll";
 const BAD_HASH: &str = "Invalid openNR DLL. Reinstall via Get Runtimes";
 pub(super) const UPDATE: &str = "Update the NVIDIA driver to 610.88 or newer";
 pub(super) const OUT_OF_DATE: u32 = 0xBAD0_000C;
+// The Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
+// direct mode on drivers without Feature 18 support can hang the GPU.
 const MIN_DRIVER: u32 = 61088;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -82,7 +84,12 @@ fn workstation_card(model: &[&str]) -> Option<Card> {
             "500" | "1000" | "2000" | "3000" | "4000" | "4500" | "5000" | "6000",
             "BLACKWELL",
             tail @ ..,
-        ] if matches!(tail, [] | ["GENERATION"]) => Some(Card::Blackwell),
+        ]
+        | ["PRO", "5000", "48GB" | "72GB", "BLACKWELL", tail @ ..]
+            if matches!(tail, [] | ["GENERATION"]) =>
+        {
+            Some(Card::Blackwell)
+        }
         _ => None,
     }
 }
@@ -175,8 +182,8 @@ fn local(path: &Path) -> bool {
     matches!(unsafe { GetDriveTypeW(root.as_ptr()) }, 2 | 3 | 6)
 }
 
-// Pin every checked component against rename and reparse changes until
-// NGX has finished using the search path, including delayed feature loads.
+// Keep the checked path pinned against rename for delayed NGX loads.
+// Only directory handles share writes. The model stays read-only.
 struct LocalCopy {
     _parents: Vec<File>,
     model: File,
@@ -194,26 +201,49 @@ fn check_component(
     Ok(())
 }
 
+fn check_handle(file: &File, directory: bool) -> Result<(), &'static str> {
+    let metadata = file.metadata().map_err(|e| {
+        tracing::warn!(
+            code = e.raw_os_error(),
+            "DLSS neural rendering: cannot read checked attributes"
+        );
+        UNVERIFIED
+    })?;
+    check_component(metadata.file_attributes(), metadata.is_dir(), directory)
+}
+
 fn open_component(path: &Path, directory: bool) -> Result<Option<File>, &'static str> {
+    use windows_sys::Win32::Storage::FileSystem::{FILE_SHARE_READ, FILE_SHARE_WRITE};
+
     const OPEN_REPARSE_POINT: u32 = 0x0020_0000;
     const BACKUP_SEMANTICS: u32 = 0x0200_0000;
     let mut options = OpenOptions::new();
     options
         .read(true)
-        .share_mode(1)
+        .share_mode(FILE_SHARE_READ)
         .custom_flags(OPEN_REPARSE_POINT | BACKUP_SEMANTICS);
     if directory {
-        // Include FILE_LIST_DIRECTORY so the read-only share is enforced
-        // even for an ancestor whose attributes alone would need no share.
-        options.access_mode(0x81); // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+        // Replacing a sibling such as bindings.ini needs FILE_ADD_FILE on its
+        // parent. Keep FILE_LIST_DIRECTORY and deny delete sharing on the path.
+        options
+            .access_mode(0x81) // FILE_READ_ATTRIBUTES | FILE_LIST_DIRECTORY
+            .share_mode(FILE_SHARE_READ | FILE_SHARE_WRITE);
     }
     let file = match options.open(path) {
         Ok(file) => file,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => return Ok(None),
-        Err(_) => return Err(UNVERIFIED),
+        Err(e) => {
+            // The OS error code alone (for example a sharing violation from
+            // another process) makes this report actionable without a path.
+            tracing::warn!(
+                code = e.raw_os_error(),
+                directory,
+                "DLSS neural rendering: cannot open a checked location"
+            );
+            return Err(UNVERIFIED);
+        }
     };
-    let metadata = file.metadata().map_err(|_| UNVERIFIED)?;
-    check_component(metadata.file_attributes(), metadata.is_dir(), directory)?;
+    check_handle(&file, directory)?;
     Ok(Some(file))
 }
 
@@ -234,6 +264,10 @@ fn resolved_path(file: &File) -> Result<PathBuf, &'static str> {
         )
     } as usize;
     if n == 0 || n >= path.len() {
+        tracing::warn!(
+            code = std::io::Error::last_os_error().raw_os_error(),
+            "DLSS neural rendering: cannot resolve a checked file"
+        );
         return Err(UNVERIFIED);
     }
     Ok(std::ffi::OsString::from_wide(&path[..n]).into())
@@ -260,12 +294,90 @@ fn file_id(file: &File) -> Result<[u64; 3], &'static str> {
             size_of_val(&id) as u32,
         )
     };
-    (ok != 0).then_some(id).ok_or(UNVERIFIED)
+    if ok != 0 {
+        return Ok(id);
+    }
+    let id_info = std::io::Error::last_os_error().raw_os_error();
+    // FAT32 and exFAT volumes, common on external game drives, do not
+    // implement FileIdInfo. Fall back to the volume serial and the 64-bit
+    // file index, which identify a file there for as long as it is open,
+    // but only when the volume reports the class as unsupported: any other
+    // failure keeps refusing, as before.
+    if !file_id_unsupported(id_info) {
+        tracing::warn!(id_info, "DLSS neural rendering: cannot identify a checked file");
+        return Err(UNVERIFIED);
+    }
+    #[repr(C)]
+    struct ByHandle {
+        attributes: u32,
+        created: [u32; 2],
+        accessed: [u32; 2],
+        written: [u32; 2],
+        volume: u32,
+        size_high: u32,
+        size_low: u32,
+        links: u32,
+        index_high: u32,
+        index_low: u32,
+    }
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetFileInformationByHandle(file: RawHandle, info: *mut ByHandle) -> i32;
+    }
+    // SAFETY: plain-data BY_HANDLE_FILE_INFORMATION; zero is a valid value.
+    let mut info: ByHandle = unsafe { std::mem::zeroed() };
+    // SAFETY: live handle and a writable structure of the documented layout.
+    if unsafe { GetFileInformationByHandle(file.as_raw_handle(), &mut info) } != 0 {
+        let index = (u64::from(info.index_high) << 32) | u64::from(info.index_low);
+        // Every copy compared here lives on the same volume as its recheck,
+        // so both sides always take the same branch.
+        return Ok([u64::from(info.volume), index, u64::MAX]);
+    }
+    tracing::warn!(
+        id_info,
+        code = std::io::Error::last_os_error().raw_os_error(),
+        "DLSS neural rendering: cannot identify a checked file"
+    );
+    Err(UNVERIFIED)
+}
+
+/// Whether `GetFileInformationByHandleEx(FileIdInfo)` failed because the
+/// file system does not implement that class (FAT32 and exFAT report
+/// `ERROR_INVALID_PARAMETER`; some filter drivers `ERROR_INVALID_FUNCTION`
+/// or `ERROR_NOT_SUPPORTED`), rather than for an access or handle problem.
+fn file_id_unsupported(code: Option<i32>) -> bool {
+    const ERROR_INVALID_FUNCTION: i32 = 1;
+    const ERROR_NOT_SUPPORTED: i32 = 50;
+    const ERROR_INVALID_PARAMETER: i32 = 87;
+    matches!(code, Some(ERROR_INVALID_FUNCTION | ERROR_NOT_SUPPORTED | ERROR_INVALID_PARAMETER))
+}
+
+/// The long form of an existing path. An 8.3 alias such as `C:\Users\RUNNER~1`
+/// (the default `TEMP` of some accounts) names the same local folder, but the
+/// final path of an open handle always uses the long names. Unchanged when
+/// Windows cannot expand it.
+fn long_path(path: &Path) -> PathBuf {
+    use std::os::windows::ffi::OsStrExt;
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetLongPathNameW(short: *const u16, long: *mut u16, len: u32) -> u32;
+    }
+    let wide: Vec<u16> = path.as_os_str().encode_wide().chain(Some(0)).collect();
+    let mut long = vec![0u16; 32768];
+    // SAFETY: a terminated input and a writable buffer of the given length.
+    let n =
+        unsafe { GetLongPathNameW(wide.as_ptr(), long.as_mut_ptr(), long.len() as u32) } as usize;
+    if n == 0 || n >= long.len() {
+        return path.to_owned();
+    }
+    std::ffi::OsString::from_wide(&long[..n]).into()
 }
 
 fn same_location(path: &Path, resolved: &Path) -> bool {
     // The handle uses a verbatim drive prefix even for an ordinary DOS
     // path. Compare the drive and each component, preserving non-UTF8 names.
+    // Short 8.3 components are expanded first; links still differ.
+    let path = &long_path(path);
     let name = |c: Component<'_>| c.as_os_str().to_ascii_lowercase();
     local(resolved)
         && drive_letter(resolved) == drive_letter(path)
@@ -290,7 +402,7 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         parents.push(handle);
     }
     let path = dir.join(RUNTIME);
-    let Some(model) = open_component(&path, false)? else {
+    let Some(model) = open_pinned_model(&path, &parents)? else {
         return Ok(None);
     };
     if !same_location(&path, &resolved_path(&model)?) {
@@ -300,6 +412,18 @@ fn local_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
         _parents: parents,
         model,
     }))
+}
+
+fn open_pinned_model(path: &Path, parents: &[File]) -> Result<Option<File>, &'static str> {
+    let Some(model) = open_component(path, false)? else {
+        return Ok(None);
+    };
+    // Recheck the held directories for reparse points now that the open
+    // model keeps the path nonempty.
+    for parent in parents {
+        check_handle(parent, true)?;
+    }
+    Ok(Some(model))
 }
 
 fn verify_copy(dir: &Path) -> Result<Option<LocalCopy>, &'static str> {
@@ -333,7 +457,10 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     let dir = program.join("dlss-nr-compat");
     let copy = local_copy(&dir)?.ok_or(MISSING)?;
     // Hash the pinned file itself. Never reopen by name to read the bytes.
-    let hash = digest::sha256(&copy.model).ok_or(UNVERIFIED)?;
+    let hash = digest::sha256(&copy.model).ok_or_else(|| {
+        tracing::warn!("DLSS neural rendering: cannot hash the openNR runtime");
+        UNVERIFIED
+    })?;
     if !digest::allowed(&hash) {
         return Err(BAD_HASH);
     }
@@ -342,26 +469,7 @@ fn compatibility(program: &Path) -> Result<Compatibility, &'static str> {
     Ok(Compatibility { copy, path })
 }
 
-// NvAPI_SYS_GetDriverAndBranchVersion (nvapi_interface.h). The minimum
-// follows the Windows driver gate in OptiScaler-NR-PreSR-MFG #60. Forcing
-// direct mode on drivers without Feature 18 support can hang the GPU.
-fn driver_version() -> Option<u32> {
-    let query = crate::reflex::interface().ok()?;
-    // SAFETY: NvAPI's initialized query interface, no reference taken.
-    let ptr = unsafe { query(0x2926_AAAD) };
-    if ptr.is_null() {
-        return None;
-    }
-    let mut version = 0;
-    let mut branch = [0u8; 64];
-    // SAFETY: NvU32* and NvAPI_ShortString outputs of this query.
-    let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = unsafe { std::mem::transmute(ptr) };
-    // SAFETY: both outputs have the sizes declared by NVAPI.
-    let status = unsafe { get(&mut version, branch.as_mut_ptr()) };
-    (status == 0 && version != 0).then_some(version)
-}
-
-#[derive(Default, Clone, Copy)]
+#[derive(Debug, Default, Clone, Copy)]
 struct Capabilities {
     available: Option<i32>,
     needs_driver: Option<i32>,
@@ -372,12 +480,19 @@ impl Capabilities {
     fn needs_update(self) -> bool {
         self.needs_driver.is_some_and(|v| v != 0) || self.init_result == Some(OUT_OF_DATE)
     }
+
+    /// NGX reported nothing about feature 18: no availability, no driver
+    /// requirement and no init result.
+    fn silent(self) -> bool {
+        self.available.is_none() && self.needs_driver.is_none() && self.init_result.is_none()
+    }
 }
 
 #[derive(Debug, PartialEq, Eq)]
 enum Route {
     SignedNgx,
     OpenNrDirect,
+    SignedDirect,
 }
 
 fn select(
@@ -389,8 +504,17 @@ fn select(
     if driver.is_some_and(|v| v < MIN_DRIVER) || caps.needs_update() {
         return Err(UPDATE);
     }
+    if signed && card == Card::Blackwell && caps.init_result.is_some_and(|result| !succeeded(result)) {
+        return Err("NGX reported a DLSS 5 initialization error");
+    }
     if signed && caps.available == Some(1) {
         return Ok(Route::SignedNgx);
+    }
+    if signed && card == Card::Blackwell && caps.silent() {
+        // The floor was checked above. Unknown driver versions cannot
+        // establish that initializing the signed model directly is safe.
+        driver.ok_or("Cannot verify NVIDIA driver version for direct mode")?;
+        return Ok(Route::SignedDirect);
     }
     if matches!(card, Card::Legacy | Card::Ada) {
         // A missing driver version cannot establish that direct mode is safe.
@@ -513,7 +637,7 @@ fn dlss_fg_count(wanted: u32, running: Option<crate::dlssfg::Generator>, active:
 
 struct Selection {
     evidence: Evidence,
-    _signed: Vec<LocalCopy>,
+    _signed: Vec<Compatibility>,
     compat: Option<Compatibility>,
     ngx: &'static Ngx,
 }
@@ -552,21 +676,38 @@ fn discover(host: &Host) -> Result<Selection, &'static str> {
     let program = exe.parent().ok_or("Cannot locate the program folder")?;
     // An absent signed model can permit compatibility. An invalid signature
     // or redirect anywhere NGX can search always stops both paths.
-    let copies = signed_copies(
+    let mut copies = signed_copies(
         program,
         ngx.model_dir.as_deref(),
         &ngx.extra_dirs,
-        verify_copy,
+        |dir| {
+            Ok(verify_copy(dir)?.map(|copy| Compatibility {
+                copy,
+                path: dir.join(RUNTIME),
+            }))
+        },
     )?;
-    let driver = driver_version();
+    let driver = crate::dlss::driver_version();
     if driver.is_some_and(|v| v < MIN_DRIVER) {
         return Err(UPDATE);
     }
     let caps = Parameters::new(ngx)?.probe();
+    tracing::info!(
+        ?card,
+        ?driver,
+        signed_copies = copies.len(),
+        available = ?caps.available,
+        needs_updated_driver = ?caps.needs_driver,
+        feature_init_result = ?caps.init_result.map(|v| format!("{v:#x}")),
+        "DLSS neural rendering: NGX capability probe"
+    );
     let route = select(card, !copies.is_empty(), driver, caps)?;
     let compat = match route {
         Route::SignedNgx => None,
         Route::OpenNrDirect => Some(compatibility(program)?),
+        // Reuse the first verified handle in NGX search order. Every other
+        // copy stays pinned too, including across subsequent F10 toggles.
+        Route::SignedDirect => Some(copies.remove(0)),
     };
     tracing::info!(?route, ?driver, "DLSS neural rendering: selected runtime");
     Ok(Selection {
@@ -606,14 +747,14 @@ pub(super) struct Calls {
 // retirement path with a drop recorder in place of the loaded module.
 pub(super) enum Backend<Owner = direct::Session> {
     SignedNgx(Calls),
-    OpenNrDirect(Calls, Owner),
+    Direct(Calls, Owner),
 }
 
 impl<Owner> Backend<Owner> {
     fn call<T>(&self, call: impl FnOnce(&Calls) -> T) -> T {
         match self {
             Self::SignedNgx(calls) => call(calls),
-            Self::OpenNrDirect(calls, _) => caller::scoped(|| call(calls)),
+            Self::Direct(calls, _) => caller::scoped(|| call(calls)),
         }
     }
 }
@@ -623,18 +764,31 @@ impl Backend {
     pub(super) fn open(host: &Host) -> Result<Option<Self>, String> {
         let selection = selection(host)?;
         let ngx = selection.ngx;
+        let signed_ngx = || Self::SignedNgx(Calls {
+            create: ngx.create,
+            evaluate: ngx.evaluate,
+            release: ngx.release,
+        });
         match &selection.compat {
-            None => Ok(Some(Self::SignedNgx(Calls {
-                create: ngx.create,
-                evaluate: ngx.evaluate,
-                release: ngx.release,
-            }))),
+            None => Ok(Some(signed_ngx())),
             Some(compat) => {
                 if selection.evidence.blocked() {
                     return Ok(None);
                 }
-                let (calls, session) = direct::Session::open(compat, &host.device, ngx)?;
-                Ok(Some(Self::OpenNrDirect(calls, session)))
+                // Selection is cached, but each new session owns a fresh
+                // capability map. Honor changes before loading the DLL.
+                let caps = Parameters::new(ngx)?;
+                let probe = caps.probe();
+                let evidence = &selection.evidence;
+                if evidence.route == Route::SignedDirect {
+                    if select(evidence.card, true, evidence.driver, probe)? == Route::SignedNgx {
+                        return Ok(Some(signed_ngx()));
+                    }
+                } else if probe.needs_update() {
+                    return Err(UPDATE.into());
+                }
+                let (calls, session) = direct::Session::open(compat, &host.device, caps)?;
+                Ok(Some(Self::Direct(calls, session)))
             }
         }
     }
@@ -728,6 +882,34 @@ mod tests {
     use super::*;
 
     #[test]
+    fn file_index_fallback_only_for_unsupported_file_id_info() {
+        // FAT32 / exFAT and filter drivers that lack FileIdInfo.
+        for code in [1, 50, 87] {
+            assert!(file_id_unsupported(Some(code)), "{code}");
+        }
+        // Access denied, invalid handle, sharing violation, no code: keep refusing.
+        for code in [Some(5), Some(6), Some(32), Some(0), None] {
+            assert!(!file_id_unsupported(code), "{code:?}");
+        }
+    }
+
+    #[test]
+    fn a_short_alias_names_the_same_location() {
+        // Windows gives its long-named folders an 8.3 alias where the volume
+        // has them on. Without one there is nothing to compare.
+        let Some(drive) = std::env::var_os("SystemDrive") else { return };
+        let root = PathBuf::from(drive).join(r"\");
+        let (short, long) = (root.join("PROGRA~1"), root.join("Program Files"));
+        if !short.is_dir() || !long.is_dir() {
+            return;
+        }
+        let resolved = resolved_path(&open_component(&long, true).unwrap().unwrap()).unwrap();
+        assert!(same_location(&short, &resolved));
+        assert!(!same_location(&short.join("Common Files"), &resolved));
+        assert!(!same_location(&root.join("Windows"), &resolved));
+    }
+
+    #[test]
     fn retired_handles_release_through_their_creator_before_shutdown() {
         use crate::dlss::{LAYOUTS, Params};
         use std::cell::RefCell;
@@ -775,7 +957,7 @@ mod tests {
             release,
         };
         let ngx = Arc::new(Backend::<Owner>::SignedNgx(calls(signed)));
-        let compat = Arc::new(Backend::OpenNrDirect(calls(direct), Owner));
+        let compat = Arc::new(Backend::Direct(calls(direct), Owner));
         // Opaque IDs, never dereferenced. The retirement queue owns the
         // last reference to both sessions after the presenter lets go.
         let feature = |session: &Arc<Backend<Owner>>, id: usize| Feature {
@@ -968,6 +1150,9 @@ mod tests {
             "RTX PRO 60000 Blackwell",
             "RTX PRO 7000 Blackwell",
             "RTX 5000 Blackwell",
+            "RTX PRO 5000 72 GB Blackwell",
+            "RTX PRO 5000 96GB Blackwell",
+            "RTX PRO 4000 72GB Blackwell",
             "",
         ] {
             assert_eq!(card(Vendor::Nvidia, false, name), None, "{name}");
@@ -1008,6 +1193,8 @@ mod tests {
             "RTX PRO 4000 Blackwell SFF Edition",
             "RTX PRO 4500 Blackwell",
             " nvidia RTX pro  5000 Blackwell Generation Laptop GPU ",
+            "NVIDIA RTX PRO 5000 48GB Blackwell",
+            "NVIDIA RTX PRO 5000 72GB Blackwell",
             "NVIDIA RTX PRO 6000 Blackwell Workstation Edition",
             "RTX PRO 6000 Blackwell Max-Q Workstation Edition",
         ];
@@ -1113,17 +1300,74 @@ mod tests {
                 init_result: Some(UNSUPPORTED),
                 ..Default::default()
             };
+            // NGX names an init error without reporting availability.
+            let init_error = Capabilities {
+                init_result: Some(UNSUPPORTED),
+                ..Default::default()
+            };
             for signed in [false, true] {
-                for caps in [Capabilities::default(), unsupported] {
+                for caps in [Capabilities::default(), unsupported, init_error] {
                     let fallback = select(adapter, signed, Some(61088), caps);
-                    if expected == Card::Blackwell {
-                        assert!(fallback.is_err(), "{name} must stay signed-NGX-only");
-                    } else {
-                        assert_eq!(fallback, Ok(Route::OpenNrDirect));
+                    match (expected, signed) {
+                        // Blackwell runs only the vendor-signed model: through
+                        // NGX when offered, directly only when NGX is silent,
+                        // never when NGX reports the feature unavailable.
+                        (Card::Blackwell, true) if caps.silent() => {
+                            assert_eq!(fallback, Ok(Route::SignedDirect), "{name}")
+                        }
+                        (Card::Blackwell, true) => {
+                            assert!(fallback.is_err() && fallback != Err(MISSING), "{name}")
+                        }
+                        (Card::Blackwell, false) => assert_eq!(fallback, Err(MISSING), "{name}"),
+                        (Card::Legacy | Card::Ada, _) => {
+                            assert_eq!(fallback, Ok(Route::OpenNrDirect), "{name}")
+                        }
                     }
                 }
             }
         }
+    }
+
+    #[test]
+    fn signed_direct_requires_a_known_driver_and_complete_ngx_silence() {
+        let choose = |driver, caps| select(Card::Blackwell, true, driver, caps);
+        let silent = Capabilities::default();
+        assert!(choose(None, silent).is_err());
+        assert_eq!(choose(Some(61087), silent), Err(UPDATE));
+        assert_eq!(choose(Some(61088), silent), Ok(Route::SignedDirect));
+        assert_eq!(select(Card::Blackwell, false, Some(61088), silent), Err(MISSING));
+        for available in [None, Some(0), Some(1)] {
+            for needs_driver in [None, Some(0), Some(1)] {
+                for init_result in [None, Some(0), Some(1), Some(0xBAD0_0001), Some(OUT_OF_DATE)] {
+                    let caps = Capabilities { available, needs_driver, init_result };
+                    let result = choose(Some(61664), caps);
+                    if needs_driver == Some(1) || init_result == Some(OUT_OF_DATE) {
+                        assert_eq!(result, Err(UPDATE));
+                    } else if init_result == Some(0xBAD0_0001) {
+                        assert!(result.is_err());
+                    } else if available == Some(1) {
+                        assert_eq!(result, Ok(Route::SignedNgx));
+                        assert_eq!(choose(None, caps), Ok(Route::SignedNgx));
+                    } else if available.is_none() && needs_driver.is_none() && init_result.is_none() {
+                        assert_eq!(result, Ok(Route::SignedDirect));
+                    } else {
+                        assert!(result.is_err(), "{caps:?}");
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn invalid_signed_model_stops_discovery_even_with_a_silent_driver() {
+        let root = std::env::temp_dir().join(format!("larp-nr-invalid-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let dll = root.join(RUNTIME);
+        std::fs::write(&dll, b"not a signed model").unwrap();
+        let result = signed_copies(&root, None, &[], verify_copy);
+        std::fs::remove_file(dll).unwrap();
+        std::fs::remove_dir(root).unwrap();
+        assert!(matches!(result, Err(INVALID)));
     }
 
     #[test]
@@ -1220,6 +1464,52 @@ mod tests {
                 assert!(compatibility(&link).is_err());
             }
         }
+    }
+
+    #[test]
+    fn model_pins_reject_a_file_as_a_directory_at_open_and_recheck() {
+        let exe = std::env::current_exe().unwrap();
+        assert!(matches!(open_component(&exe, true), Err(NOT_LOCAL)));
+
+        // Supply a wrong-type handle after a valid one to exercise the second
+        // check without racing a filesystem change or requiring symlink rights.
+        let parent = open_component(exe.parent().unwrap(), true)
+            .unwrap()
+            .unwrap();
+        let wrong = File::open(&exe).unwrap();
+        assert!(matches!(
+            open_pinned_model(&exe, &[parent, wrong]),
+            Err(NOT_LOCAL)
+        ));
+    }
+
+    #[test]
+    fn pinned_directory_allows_bindings_replacement_but_keeps_the_model_read_only() {
+        let root = std::env::temp_dir().join(format!("larp-nr-bindings-{}", std::process::id()));
+        std::fs::create_dir(&root).unwrap();
+        let model = root.join(RUNTIME);
+        let bindings = root.join("bindings.ini");
+        let tmp = root.join("bindings.ini.new");
+        std::fs::write(&model, b"test model").unwrap();
+        std::fs::write(&bindings, b"old").unwrap();
+
+        let parent = open_component(&root, true).unwrap().unwrap();
+        let file = open_pinned_model(&model, std::slice::from_ref(&parent))
+            .unwrap()
+            .unwrap();
+        // Match the F10 save path: replace the old file while NR still holds both handles.
+        std::fs::write(&tmp, b"new").unwrap();
+        std::fs::rename(&tmp, &bindings).unwrap();
+        assert_eq!(std::fs::read(&bindings).unwrap(), b"new");
+        assert!(OpenOptions::new().write(true).open(&model).is_err());
+        assert!(std::fs::rename(&model, root.join("moved.dll")).is_err());
+        drop(file);
+        assert!(std::fs::rename(&root, root.with_extension("moved")).is_err());
+
+        drop(parent);
+        std::fs::remove_file(bindings).unwrap();
+        std::fs::remove_file(model).unwrap();
+        std::fs::remove_dir(root).unwrap();
     }
 
     #[test]

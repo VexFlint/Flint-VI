@@ -30,11 +30,11 @@ include!(concat!(env!("OUT_DIR"), "/shipped_shaders.rs"));
 
 pub(crate) const SHADOW_OD: &str = "nvidia-od/191ecaed66eea3b1.compute.dxil";
 
-// The published v0.7.7 pack (updated water replacement shaders, unchanged in v0.7.8).
+// The v0.9.1 shader pack with the seven local shadow programs of Vodka Continued 1.0.2.
 // Pin one digest over the sorted release manifest (name, NUL, binary SHA-256), including
 // the guarded variant. Regenerate with bundled_shader_fingerprint when shipping changed
 // replacements. Launcher-only builds never read Cargo's DXC outputs.
-const SHADER_PACK_SHA256: &str = "07c01fdb1554eda6d3cd1116d094bc9f6fa619722bcd6c1bfff40d2850d57ebf";
+const SHADER_PACK_SHA256: &str = "deb938a8200e6a427f759059dfe86c88d961a10a40a33e8f929628a6359a7a94";
 
 fn shader_fingerprint(dir: &Path, names: &[&str]) -> Result<String> {
     shader_fingerprint_with(dir, names, |_| None)
@@ -87,6 +87,12 @@ fn bundled_names() -> Vec<&'static str> {
 
 fn bundled_fingerprint(dir: &Path) -> Result<String> {
     shader_fingerprint(dir, &bundled_names())
+}
+
+/// Every file of this release's pack with its exact contents, variant included.
+fn bundled_pack_complete(dir: &Path, expected: &str) -> bool {
+    // The game loads extra files too, and the digest does not cover them.
+    bundled_fingerprint(dir).is_ok_and(|hash| hash == expected) && only_bundled_members(dir)
 }
 
 // The v0.7.1 updater copied the new DXIL but skipped these declarations.
@@ -176,7 +182,11 @@ fn compare_cores(selected: &Path, sibling: &Path, launcher_build: &'static str) 
 
 /// Runtimes whose release is known, to name them when they are selected
 /// with a newer launcher. v0.6.0 rejects the four newer declaration types.
-const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[("88d765f72692-20261211220843", "v0.6.0")];
+const KNOWN_OLD_RUNTIMES: &[(&str, &str)] = &[
+    ("88d765f72692-20261211220843", "v0.6.0"),
+    ("7fc1ea06e380-20261219040349", "v0.8.0"),
+    ("da4549a76632-20261219050901", "v0.8.1"),
+];
 
 /// Whether the selected runtime comes from the same build as this launcher,
 /// which embeds the declarations it may restore.
@@ -204,7 +214,7 @@ impl SelectedRuntime {
             Self::Paired => format!("build {}", env!("VODKA_BUILD_ID")),
             Self::Unpaired(None) => "a runtime without a readable build ID".to_owned(),
             Self::Unpaired(Some(id)) => match KNOWN_OLD_RUNTIMES.iter().find(|(known, _)| known == id) {
-                Some((_, version)) => format!("Flint {version} (build {id})"),
+                Some((_, version)) => format!("VODKA {version} (build {id})"),
                 None => format!("build {id}"),
             },
         }
@@ -339,16 +349,97 @@ pub(crate) fn repair_bundled_promoted_sidecars(config: &Config, root: &Path) {
     }
 }
 
+// The launcher knows the release pack exactly. A different stamp is a
+// confirmed mismatch, while a custom build may already support wide tiles.
+fn shader_pack_issue(
+    fingerprint: Result<String>,
+    launcher_build: &str,
+    runtime: impl FnOnce() -> Option<SelectedRuntime>,
+) -> Option<Check> {
+    let issue = match fingerprint {
+        Ok(hash) if hash == SHADER_PACK_SHA256 => {
+            if launcher_build == "dev" {
+                return None;
+            }
+            let runtime = runtime()?;
+            let pack = format!("shader-replace matches launcher build {launcher_build} (9-bit wide-tile format).");
+            let (status, detail) = match runtime {
+                SelectedRuntime::Paired => return None,
+                SelectedRuntime::Unpaired(Some(_)) => (Status::Bad, format!(
+                    "{pack} The selected flint-vi.exe is {}. Mixing tile formats across releases causes horizontal \
+                     shadow striping and broken lighting. Select flint-vi.exe and shader-replace from the same release.",
+                    runtime.describe()
+                )),
+                SelectedRuntime::Unpaired(None) => (Status::Warn, format!(
+                    "{pack} The selected flint-vi.exe has no matching release stamp (custom/dev build). \
+                     A core based on VODKA v0.8.1 or older causes horizontal shadow striping with this pack. \
+                     If shadows or lighting look wrong, restore the official flint-vi.exe from this release."
+                )),
+            };
+            return Some(Check::new("shaders", "Shader replacements", status, detail));
+        }
+        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
+        Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
+    };
+    Some(Check::new("shaders", "Shader replacements", Status::Bad, format!(
+        "{issue} Restore the entire shader-replace folder from the matching release."
+    )))
+}
+
+fn bundled_shader_issue(config: &Config, dir: &Path, launcher_build: &str) -> Option<Check> {
+    shader_pack_issue(bundled_fingerprint(dir), launcher_build, || {
+        // Like core_mismatch, leave wrapped installation validation to the
+        // platform. A missing selection belongs to the core path check.
+        let exe = &config.paths.larp_exe;
+        if crate::platform::WRAPPED || !exe.is_file() {
+            return None;
+        }
+        Some(SelectedRuntime::of(crate::updater::installed_build_id(exe), launcher_build))
+    })
+}
+
+/// Older shader files are right for an older flint-vi.exe. A known other release
+/// is the subject of [`core_mismatch`], so only judge this launcher's own core
+/// and builds without a stamp.
+fn old_custom_shaders(config: &Config, root: &Path, launcher_build: &str) -> Option<Check> {
+    let check = shaders::check_old_custom_folder(config, root)?;
+    let runtime = crate::updater::installed_build_id(&config.paths.larp_exe);
+    (!matches!(SelectedRuntime::of(runtime, launcher_build), SelectedRuntime::Unpaired(Some(_)))).then_some(check)
+}
+
+/// Read-only preflight for Play and Prepare Shaders. Health also checks
+/// integrity on dev launchers, but never pairs them by release stamp.
+pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: &str) -> Option<String> {
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return Some(check.detail);
+    }
+    let dir = root.join("shader-replace");
+    if launcher_build == "dev"
+        || (!config.paths.shader_replace.as_os_str().is_empty() && config.paths.shader_replace != dir)
+        || !dir.is_dir()
+        || dir.join(".vodka-build").exists()
+    {
+        return None;
+    }
+    bundled_shader_issue(config, &dir, launcher_build).map(|issue| issue.detail)
+}
+
 // Keep the existing foreign-file cleanup separate. Damaged shipped files
 // need to be restored, never offered to the user as safe to delete.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
+    let dir = root.join("shader-replace");
+    let launcher_build = env!("VODKA_BUILD_ID");
+    if let Some(check) = old_custom_shaders(config, root, launcher_build) {
+        return check;
+    }
+    if !config.paths.shader_replace.as_os_str().is_empty()
+        && (launcher_build == "dev" || config.paths.shader_replace != dir)
+    {
         return shaders::check_shader_replace(config, root);
     }
-    let dir = root.join("shader-replace");
     let repair = restore_promoted_sidecars(config, &dir);
     let mut check = shaders::check_shader_replace(config, root);
-    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").is_dir() {
+    if !dir.is_dir() || check.fix.is_some() || dir.join(".vodka-build").exists() {
         return check;
     }
     if check.status != Status::Ok {
@@ -363,22 +454,15 @@ pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
         }
         return check;
     }
-    let issue = match bundled_fingerprint(&dir) {
-        Ok(hash) if hash == SHADER_PACK_SHA256 => {
-            if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
-                RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
-            }) {
-                check.status = Status::Warn;
-                check.detail = format!("Retired shader file {retired} found. Restore shader-replace from the matching release.");
-            }
-            return check;
-        }
-        Ok(_) => "One or more files differ from the bundled shader pack.".to_owned(),
-        Err(error) => format!("Cannot verify the bundled shader pack ({error})."),
-    };
-    check.status = Status::Bad;
-    check.fix = None;
-    check.detail = format!("{issue} Restore the entire shader-replace folder from the matching release.");
+    if let Some(issue) = bundled_shader_issue(config, &dir, launcher_build) {
+        return issue;
+    }
+    if let Some(retired) = SHIPPED_SHADERS.iter().find(|name| {
+        RELEASE_SHADERS.binary_search(name).is_err() && dir.join(name).is_file()
+    }) {
+        check.status = Status::Warn;
+        check.detail = format!("Retired shader file {retired} found. Restore shader-replace from the matching release.");
+    }
     check
 }
 
@@ -532,6 +616,40 @@ pub(crate) fn check_preset(facts: &Facts, console: &str, texture: &str) -> Optio
     })
 }
 
+/// Advisory memory-channel check from SMBIOS locators. Returns `None` when the
+/// locators do not identify a channel, so an unknown layout never warns.
+#[cfg(any(windows, test))]
+pub(crate) fn check_memory_channels(modules: &[crate::memory::MemoryModule]) -> Option<Check> {
+    use crate::memory::ChannelLayout;
+
+    let title = "Memory channels";
+    match crate::memory::layout(modules) {
+        ChannelLayout::Unknown => None,
+        ChannelLayout::Single => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Info,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        )),
+        ChannelLayout::SameChannel(channel) => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Warn,
+            format!(
+                "Firmware reports {} modules on channel {}. Check the motherboard manual for dual-channel slot placement.",
+                modules.len(),
+                channel,
+            ),
+        )),
+        ChannelLayout::Multi { modules: count, channels } => Some(Check::new(
+            "memory_channels",
+            title,
+            Status::Ok,
+            format!("Memory channels: {count} modules in {channels} channels."),
+        )),
+    }
+}
+
 /// Files of the game dump whose absence the title asserts on.
 const GAME_FILES: &[(&str, &str)] = &[
     (
@@ -650,7 +768,7 @@ mod tests {
     fn setup_runner_rejects_invalid_checks_and_fixes() {
         let temp = tempfile::tempdir().unwrap();
         let title = temp.path().join(crate::config::GAME_EXE);
-        let launcher = temp.path().join("VODKA-Launcher.exe");
+        let launcher = temp.path().join("Flint-Launcher.exe");
         let missing = temp.path().join("missing.exe");
         fs::write(&title, b"fixture").unwrap();
         fs::write(&launcher, b"fixture").unwrap();
@@ -853,6 +971,22 @@ mod shared_tests {
         bundled_fingerprint(dir).unwrap()
     }
 
+    #[test]
+    fn a_complete_pack_holds_this_release_and_nothing_else() {
+        let temp = tempfile::tempdir().unwrap();
+        let dir = temp.path().join("shader-replace");
+        assert!(!bundled_pack_complete(&dir, ""), "a folder that cannot be listed");
+        let expected = fixture_pack(&dir);
+        assert!(bundled_pack_complete(&dir, &expected));
+        assert!(!bundled_pack_complete(&dir, SHADER_PACK_SHA256));
+        for extra in ["0123456789abcdef.hlsl", "0123456789abcdef.compute.dxil", ".shader-pack-version"] {
+            fs::write(dir.join(extra), b"extra").unwrap();
+            assert!(!bundled_pack_complete(&dir, &expected), "{extra}");
+            fs::remove_file(dir.join(extra)).unwrap();
+        }
+        assert!(bundled_pack_complete(&dir, &expected));
+    }
+
     fn remove_sidecars(dir: &Path) -> Vec<&'static str> {
         let names: Vec<_> = PROMOTED_SIDECARS.iter().map(|&(name, _)| name).collect();
         for name in &names {
@@ -929,7 +1063,7 @@ mod shared_tests {
         let skipped = repair(&dir, &expected, old.clone());
         assert_eq!(skipped, SidecarRepair::OtherRuntime(old));
         let note = skipped.note().unwrap();
-        assert!(note.contains("Flint v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
+        assert!(note.contains("VODKA v0.6.0") && note.contains(OLD_RUNTIME), "{note}");
         assert_eq!(listing(&dir), before);
 
         // Even a launcher paired with its runtime never writes into it.
@@ -1009,7 +1143,7 @@ mod shared_tests {
         remove_sidecars(&bundled);
         let before = listing(&bundled);
         config.paths.shader_replace.clear();
-        config.paths.larp_exe = temp.path().join("vodka.exe");
+        config.paths.larp_exe = temp.path().join("flint-vi.exe");
         repair_bundled_promoted_sidecars(&config, temp.path());
         assert_eq!(listing(&bundled), before);
         let check = check_shader_replace(&config, temp.path());
@@ -1028,7 +1162,7 @@ mod shared_tests {
         const CURRENT: &str = "926b76cb0a93-20261215054955";
         let temp = tempfile::tempdir().unwrap();
         let selected = temp.path().join("custom.exe");
-        let sibling = temp.path().join("vodka.exe");
+        let sibling = temp.path().join("flint-vi.exe");
         let stamp = |file: &Path, id: &str| {
             fs::write(file, format!("MZ\0VODKA-BUILD-ID:{id};")).unwrap();
         };
@@ -1042,7 +1176,7 @@ mod shared_tests {
         assert!(check().unwrap().bundled.is_none());
         stamp(&sibling, OLD_RUNTIME);
         assert!(check().unwrap().bundled.is_none());
-        assert!(compare_cores(&sibling, &temp.path().join("./vodka.exe"), CURRENT).unwrap().bundled.is_none());
+        assert!(compare_cores(&sibling, &temp.path().join("./flint-vi.exe"), CURRENT).unwrap().bundled.is_none());
         stamp(&sibling, CURRENT);
         let offer = check().unwrap();
         assert_eq!(offer.selected, selected);
@@ -1145,6 +1279,47 @@ mod shared_tests {
     }
 
     #[test]
+    fn wide_tile_pack_requires_matching_release_and_warns_on_custom_cores() {
+        let launcher = "123456789abc-20261220123456";
+        let check = |runtime| shader_pack_issue(Ok(SHADER_PACK_SHA256.to_owned()), launcher, || runtime);
+        assert!(check(Some(SelectedRuntime::Paired)).is_none());
+        assert!(check(None).is_none());
+        for (id, version) in [
+            ("7fc1ea06e380-20261219040349", "v0.8.0"),
+            ("da4549a76632-20261219050901", "v0.8.1"),
+            ("abcdef123456-20261214000000", "build"),
+        ] {
+            let issue = check(Some(SelectedRuntime::of(Some(id.to_owned()), launcher))).unwrap();
+            assert_eq!(issue.status, Status::Bad);
+            assert!(issue.fix.is_none());
+            for term in [launcher, version, id, "9-bit", "horizontal shadow striping", "same release"] {
+                assert!(issue.detail.contains(term), "{}", issue.detail);
+            }
+        }
+        let temp = tempfile::tempdir().unwrap();
+        let exe = temp.path().join("flint-vi.exe");
+        for bytes in ["MZ", "MZ\0VODKA-BUILD-ID:dev;"] {
+            fs::write(&exe, bytes).unwrap();
+            let runtime = SelectedRuntime::of(crate::updater::installed_build_id(&exe), launcher);
+            let issue = check(Some(runtime)).unwrap();
+            assert_eq!(issue.status, Status::Warn);
+            assert!(issue.fix.is_none());
+            for term in [launcher, "custom/dev", "v0.8.1 or older", "horizontal shadow striping", "official flint-vi.exe"] {
+                assert!(issue.detail.contains(term), "{}", issue.detail);
+            }
+        }
+    }
+
+    #[test]
+    fn dev_launchers_and_mismatched_packs_skip_the_runtime_scan() {
+        let unasked = || panic!("must not scan the runtime");
+        assert!(shader_pack_issue(Ok(SHADER_PACK_SHA256.to_owned()), "dev", unasked).is_none());
+        let issue = shader_pack_issue(Ok("other".to_owned()), "release", unasked).unwrap();
+        assert_eq!(issue.status, Status::Bad);
+        assert!(issue.fix.is_none() && issue.detail.contains("differ"));
+    }
+
+    #[test]
     fn bundled_integrity_errors_never_offer_cleanup_or_restrict_custom_packs() {
         let temp = tempfile::tempdir().unwrap();
         let dir = temp.path().join("shader-replace");
@@ -1162,7 +1337,13 @@ mod shared_tests {
         fs::remove_file(dir.join("2dc364df5d3278b8.compute.dxil")).unwrap();
         let check = check_shader_replace(&config, temp.path());
         assert!(check.detail.contains("Orphaned") && check.fix.is_none());
-        config.paths.shader_replace = dir;
+        config.paths.shader_replace = dir.clone();
+        // Naming the bundled directory explicitly must not bypass a release
+        // check. A genuinely separate override still belongs to the user.
+        let status = if env!("VODKA_BUILD_ID") == "dev" { Status::Ok } else { Status::Bad };
+        assert_eq!(check_shader_replace(&config, temp.path()).status, status);
+        config.paths.shader_replace = temp.path().join("custom");
+        fs::rename(dir, &config.paths.shader_replace).unwrap();
         assert_eq!(check_shader_replace(&config, temp.path()).status, Status::Ok);
     }
 
@@ -1180,6 +1361,71 @@ mod shared_tests {
         assert_eq!(recommended_preset(10.0), Some(("series-s", "default")));
         assert_eq!(recommended_preset(12.0), None);
         assert_eq!(recommended_preset(0.0), None);
+    }
+
+    #[test]
+    fn memory_channel_check_is_advisory_and_only_warns_on_same_channel() {
+        let module = |locator: &str, bank: &str| crate::memory::MemoryModule {
+            locator: locator.into(),
+            bank: bank.into(),
+            capacity_bytes: 8 << 30,
+            speed_mts: 3200,
+            memory_type: 0x1a,
+            form_factor: 0x09,
+            ..Default::default()
+        };
+        assert!(check_memory_channels(&[]).is_none());
+        assert!(check_memory_channels(&[module("DIMM 0", "BANK 0")]).is_none());
+        let mut soldered = module("DIMM 0", "P0 CHANNEL A");
+        soldered.form_factor = 0x0b;
+        assert!(check_memory_channels(&[soldered]).is_none());
+        let intel = module("Controller0-ChannelA-DIMM1", "");
+        let other = module("Controller1-ChannelA-DIMM1", "");
+        assert_eq!(check_memory_channels(&[intel.clone(), other]).unwrap().status, Status::Ok);
+        assert!(check_memory_channels(&[intel, module("ChannelA-DIMM0", "")]).is_none());
+        assert!(check_memory_channels(&[
+            module("DIMM 0", "BANK 0"),
+            module("DIMM 1", "BANK 0"),
+        ])
+        .is_none());
+
+        let single = check_memory_channels(&[module("DIMM 0", "P0 CHANNEL A")]).unwrap();
+        assert_eq!(single.id, "memory_channels");
+        assert_eq!(single.title, "Memory channels");
+        assert_eq!(single.status, Status::Info);
+        assert_eq!(
+            single.detail,
+            "One memory module detected. If your system supports dual-channel memory, consider adding a matching module.",
+        );
+
+        let same = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(same.status, Status::Warn);
+        assert_eq!(
+            same.detail,
+            "Firmware reports 2 modules on channel A. Check the motherboard manual for dual-channel slot placement.",
+        );
+
+        let dual = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(dual.status, Status::Ok);
+        assert_eq!(dual.detail, "Memory channels: 2 modules in 2 channels.");
+
+        let four = check_memory_channels(&[
+            module("DIMM_A1", "BANK 0"),
+            module("DIMM_A2", "BANK 0"),
+            module("DIMM_B1", "BANK 0"),
+            module("DIMM_B2", "BANK 0"),
+        ])
+        .unwrap();
+        assert_eq!(four.status, Status::Ok);
+        assert_eq!(four.detail, "Memory channels: 4 modules in 2 channels.");
     }
 
     #[test]

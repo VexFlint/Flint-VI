@@ -1,6 +1,9 @@
 //! Manage the core's two native search locations and VISE's independent loader.
 //! Only rename files discovered in a fresh scan. Never load a mod into the launcher.
 
+pub(crate) mod profiles;
+pub(crate) mod quit_game;
+
 use std::{
     collections::{HashMap, HashSet},
     env, fs,
@@ -14,14 +17,19 @@ use sha2::{Digest, Sha256};
 
 use crate::config::Config;
 
+pub mod updates;
+
 #[derive(Debug, Serialize)]
 #[serde(rename_all = "camelCase")]
 pub struct ModList {
     pub folders: Vec<ModFolder>,
     pub mods: Vec<ModEntry>,
     pub vise: Option<Vise>,
+    /// Not offered on Linux.
+    pub quit_game: Option<quit_game::QuitGame>,
     pub no_mods: bool,
     pub warnings: Vec<String>,
+    pub updates: HashMap<PathBuf, Option<updates::Source>>,
 }
 
 #[derive(Debug, Serialize)]
@@ -58,6 +66,20 @@ pub struct Vise {
     pub watch: bool,
     pub plugins: Vec<ViseItem>,
     pub scripts: Vec<ViseItem>,
+    /// Mods in one folder each. None when there is no such folder and the
+    /// installed VISE does not say that it loads them.
+    pub packages: Option<VisePackages>,
+}
+
+#[derive(Debug, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct VisePackages {
+    pub dir: PathBuf,
+    /// The installed VISE says that it loads packages.
+    pub supported: bool,
+    pub items: Vec<ViseItem>,
+    /// Folders VISE would skip: no usable `vise.mod.json`.
+    pub unreadable: Vec<String>,
 }
 
 #[derive(Debug, Serialize)]
@@ -66,7 +88,12 @@ pub struct ViseItem {
     pub enabled: bool,
     pub size: u64,
     pub conflict: bool,
-    #[serde(skip)]
+    /// A package's own name and version.
+    #[serde(skip_serializing_if = "String::is_empty")]
+    pub title: String,
+    /// The program files a package loads.
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub native: Vec<String>,
     path: PathBuf,
 }
 
@@ -101,7 +128,7 @@ fn is_reparse_point(attributes: u32) -> bool {
 }
 
 // symlink_metadata also sees dangling links, which must never count as free names.
-fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
+pub(crate) fn metadata(path: &Path) -> Result<Option<fs::Metadata>> {
     let meta = match fs::symlink_metadata(path) {
         Ok(meta) => meta,
         Err(e) if e.kind() == io::ErrorKind::NotFound => return Ok(None),
@@ -360,6 +387,8 @@ fn scan(dir: &Path, vise_ext: Option<&str>) -> Result<Vec<ViseItem>> {
                 path,
                 size: meta.len(),
                 conflict: false,
+                title: String::new(),
+                native: Vec::new(),
             });
         }
     }
@@ -566,6 +595,13 @@ struct ViseConfig {
     watch: bool,
 }
 
+impl ViseConfig {
+    /// VISE looks for packages beside its scripts folder.
+    fn packages(&self) -> PathBuf {
+        self.scripts.with_file_name("packages")
+    }
+}
+
 fn relative_dir(root: &Path, value: &str) -> Result<PathBuf> {
     ensure!(
         !value.starts_with(['/', '\\']),
@@ -585,6 +621,107 @@ fn relative_dir(root: &Path, value: &str) -> Result<PathBuf> {
     ensure!(path != root, "VISE needs a subfolder");
     check_dir(&path)?;
     Ok(path)
+}
+
+/// `vise.mod.json`, as far as the list needs it (VISE's modding guide).
+#[derive(serde::Deserialize)]
+struct Manifest {
+    schema: String,
+    id: String,
+    #[serde(default)]
+    name: String,
+    #[serde(default)]
+    version: String,
+    #[serde(default)]
+    plugins: Vec<String>,
+}
+
+/// VISE's rule for a package's id, which is also its folder's name.
+fn package_id(id: &str) -> bool {
+    let reserved = ["lib", "examples", ".data", ".disabled"];
+    safe_name(id)
+        && id.len() <= 64
+        && id.starts_with(|c: char| c.is_ascii_alphanumeric())
+        && id.chars().all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | '-'))
+        && !id.contains("..")
+        && !reserved.iter().any(|name| id.eq_ignore_ascii_case(name))
+}
+
+fn manifest(dir: &Path, id: &str) -> Result<Manifest> {
+    let bytes = read_optional(&dir.join("vise.mod.json"), 256 * 1024)?.context("No vise.mod.json")?;
+    let text = std::str::from_utf8(&bytes)?.trim_start_matches('\u{feff}');
+    let manifest: Manifest = serde_json::from_str(text)?;
+    ensure!(manifest.schema == "vise.mod.v1" && manifest.id == id && package_id(id), "Not a package");
+    Ok(manifest)
+}
+
+/// Whether the installed VISE lists packages among its features. Its guide
+/// asks launchers to read that, not the version.
+fn loads_packages(dir: &Path) -> bool {
+    #[derive(serde::Deserialize)]
+    struct Bundle {
+        #[serde(default)]
+        features: Vec<String>,
+    }
+    read_optional(&dir.join("vise-bundle.json"), 256 * 1024)
+        .ok()
+        .flatten()
+        .and_then(|bytes| {
+            let text = std::str::from_utf8(&bytes).ok()?;
+            serde_json::from_str::<Bundle>(text.trim_start_matches('\u{feff}')).ok()
+        })
+        .is_some_and(|bundle| bundle.features.iter().any(|f| f == "packages"))
+}
+
+/// The mods in `packages`, one folder each, and in its `.disabled`.
+fn packages(dir: &Path, supported: bool) -> Result<Option<VisePackages>> {
+    if !check_dir(dir)? {
+        return Ok(supported.then(|| VisePackages {
+            dir: dir.to_owned(),
+            supported,
+            items: Vec::new(),
+            unreadable: Vec::new(),
+        }));
+    }
+    let (mut items, mut unreadable) = (Vec::<ViseItem>::new(), Vec::new());
+    for enabled in [true, false] {
+        let folder = if enabled { dir.to_owned() } else { dir.join(".disabled") };
+        if !check_dir(&folder)? {
+            continue;
+        }
+        for entry in fs::read_dir(&folder)? {
+            let entry = entry?;
+            let Ok(id) = entry.file_name().into_string() else {
+                continue;
+            };
+            if id.starts_with('.') || !entry.file_type()?.is_dir() {
+                continue;
+            }
+            let path = entry.path();
+            let Ok(manifest) = manifest(&path, &id) else {
+                unreadable.push(id);
+                continue;
+            };
+            let name = if manifest.name.trim().is_empty() { &id } else { manifest.name.trim() };
+            items.push(ViseItem {
+                title: format!("{name} {}", manifest.version.trim()).trim_end().to_owned(),
+                native: manifest.plugins,
+                name: id,
+                enabled,
+                size: 0,
+                conflict: false,
+                path,
+            });
+        }
+    }
+    let ids: Vec<_> = items.iter().map(|item| item.name.to_lowercase()).collect();
+    for item in &mut items {
+        let id = item.name.to_lowercase();
+        item.conflict = ids.iter().filter(|other| **other == id).count() > 1;
+    }
+    items.sort_by_key(|item| item.title.to_lowercase());
+    unreadable.sort();
+    Ok(Some(VisePackages { dir: dir.to_owned(), supported, items, unreadable }))
 }
 
 // Mirror the relevant core_config.cpp keys, BOM, case and inline comment rules.
@@ -649,13 +786,19 @@ fn vise(config: &Config, warnings: &mut Vec<String>) -> Result<Option<Vise>> {
             Vec::new()
         }
     };
+    let (plugins, scripts) = (read(&settings.plugins, "asi"), read(&settings.scripts, "luau"));
+    let packages = packages(&settings.packages(), loads_packages(dir)).unwrap_or_else(|e| {
+        warnings.push(format!("{}: {e:#}", settings.packages().display()));
+        None
+    });
     Ok(Some(Vise {
         dir: dir.to_owned(),
         enabled,
         can_toggle,
         watch: settings.watch,
-        plugins: read(&settings.plugins, "asi"),
-        scripts: read(&settings.scripts, "luau"),
+        plugins,
+        scripts,
+        packages,
         plugins_dir: settings.plugins,
         scripts_dir: settings.scripts,
     }))
@@ -676,8 +819,12 @@ pub fn list(config: &Config) -> ModList {
     ModList {
         folders,
         mods,
+        // Flint's own pause menu has Exit Game, so this download is not offered.
+        // Who has it already can still turn it off here.
+        quit_game: quit_game::status(vise.as_ref()).filter(|quit| quit.installed),
         vise,
         warnings,
+        updates: HashMap::new(),
         no_mods: env::var("LARP_NO_MODS").is_ok_and(|s| s.trim() == "1"),
     }
 }
@@ -704,12 +851,12 @@ pub fn open_target(config: &Config, kind: &str) -> Result<PathBuf> {
     let dir = match kind {
         "default" => runner(config)?.join("mods"),
         "extra" => return extra_dir(config)?.context("No extra mods folder selected"),
-        "plugins" | "scripts" => {
+        "plugins" | "scripts" | "packages" => {
             let settings = vise_config(vise_root(config)?.context("VISE is not installed")?)?;
-            if kind == "plugins" {
-                settings.plugins
-            } else {
-                settings.scripts
+            match kind {
+                "plugins" => settings.plugins,
+                "scripts" => settings.scripts,
+                _ => settings.packages(),
             }
         }
         _ => bail!("Unknown mods folder"),
@@ -777,7 +924,8 @@ fn move_file(from: &Path, to: &Path) -> Result<()> {
         );
     }
     ensure!(
-        metadata(from)?.is_some_and(|m| m.is_file()),
+        // A package moves as a whole folder.
+        metadata(from)?.is_some_and(|m| m.is_file() || m.is_dir()),
         "File disappeared. Refresh and try again."
     );
     ensure!(metadata(to)?.is_none(), "{} already exists", to.display());
@@ -830,16 +978,25 @@ pub fn set_vise_enabled(config: &Config, enabled: bool) -> Result<()> {
 
 pub fn set_vise_item_enabled(config: &Config, kind: &str, name: &str, enabled: bool) -> Result<()> {
     let settings = vise_config(vise_root(config)?.context("VISE is not installed")?)?;
-    let (folder, ext) = match kind {
-        "plugin" => (settings.plugins, "asi"),
-        "script" => (settings.scripts, "luau"),
-        _ => bail!("Unknown VISE item kind"),
+    let (folder, items) = if kind == "package" {
+        ensure!(package_id(name), "Invalid VISE {kind} name");
+        let dir = settings.packages();
+        let found = packages(&dir, false)?.map_or_else(Vec::new, |found| found.items);
+        (dir, found)
+    } else {
+        let (folder, ext) = match kind {
+            "plugin" => (settings.plugins, "asi"),
+            "script" => (settings.scripts, "luau"),
+            _ => bail!("Unknown VISE item kind"),
+        };
+        ensure!(
+            safe_name(name) && ext_is(name, ext),
+            "Invalid VISE {kind} name"
+        );
+        let found = scan(&folder, Some(ext))?;
+        (folder, found)
     };
-    ensure!(
-        safe_name(name) && ext_is(name, ext),
-        "Invalid VISE {kind} name"
-    );
-    let item = scan(&folder, Some(ext))?
+    let item = items
         .into_iter()
         .find(|i| i.name == name)
         .context("VISE item no longer listed. Refresh and try again.")?;
@@ -873,7 +1030,7 @@ mod tests {
             let temp = tempfile::tempdir().unwrap();
             let root = temp.path().join("runner");
             let mut config = Config::default();
-            config.paths.larp_exe = root.join("vodka.exe");
+            config.paths.larp_exe = root.join("flint-vi.exe");
             config.paths.mods_dir = temp.path().join("user mods");
             config.paths.game_dir = temp.path().join("game");
             for dir in [&root, &config.paths.mods_dir, &config.paths.game_dir] {
@@ -897,6 +1054,173 @@ mod tests {
             );
             fs::write(self.root.join(PROXY), proxy).unwrap();
         }
+    }
+
+    #[test]
+    fn profiles_restore_native_vise_and_script_choices_after_restart() -> Result<()> {
+        use profiles::{Action, edit};
+        let f = Fixture::new();
+        f.install_vise();
+        let base = f._temp.path();
+        for folder in ["mods", "plugins", "scripts"] {
+            fs::create_dir(f.root.join(folder))?;
+        }
+        let default_file = f.root.join("mods/test.dll");
+        let extra_file = f.config.paths.mods_dir.join("test.dll");
+        fs::write(&default_file, b"default")?;
+        fs::write(&extra_file, b"extra")?;
+        fs::write(f.root.join("plugins/game.asi"), b"plugin")?;
+        fs::write(f.root.join("scripts/game.luau.off"), b"script")?;
+        fs::write(f.root.join("scripts/active.luau"), b"original")?;
+        let config = edit(base, f.config, Action::Create("Patrol".into()))?;
+        let fresh = list(&config);
+        assert!(config.launch.disable_native_mods);
+        assert_eq!(fresh.mods.len(), 2);
+        assert!(fresh.mods.iter().all(|m| !m.enabled));
+        let vise = fresh.vise.unwrap();
+        assert!(!vise.enabled);
+        assert!(vise.plugins.iter().chain(&vise.scripts).all(|m| !m.enabled));
+        assert!(f.root.join("scripts/game.luau.off").exists());
+        set_enabled(&config, &extra_file.with_extension("dll.disabled"), true)?;
+        set_vise_item_enabled(&config, "script", "game.luau", true)?;
+        fs::write(f.root.join("mods/new.asi"), b"new")?;
+        let config = edit(base, config, Action::Select("Default".into()))?;
+        assert!(!config.launch.disable_native_mods);
+        assert!(default_file.exists() && extra_file.exists());
+        assert!(f.root.join("mods/new.asi.disabled").exists());
+        assert!(f.root.join(PROXY).exists());
+        assert!(f.root.join("plugins/game.asi").exists());
+        assert!(f.root.join("scripts/.disabled/game.luau").exists());
+        assert!(f.root.join("scripts/active.luau").exists());
+        let restored: Config =
+            serde_json::from_slice(&fs::read(base.join("launcher-config.json"))?)?;
+        let config = edit(base, restored, Action::Select("Patrol".into()))?;
+        assert!(config.launch.disable_native_mods);
+        assert!(!default_file.exists() && extra_file.exists());
+        assert!(f.root.join("mods/new.asi").exists());
+        assert!(f.root.join(PROXY_OFF).exists());
+        assert!(f.root.join("plugins/.disabled/game.asi").exists());
+        assert!(f.root.join("scripts/game.luau").exists());
+        assert!(f.root.join("scripts/.disabled/active.luau").exists());
+        let config = edit(base, config, Action::Create("Empty".into()))?;
+        assert!(!extra_file.exists() && !f.root.join("scripts/game.luau").exists());
+        let config = edit(base, config, Action::Select("Patrol".into()))?;
+        assert!(extra_file.exists() && f.root.join("scripts/game.luau").exists());
+        let config = edit(base, config, Action::Delete)?;
+        let config = edit(base, config, Action::Select("Empty".into()))?;
+        edit(base, config, Action::Delete)?;
+        assert_eq!(profiles::summary(base)?.active, "Default");
+        assert!(default_file.exists());
+        Ok(())
+    }
+
+    #[test]
+    fn packages_are_listed_toggled_as_one_folder_and_kept_in_profiles() -> Result<()> {
+        use profiles::{Action, edit};
+        let f = Fixture::new();
+        f.install_vise();
+        let dir = f.root.join("packages");
+        let shown = |config: &Config| list(config).vise.unwrap().packages;
+        // Neither a folder nor a VISE that loads packages: nothing to show.
+        assert!(shown(&f.config).is_none());
+        fs::write(f.root.join("vise-bundle.json"), br#"{"features":["later","packages"]}"#)?;
+        assert!(shown(&f.config).is_some_and(|p| p.supported && p.items.is_empty()));
+        let add = |id: &str, text: &str| -> Result<()> {
+            fs::create_dir_all(dir.join(id).join("scripts"))?;
+            fs::write(dir.join(id).join("scripts/main.luau"), b"print(1)")?;
+            Ok(fs::write(dir.join(id).join("vise.mod.json"), text)?)
+        };
+        add("deliveries", "\u{feff}{\"schema\":\"vise.mod.v1\",\"id\":\"deliveries\",\"name\":\"Night Deliveries\",\"version\":\"1.2\",\"plugins\":[\"plugins/a.asi\"],\"new\":1}")?;
+        add("plain", r#"{"schema":"vise.mod.v1","id":"plain"}"#)?;
+        add("renamed", r#"{"schema":"vise.mod.v1","id":"original"}"#)?;
+        add("broken", "{")?;
+        fs::create_dir(dir.join("no manifest"))?;
+        fs::write(dir.join("readme.txt"), [])?;
+        let found = shown(&f.config).unwrap();
+        let titles: Vec<_> = found.items.iter().map(|i| (i.title.as_str(), i.enabled, i.native.len())).collect();
+        assert_eq!(titles, [("Night Deliveries 1.2", true, 1), ("plain", true, 0)]);
+        assert_eq!(found.unreadable, ["broken", "no manifest", "renamed"]);
+        assert!(list(&f.config).warnings.is_empty(), "a broken package does not lock the profiles");
+
+        set_vise_item_enabled(&f.config, "package", "deliveries", false)?;
+        assert!(dir.join(".disabled/deliveries/scripts/main.luau").exists() && !dir.join("deliveries").exists());
+        assert!(set_vise_item_enabled(&f.config, "package", "deliveries", false).is_err());
+        for name in ["../plain", "renamed", ".disabled", ""] {
+            assert!(set_vise_item_enabled(&f.config, "package", name, false).is_err(), "{name}");
+        }
+        let base = f._temp.path();
+        let config = edit(base, f.config, Action::Create("Free".into()))?;
+        assert!(shown(&config).unwrap().items.iter().all(|i| !i.enabled));
+        set_vise_item_enabled(&config, "package", "deliveries", true)?;
+        let config = edit(base, config, Action::Select("Default".into()))?;
+        let enabled = |config: &Config| -> Vec<_> {
+            shown(config).unwrap().items.into_iter().filter(|i| i.enabled).map(|i| i.name).collect()
+        };
+        assert_eq!(enabled(&config), ["plain"]);
+        let config = edit(base, config, Action::Select("Free".into()))?;
+        assert_eq!(enabled(&config), ["deliveries"]);
+
+        // Two copies leave no clear switch, and nothing is overwritten.
+        fs::create_dir_all(dir.join(".disabled/deliveries"))?;
+        fs::copy(dir.join("deliveries/vise.mod.json"), dir.join(".disabled/deliveries/vise.mod.json"))?;
+        assert!(shown(&config).unwrap().items.iter().filter(|i| i.conflict).count() == 2);
+        assert!(set_vise_item_enabled(&config, "package", "deliveries", false).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn old_launcher_rewrites_preserve_custom_and_default_selections() -> Result<()> {
+        use profiles::{Action, edit, summary};
+        let f = Fixture::new();
+        let base = f._temp.path();
+        let path = f.config.paths.mods_dir.join("one.dll");
+        fs::write(&path, b"live")?;
+        let mut config = edit(base, f.config, Action::Create("Custom".into()))?;
+        for (active, next) in [("Custom", "Default"), ("Default", "Custom")] {
+            let sidecar = base.join("mod-profiles.json");
+            let before = fs::read(&sidecar)?;
+            // Simulate the old read/save cycle with the unchanged Config schema.
+            let bytes = fs::read(base.join("launcher-config.json"))?;
+            assert!(
+                serde_json::from_slice::<serde_json::Value>(&bytes)?
+                    .get("modProfiles")
+                    .is_none()
+            );
+            assert_eq!(config.launch.disable_native_mods, active == "Custom");
+            config = serde_json::from_slice(&bytes)?;
+            config.language = "de".into();
+            config.save(base)?;
+            assert_eq!(before, fs::read(sidecar)?);
+            assert_eq!(summary(base)?.active, active);
+            config = edit(base, config, Action::Select(next.into()))?;
+            assert_eq!(path.exists(), next == "Default");
+            assert_eq!(config.launch.disable_native_mods, next == "Custom");
+        }
+        let config = edit(base, config, Action::Delete)?;
+        assert!(path.exists());
+        assert!(edit(base, config, Action::Select("Custom".into())).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn profile_conflicts_and_invalid_names_preserve_the_active_files() -> Result<()> {
+        use profiles::{Action, edit};
+        let f = Fixture::new();
+        let base = f._temp.path();
+        let path = f.config.paths.mods_dir.join("a.dll");
+        fs::write(&path, b"live")?;
+        let config = edit(base, f.config, Action::Create("Free".into()))?;
+        set_enabled(&config, &path.with_extension("dll.disabled"), true)?;
+        for name in ["default", " FREE ", " ", "bad\nname"] {
+            assert!(edit(base, config.clone(), Action::Create(name.into())).is_err());
+        }
+        let config = edit(base, config, Action::Rename("Patrol".into()))?;
+        let before = fs::read(base.join("launcher-config.json"))?;
+        fs::write(path.with_extension("dll.disabled"), b"parked")?;
+        assert!(edit(base, config, Action::Select("Default".into())).is_err());
+        assert_eq!(fs::read(path)?, b"live");
+        assert_eq!(fs::read(base.join("launcher-config.json"))?, before);
+        Ok(())
     }
 
     #[test]
