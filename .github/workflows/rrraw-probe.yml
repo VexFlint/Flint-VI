@@ -1,7 +1,7 @@
 name: rrraw probe
 on:
   push:
-    branches: ['diag/rehearsal']
+    branches: ['diag/none']
 permissions:
   contents: read
 jobs:
