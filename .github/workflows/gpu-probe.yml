@@ -1,0 +1,47 @@
+name: GPU test probe
+on:
+  push:
+    branches: ['diag/dxc-versions']
+permissions:
+  contents: read
+jobs:
+  probe:
+    strategy:
+      fail-fast: false
+      matrix:
+        side: [flint, vodka]
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: line-tables-only
+      RUST_BACKTRACE: 1
+      TEST: larp_gpu
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+          ref: ${{ matrix.side == 'vodka' && '53ed9997' || '0bf5a845' }}
+          fetch-depth: 0
+      - shell: powershell
+        run: .\scripts\fetch-ffx.ps1
+      - name: Build
+        shell: powershell
+        run: cargo test --locked -p larp-gpu --lib --no-run
+      - name: Run
+        shell: pwsh
+        env:
+          TEMP: ${{ runner.temp }}
+          TMP: ${{ runner.temp }}
+        run: |
+          $PSNativeCommandUseErrorActionPreference = $false; $ErrorActionPreference = 'Continue'
+          $exe = Get-ChildItem target\debug\deps\larp_gpu-*.exe | Select-Object -First 1
+          Set-Location crates\larp-gpu
+          $env:CARGO_MANIFEST_DIR = (Get-Location).Path
+          $skip = 'resource::idle::tests::default_off_skips_stamps','resource::idle::tests::only_noted_idle_copies_lower_and_next_use_raises_once','resource::placed_unmap_tests::last_anchor_detaches_views_and_tick_reaps_after_copy_release','rr::tests::gather_clears_stale_gap_even_when_rr_is_off' | ForEach-Object { '--skip'; $_ }
+          function Say($n, $o, $c) { "== $n exit $c"; $o | Select-String -Pattern 'FAILED|panicked|^test result' | Select-Object -Last 40 | ForEach-Object { $_.Line } }
+          $o = & $exe.FullName 2>&1 | ForEach-Object { "$_" }; Say 'all' $o $LASTEXITCODE; "last: "; $o | Select-Object -Last 4
+          $o = & $exe.FullName @skip 2>&1 | ForEach-Object { "$_" }; Say 'upstream skips' $o $LASTEXITCODE; "last: "; $o | Select-Object -Last 4
+          $o = & $exe.FullName @skip rrraw 2>&1 | ForEach-Object { "$_" }; Say 'rrraw only' $o $LASTEXITCODE; "last: "; $o | Select-Object -Last 4
+          $o = & $exe.FullName @skip --test-threads=1 2>&1 | ForEach-Object { "$_" }; Say 'one thread' $o $LASTEXITCODE; "last: "; $o | Select-Object -Last 4
+          exit 0
