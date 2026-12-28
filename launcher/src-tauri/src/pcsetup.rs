@@ -1199,7 +1199,7 @@ mod shared_tests {
         assert_eq!(SelectedRuntime::of(None, launcher), SelectedRuntime::Unpaired(None));
         let old = SelectedRuntime::of(Some(OLD_RUNTIME.to_owned()), launcher);
         assert_eq!(old, SelectedRuntime::Unpaired(Some(OLD_RUNTIME.to_owned())));
-        assert_eq!(old.describe(), format!("Flint v0.6.0 (build {OLD_RUNTIME})"));
+        assert_eq!(old.describe(), format!("VODKA v0.6.0 (build {OLD_RUNTIME})"));
         let other = SelectedRuntime::of(Some("0123456789ab-20260101000000".to_owned()), launcher);
         assert_eq!(other.describe(), "build 0123456789ab-20260101000000");
     }

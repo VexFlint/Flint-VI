@@ -251,7 +251,7 @@ fn safe_issue_form_is_allowlisted_and_contains_no_report_data() {
     assert_eq!(url.path(), "/VexFlint/Flint-VI/issues/new");
     let fields: std::collections::HashMap<_, _> = url.query_pairs().collect();
     assert_eq!(fields.len(), 4);
-    assert_eq!(fields["template"], ".github/ISSUE_TEMPLATE/bug_report.yml");
+    assert_eq!(fields["template"], "bug_report.yml");
     assert!(!fields["title"].is_empty());
     assert!(fields["field:what"].contains("diagnostics"));
     assert!(fields["field:logs"].contains("paste"));

@@ -69,6 +69,7 @@ struct Opt {
     env: Option<(String, f64)>,
 }
 
+#[cfg(test)]
 fn definitions() -> impl Iterator<Item = &'static Setting> {
     SETTINGS.iter()
 }

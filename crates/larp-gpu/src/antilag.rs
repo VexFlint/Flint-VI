@@ -845,9 +845,9 @@ mod tests {
     fn anti_lag_starts_off_is_asked_and_yields_to_framegen() {
         // Off until the settings ask; asking loads nothing.
         assert!(!wanted());
-        set(true);
+        set(Some(true));
         assert!(wanted());
-        set(false);
+        set(Some(false));
         assert!(!wanted());
 
         assert!(!should_run(false, false));

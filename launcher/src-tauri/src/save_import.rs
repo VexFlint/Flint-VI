@@ -1326,7 +1326,9 @@ mod tests {
         assert_eq!(fs::read(source.join(TITLE).join("settings.ini")).unwrap(), b"fps=60\n");
         assert_eq!(fs::read(source.join(TITLE).join(LEGACY)).unwrap(), b"story");
         // A different one already there is kept beside the new one.
+        // An import needs a folder without saves, so the first ones go first.
         fs::write(&settings, b"fps=30\n").unwrap();
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         import_saves(&source, &current).unwrap();
         assert_eq!(fs::read(&settings).unwrap(), b"fps=60\n");
         assert_eq!(
@@ -1336,6 +1338,7 @@ mod tests {
         // No settings.ini in the source: the destination's is left alone.
         fs::remove_file(source.join(TITLE).join("settings.ini")).unwrap();
         fs::write(&settings, b"mine\n").unwrap();
+        fs::remove_dir_all(current.join(TITLE).join("saves")).unwrap();
         assert!(!import_saves(&source, &current).unwrap().contains("settings.ini"));
         assert_eq!(fs::read(&settings).unwrap(), b"mine\n");
     }
@@ -1353,6 +1356,7 @@ mod tests {
             fs::write(source.join(TITLE).join("settings.ini"), incoming).unwrap();
             import_saves(&source, &current).unwrap();
             assert_eq!(fs::read_to_string(&settings).unwrap(), incoming);
+            fs::remove_dir_all(title.join("saves")).unwrap();
         }
         let kept = |name| fs::read(title.join(name)).unwrap();
         assert_eq!(kept("settings.ini.before-import"), b"original\n");
