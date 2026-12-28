@@ -1,0 +1,78 @@
+name: DXC pinned probe
+on:
+  push:
+    branches: ['diag/dxc-versions']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 30
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - name: Install pinned DXC 1.8.2502.11 (Windows SDK 10.0.26100.7705)
+        shell: powershell
+        run: |
+          $ErrorActionPreference = 'Stop'
+          $cab = Join-Path $env:RUNNER_TEMP 'winsdk-26100.7705-dxc-x64.cab'
+          $dir = Join-Path $env:RUNNER_TEMP 'dxc-1.8.2502.11'
+          $raw = Join-Path $dir 'raw'
+          New-Item -ItemType Directory -Force $dir, $raw | Out-Null
+          $url = 'https://download.microsoft.com/download/f4b30f2a-4fc3-430e-9b03-c842b5f5f9f1/KIT_BUNDLE_WINDOWSSDK_MEDIACREATION/Installers/69661e20556b3ca9456b946c2c881ddd.cab'
+          & curl.exe --location --fail --silent --show-error --retry 3 --proto '=https' --proto-redir '=https' --output $cab $url
+          if ($LASTEXITCODE -ne 0) { throw "Failed to download DXC CAB from $url" }
+          $cabHash = (Get-FileHash -Algorithm SHA256 -LiteralPath $cab).Hash.ToLowerInvariant()
+          if ($cabHash -ne 'bef5b038fce288fa1db234bd61c3e450abecc02f5a386248625073a83010f61e') {
+            throw "DXC CAB SHA-256 mismatch: got $cabHash"
+          }
+          # The cabinet names its files by File-table id; each id maps to one x64 binary.
+          $files = @(
+            @{ Id = 'filb889b0e10830470b9f1da3e84804cee8'; Name = 'dxc.exe';        Sha = '7c6918a0e2d4e437629fa8549f5ce800970494780f363bbbe1e3d3034f435aee' },
+            @{ Id = 'fil442d0713260d878d23aca514abb8ff99'; Name = 'dxcompiler.dll'; Sha = '78b5e21a91707b4a567ef281a519c52a45b709561202f54c5ad79c5a315847ed' },
+            @{ Id = 'fila13d4b141dc54816256f6d8409862777'; Name = 'dxil.dll';       Sha = '77e039c905030a641e53658a008b74e90635a5ea9b6b79eabd0f2003bdfca59a' }
+          )
+          foreach ($f in $files) {
+            & expand.exe $cab "-F:$($f.Id)" $raw | Out-Null
+            if ($LASTEXITCODE -ne 0) { throw "expand.exe failed for $($f.Id)" }
+            $dst = Join-Path $dir $f.Name
+            Move-Item -LiteralPath (Join-Path $raw $f.Id) -Destination $dst -Force
+            $actual = (Get-FileHash -Algorithm SHA256 -LiteralPath $dst).Hash.ToLowerInvariant()
+            if ($actual -ne $f.Sha) { throw "$($f.Name) SHA-256 mismatch: got $actual, expected $($f.Sha)" }
+            $sig = Get-AuthenticodeSignature -LiteralPath $dst
+            if ($sig.Status -ne 'Valid' -or $sig.SignerCertificate.Subject -notmatch '(^|, )(CN|O)=Microsoft Corporation(,|$)') {
+              throw "$($f.Name) is not validly signed by Microsoft Corporation (status $($sig.Status), subject $($sig.SignerCertificate.Subject))"
+            }
+          }
+          Remove-Item -Recurse -Force $cab, $raw
+          # build.rs skips a shader whose .dxil is newer than its source and never
+          # records which compiler made it: start from an empty output folder.
+          if (Test-Path -LiteralPath 'target\shader-replace') { Remove-Item -Recurse -Force 'target\shader-replace' }
+          $dxc = Join-Path $dir 'dxc.exe'
+          $dxil = Join-Path $dir 'dxil.dll'
+          "DXC=$dxc" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "LARP_DXIL=$dxil" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          Write-Host "Pinned DXC=$dxc"
+          & $dxc --version
+
+      - name: Compile every shader with both
+        shell: pwsh
+        run: |
+          $kit = 'C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\dxc.exe'
+          Get-FileHash $kit, (Join-Path (Split-Path $kit) dxcompiler.dll), (Join-Path (Split-Path $kit) dxil.dll) | ForEach-Object { "$($_.Hash) $($_.Path)" }
+          Invoke-WebRequest https://api.nuget.org/v3-flatcontainer/microsoft.direct3d.dxc/1.9.2602.17/microsoft.direct3d.dxc.1.9.2602.17.nupkg -OutFile $env:RUNNER_TEMP\n.zip
+          "nupkg $((Get-FileHash $env:RUNNER_TEMP\n.zip).Hash)"
+          Get-Content .github/dxc-wanted.txt | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $h, $f = $_ -split ' '; $stem = (Split-Path $f -Leaf) -replace '\.dxil$',''
+            $src = Get-ChildItem shaders -Recurse -Filter "$stem.hlsl"
+            $prof = @{ pixel='ps_6_6'; vertex='vs_6_6'; mesh='ms_6_6'; compute='cs_6_6' }[($stem -split '\.')[1]]
+            $opts = if ($f -match 'nvidia-od') { ,'-Od' } else { '-O3','-Od' }
+            $hit = @()
+            foreach ($s in $src) { foreach ($o in $opts) { foreach ($t in @(@('pinned', $env:DXC), @('1.9.2602.17', $using:kit))) {
+              $out = "$env:RUNNER_TEMP\$([guid]::NewGuid()).dxil"
+              & $t[1] -nologo -T $prof -E main -HV 2021 $o -Qstrip_reflect (Resolve-Path $s.FullName -Relative) -Fo $out 2>$null
+              if ((Test-Path $out) -and (Get-FileHash $out).Hash -eq $h) { $hit += "$($t[0])$o" }
+            } } }
+            "RESULT $f $(if ($hit) { $hit -join ',' } else { 'NONE' }) sources=$(@($src).Count)"
+          }

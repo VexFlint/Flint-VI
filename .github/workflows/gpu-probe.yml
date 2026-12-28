@@ -21,7 +21,7 @@ jobs:
       - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           persist-credentials: false
-          ref: ${{ matrix.side == 'vodka' && '53ed9997' || '0bf5a845' }}
+          ref: ${{ matrix.side == 'vodka' && '53ed9997baef85e850350df3c2cb2074ce408785' || '0bf5a845b6e7dc0a9303b722ebc415250e2f0802' }}
           fetch-depth: 0
       - shell: powershell
         run: .\scripts\fetch-ffx.ps1
