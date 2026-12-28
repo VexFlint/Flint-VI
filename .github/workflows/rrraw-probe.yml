@@ -1,0 +1,32 @@
+name: rrraw probe
+on:
+  push:
+    branches: ['diag/rehearsal']
+permissions:
+  contents: read
+jobs:
+  probe:
+    runs-on: windows-latest
+    timeout-minutes: 40
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: "0"
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - shell: powershell
+        run: .\scripts\fetch-ffx.ps1
+      - shell: powershell
+        run: cargo test --locked -p larp-gpu --lib --no-run
+      - shell: pwsh
+        run: |
+          $ErrorActionPreference = 'Continue'; $PSNativeCommandUseErrorActionPreference = $false
+          $exe = (Get-ChildItem target\debug\deps\larp_gpu-*.exe | Select-Object -First 1).FullName
+          Set-Location crates\larp-gpu; $env:CARGO_MANIFEST_DIR = (Get-Location).Path
+          $tests = & $exe --list rrraw:: | Where-Object { $_ -match ': test$' } | ForEach-Object { $_ -replace ': test$','' }
+          $tests | ForEach-Object -ThrottleLimit 4 -Parallel {
+            $o = & $using:exe --exact $_ 2>&1 | ForEach-Object { "$_" }; $c = $LASTEXITCODE
+            $why = ($o | Select-String 'panicked' -Context 0,1 | Select-Object -First 1); "PROBE $c $_ $(if ($why) { $why.Context.PostContext[0] })"
+          }
+          exit 0
