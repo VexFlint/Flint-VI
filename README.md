@@ -3,10 +3,11 @@
 > [!CAUTION]
 > **Fake website: do not download anything from `vodkacontinued[.]com`.** It is not ours. Its download is malware that steals passwords and logins ([VirusTotal](https://www.virustotal.com/gui/file/5fd4bf582d4bf479d95cd5d4a48f1201251135c5c3bb425d085d44e63f3bc936)).
 >
-> **Vodka Continued has only two official websites:**
+> **Vodka Continued has only two official websites (and a fluxer):**
 >
 > - GTA Hub: <https://git.gtahub.st/ClemEsBot1/vodka-continued>
 > - CodeFloe: <https://codefloe.com/ClemEsBot1/vodka-continued>
+> - Fluxer: <https://fluxer.gg/YJWuNBDf>
 >
 > **There will never be another one.** Any other website that says it is official is fake, whatever its name.
 >
