@@ -76,6 +76,8 @@ pub(super) struct RunReport {
     pub(super) started: u64,
     pub(super) unknown_prepare: bool,
     pub(super) compatibility_mode: bool,
+    /// Why PengVIn did not start the game, in its words.
+    pub(super) refused: Option<String>,
     pub(super) diagnostics: Diagnostics,
 }
 
@@ -246,7 +248,15 @@ impl Runner {
         {
             anyhow::bail!(why);
         }
-        let mut first = planned(&ctx, &config, &root, kind, false)?;
+        #[cfg(target_os = "linux")]
+        let pengvin = crate::platform::pengvin::chosen(&config.linux, vendor)?;
+        #[cfg(not(target_os = "linux"))]
+        let pengvin: Option<PathBuf> = None;
+        // PengVIn's command needs the settings saved below, and nothing of Vodka's checks.
+        let mut first = match &pengvin {
+            Some(program) => Command::new(program),
+            None => planned(&ctx, &config, &root, kind, false)?,
+        };
         self.check_cancelled()?;
         #[cfg(windows)]
         if kind == Kind::Play && native::chosen(&config, kind) {
@@ -259,6 +269,15 @@ impl Runner {
         } else {
             None
         };
+        #[cfg(target_os = "linux")]
+        if let Some(program) = &pengvin {
+            let saved = match &overrides {
+                Some(saved) => saved.clone(),
+                None => settings::load(&config.paths.data_dir)?,
+            };
+            let card = crate::platform::pengvin::generation(&hardware);
+            first = crate::platform::pengvin::command(program, &config, &saved, &card, kind);
+        }
         self.history
             .lock()
             .unwrap()
@@ -303,7 +322,7 @@ impl Runner {
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                config.paths.larp_exe.display()
+                pengvin.as_ref().unwrap_or(&config.paths.larp_exe).display()
             ));
             if let Some(note) = crate::window_state::recovery_profile_note() {
                 output.note(note);
@@ -345,6 +364,14 @@ impl Runner {
                 }
             } else {
                 match result {
+                    Ok(report) if pengvin.is_some() => {
+                        output.status.failed = !report.exit.success();
+                        match report.refused {
+                            Some(why) => why,
+                            None if report.exit.success() => format!("{} finished", kind.label()),
+                            None => format!("PengVIn exited ({}). Check the launcher log.", report.exit),
+                        }
+                    }
                     Ok(report)
                         if crate::platform::WRAPPED
                             && kind == Kind::Shaders
@@ -461,6 +488,10 @@ impl Runner {
         output: &mut Output,
     ) -> Result<RunReport> {
         let kind = output.status.kind;
+        #[cfg(target_os = "linux")]
+        if crate::platform::pengvin::marked(&first) {
+            return self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize, false);
+        }
         #[cfg(windows)]
         if native::chosen(config, kind) {
             native::ensure_there(root)?;
@@ -568,6 +599,10 @@ impl Runner {
             .as_secs();
         #[cfg(target_os = "linux")]
         let core = proton_core(&command);
+        #[cfg(target_os = "linux")]
+        let pengvin = crate::platform::pengvin::marked(&command);
+        #[allow(unused_mut)]
+        let mut refused = None;
         let mut running = crate::platform::RunningChild::spawn(command, &mut output.installation)?;
         let mut playtime = crate::playtime::Session::start(
             &output.app.state::<crate::Launcher>().base,
@@ -651,6 +686,32 @@ impl Runner {
                     output.message("Game running");
                     if minimize_window && let Some(window) = output.app.get_webview_window("main") {
                         let _ = window.minimize();
+                    }
+                }
+                #[cfg(target_os = "linux")]
+                if pengvin && let Some(event) = crate::platform::pengvin::event(&line.text) {
+                    use crate::platform::pengvin::Event;
+                    match event {
+                        Event::Shaders { done, total } => {
+                            output.status.preparing = true;
+                            output.status.done = Some(done);
+                            output.status.total = Some(total);
+                            update = Some("Preparing shaders".into());
+                        }
+                        Event::Playing => {
+                            output.status.preparing = false;
+                            output.status.done = None;
+                            output.status.total = None;
+                            update = Some("Game running".into());
+                            if let Some(session) = &mut playtime {
+                                session.guest_started(Instant::now());
+                            }
+                            if minimize_window && let Some(window) = output.app.get_webview_window("main") {
+                                let _ = window.minimize();
+                            }
+                        }
+                        Event::Refused(why) => refused = Some(why),
+                        Event::Note(text) => line.text = text,
                     }
                 }
                 #[cfg(windows)]
@@ -755,6 +816,7 @@ impl Runner {
             started,
             unknown_prepare,
             compatibility_mode: false,
+            refused,
             diagnostics,
         })
     }

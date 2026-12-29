@@ -8,6 +8,7 @@ import type { LinuxOptions } from './types'
 import { esc } from './ui'
 
 export const runnerLabels = {
+  pengvin: 'PengVIn program',
   proton: 'Proton folder',
   wine: 'Wine executable',
   protonPrefix: 'Proton prefix',
@@ -22,13 +23,23 @@ export function runnerBlocked(): boolean {
   return !!state.setupBusy || isBusyProcess() || state.stopping || state.runtimeBusy || state.updateInstalling || !!state.boot?.platform?.importPath
 }
 
+const engineNames = { pengvin: 'PengVIn', vodka: 'Vodka' }
+
+/** Which engine Play opens on Linux. */
+export function linuxEngine(): 'pengvin' | 'vodka' {
+  const engine = state.config?.linux?.engine ?? 'auto'
+  return engine === 'auto' ? state.boot?.platform?.automaticEngine ?? 'vodka' : engine
+}
+
 function selectField(id: string, label: string, value: string, choices: string[]): string {
   return `<div class="setting-row" data-row-key="runner-${id}">
     <div class="setting-info"><label class="setting-label" for="runner-${id}">${tx(label)}</label></div>
     <div class="setting-control-cell"><div class="select-wrap">
       <select id="runner-${id}" class="select-native" data-runner-field="${id}"${runnerBlocked() ? ' disabled' : ''}>
         ${choices.map(option => `<option value="${esc(option)}"${option === value ? ' selected' : ''}>${esc(
-          option === 'proton' ? 'Proton (umu)' : option === 'wine' ? 'Wine' : option ? formatChoiceLabel(option) : t('Inherit')
+          option === 'proton' ? 'Proton (umu)' : option === 'wine' ? 'Wine'
+            : option === 'auto' ? `${t('Automatic')} (${engineNames[state.boot.platform.automaticEngine ?? 'vodka']})`
+            : option === 'pengvin' || option === 'vodka' ? engineNames[option] : option ? formatChoiceLabel(option) : t('Inherit')
         )}</option>`).join('')}
       </select><span class="select-chevron">${icons.chevron}</span>
     </div></div>
@@ -48,10 +59,11 @@ export function renderPins(): string {
 }
 
 function runnerPath(key: RunnerPath, options: LinuxOptions): string {
-  const value = options[key]
+  const value = options[key] ?? ''
   const hints = state.boot.platform.prefixes
   const initial = state.boot.config.linux
-  const hint = (key === 'protonPrefix' && !initial?.protonPrefix && hints?.[0]) ||
+  const hint = (key === 'pengvin' && state.boot.platform.pengvin) ||
+    (key === 'protonPrefix' && !initial?.protonPrefix && hints?.[0]) ||
     (key === 'winePrefix' && !initial?.winePrefix && hints?.[1]) || t('Auto')
   const disabled = runnerBlocked() ? ' disabled' : ''
   return `<div class="setting-row is-path-row">
@@ -113,11 +125,14 @@ export function renderRunnerSetup(): string {
   const facts = state.boot.platform
   if (!options || !facts.runnerChoices.length) return ''
   const disabled = runnerBlocked() ? ' disabled' : ''
-  const paths: RunnerPath[] = [options.runner, options.runner === 'wine' ? 'winePrefix' : 'protonPrefix', 'fsr']
+  const pengvin = linuxEngine() === 'pengvin'
+  const paths: RunnerPath[] = pengvin ? ['pengvin'] : [options.runner, options.runner === 'wine' ? 'winePrefix' : 'protonPrefix', 'fsr']
   return `<section class="runner-setup" aria-label="${tx('Linux setup')}">
-    ${selectField('runner', 'Runner', options.runner, facts.runnerChoices)}
-    <details id="runner-paths"${options.runner === 'wine' || requiredSetupFailure() ? ' open' : ''}>
-      <summary>${tx('Runner paths')}</summary>
+    ${facts.engineChoices?.length ? selectField('engine', 'Engine', options.engine ?? 'auto', facts.engineChoices) : ''}
+    ${pengvin ? '' : selectField('runner', 'Runner', options.runner, facts.runnerChoices)}
+    ${pengvin ? `<p class="runtime-detail">${tx('Flint passes its main graphics settings to PengVIn. PengVIn keeps its other settings and its saves apart.')}</p>` : ''}
+    <details id="runner-paths"${(!pengvin && options.runner === 'wine') || requiredSetupFailure() ? ' open' : ''}>
+      <summary>${pengvin ? 'PengVIn' : tx('Runner paths')}</summary>
       ${paths.map(key => runnerPath(key, options)).join('')}
     </details>
     <p class="runtime-detail" id="runner-hint"></p>

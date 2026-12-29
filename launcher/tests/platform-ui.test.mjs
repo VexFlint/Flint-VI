@@ -1,4 +1,5 @@
 import assert from 'node:assert/strict'
+import { registerHooks } from 'node:module'
 import test from 'node:test'
 import { runInNewContext } from 'node:vm'
 import { preparesShaders } from '../src/shaderStats.ts'
@@ -399,4 +400,34 @@ test('First-person view counts as changed only when enabled', () => {
   assert.equal(s.changedSettings(sections).has('first_person'), true)
   s.pendingSettingWrites.first_person = 'off'
   assert.equal(s.changedSettings(sections).has('first_person'), false)
+})
+
+test('the Linux engine decides which runner fields are shown', async () => {
+  // Resolve the extensionless imports that Vite normally handles.
+  registerHooks({
+    resolve: (specifier, context, next) =>
+      next(specifier.startsWith('.') && !/\.[jt]s$/.test(specifier) ? specifier + '.ts' : specifier, context),
+  })
+  const { state } = await import('../src/state.ts')
+  const { renderRunnerSetup, linuxEngine } = await import('../src/runner-settings.ts')
+  const s = fixture()
+  const linux = { ...s.config.linux, engine: 'auto', pengvin: '', proton: '', protonPrefix: '', winePrefix: '', fsr: '' }
+  s.boot.platform.engineChoices = ['auto', 'pengvin', 'vodka']
+  s.boot.platform.automaticEngine = 'pengvin'
+  state.boot = s.boot
+  state.config = { ...s.config, linux }
+  assert.equal(linuxEngine(), 'pengvin')
+  const native = renderRunnerSetup()
+  assert.match(native, /id="runner-engine"[^]*Automatic \(PengVIn\)[^]*id="runner-pengvin"/)
+  assert.doesNotMatch(native, /id="runner-runner"|id="runner-proton"/)
+  linux.engine = 'vodka'
+  const vodka = renderRunnerSetup()
+  assert.match(vodka, /id="runner-runner"[^]*id="runner-proton"/)
+  assert.doesNotMatch(vodka, /id="runner-pengvin"/)
+  // An older configuration has no engine, and Windows has nothing to choose.
+  delete linux.engine
+  s.boot.platform.automaticEngine = 'vodka'
+  assert.equal(linuxEngine(), 'vodka')
+  s.boot.platform.runnerChoices = []
+  assert.equal(renderRunnerSetup(), '')
 })

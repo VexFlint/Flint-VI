@@ -74,7 +74,10 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
         Ok(exe) => crate::pcsetup::check_game_executable(&exe),
         Err(_) => check_game_files(&config.paths.game_dir),
     });
+    // PengVIn has shaders of its own.
+    let vodka = !matches!(super::pengvin::chosen(&config.linux, hw.vendor_id), Ok(Some(_)));
     match super::Install::resolve(&super::Environment::capture(), &config.paths.shader_replace) {
+        _ if !vodka => {}
         Ok(i) if i.core.parent() == Some(root) && i.validate(&config.paths.larp_exe).is_ok() => {
             let mut resolved = config.clone();
             if !config.paths.shader_replace.as_os_str().is_empty()

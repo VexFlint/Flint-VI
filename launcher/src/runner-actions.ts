@@ -27,7 +27,8 @@ function restoreRunnerField(key: string): void {
   const options = state.config.linux
   if (!field || !options) return
   field.value = pinKeys.includes(key as Pin) ? options.pins[key as Pin] ?? ''
-    : key === 'runner' ? options.runner : options[key as RunnerPath]
+    : key === 'engine' ? options.engine ?? 'auto'
+    : key === 'runner' ? options.runner : options[key as RunnerPath] ?? ''
   syncDropdowns(field)
 }
 
@@ -62,6 +63,8 @@ async function commitRunner(key: string, value: string): Promise<void> {
     const next = structuredClone(state.config.linux!)
     if (key === 'runner' && state.boot.platform.runnerChoices.includes(value as LinuxOptions['runner'])) {
       next.runner = value as LinuxOptions['runner']
+    } else if (key === 'engine' && state.boot.platform.engineChoices?.includes(value as NonNullable<LinuxOptions['engine']>)) {
+      next.engine = value as LinuxOptions['engine']
     } else if (path) {
       await invoke('check_path', { key, path: value })
       next[key as RunnerPath] = value
@@ -72,7 +75,7 @@ async function commitRunner(key: string, value: string): Promise<void> {
     await saveConfig(pin ? 'Launch overrides' : 'Runner', { key: 'linux', value: next })
     saved = true
     if (!pin) {
-      if (invalidPath && (key === 'runner' || invalidPath.key === key)) {
+      if (invalidPath && (key === 'runner' || key === 'engine' || invalidPath.key === key)) {
         if (state.notice?.error && state.notice.text === invalidPath.message) setNotice()
         invalidPath = undefined
       }
@@ -98,10 +101,10 @@ async function commitRunner(key: string, value: string): Promise<void> {
     setupReport.editing = undefined
     if (!path) restoreRunnerField(key)
     if (saved && path && field) field.title = value || field.getAttribute('placeholder') || ''
-    if (saved && key === 'runner' && (state.tab === 'Play' || state.tab === 'System')) {
+    if (saved && (key === 'runner' || key === 'engine') && (state.tab === 'Play' || state.tab === 'System')) {
       const focused = document.activeElement === dropdownTarget(field)
       views.renderPane('Play', 'System')
-      if (focused && document.activeElement === document.body) dropdownTarget(document.getElementById('runner-runner'))?.focus({ preventScroll: true })
+      if (focused && document.activeElement === document.body) dropdownTarget(document.getElementById('runner-' + key))?.focus({ preventScroll: true })
     } else if (pin) {
       if (state.search || state.changedOnly) views.refreshSettingsViewPreservingFocus()
       else syncSettingsCounts()

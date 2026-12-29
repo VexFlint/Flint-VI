@@ -31,6 +31,9 @@ impl Runner {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(default, rename_all = "camelCase")]
 pub(crate) struct Options {
+    pub engine: super::pengvin::Engine,
+    /// PengVIn's program. Empty finds it.
+    pub pengvin: PathBuf,
     pub runner: Runner,
     pub proton: PathBuf,
     pub wine: PathBuf,
@@ -54,6 +57,8 @@ fn unset() -> bool {
 impl Default for Options {
     fn default() -> Self {
         Self {
+            engine: Default::default(),
+            pengvin: Default::default(),
             runner: Runner::Proton,
             proton: Default::default(),
             wine: Default::default(),

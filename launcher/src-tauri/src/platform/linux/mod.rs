@@ -12,6 +12,7 @@ mod launch;
 pub(crate) use launch::RunningChild;
 mod legacy_config;
 mod paths;
+pub(crate) mod pengvin;
 mod runner;
 pub(crate) use hardware::detect;
 
@@ -71,9 +72,16 @@ pub(crate) fn host_facts(
     ];
     f.required_checks = vec!["gamefiles", "shaders", "shader-folder", "setup"];
     f.runner_choices = vec!["proton", "wine"];
+    f.engine_choices = vec!["auto", "pengvin", "vodka"];
+    // What Automatic stands for on this PC. The UI knows the other two.
+    let automatic = Options { engine: pengvin::Engine::Auto, ..c.linux.clone() };
+    let chosen = pengvin::chosen(&automatic, crate::hardware::detect().vendor_id);
+    f.automatic_engine = if matches!(chosen, Ok(Some(_))) { "pengvin" } else { "vodka" };
+    f.pengvin = pengvin::program(&c.linux);
     f.default_pins = Options::default().pins;
     f.pickers = vec![
         ("gameDir", "fileOrDirectory"),
+        ("pengvin", "file"),
         ("proton", "directory"),
         ("wine", "file"),
         ("protonPrefix", "directory"),
@@ -111,5 +119,14 @@ pub(crate) fn host_facts(
     f
 }
 pub(crate) fn dry_check(c: Config) -> anyhow::Result<String> {
+    let hardware = crate::hardware::detect();
+    if let Some(program) = pengvin::chosen(&c.linux, hardware.vendor_id)? {
+        c.validate()?;
+        let mut c = c;
+        c.paths.game_dir = Environment::capture().selected_game(&c)?.parent().unwrap().to_owned();
+        Environment::capture().resolve_state(&mut c.paths)?;
+        let saved = crate::settings::load(&c.paths.data_dir)?;
+        return pengvin::check(&program, &c, &saved, &pengvin::generation(&hardware));
+    }
     crate::process::dry_check(c)
 }

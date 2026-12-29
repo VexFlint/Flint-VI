@@ -89,6 +89,8 @@ export interface Theme {
 }
 
 export interface LinuxOptions {
+  engine?: 'auto' | 'pengvin' | 'vodka'
+  pengvin?: string
   runner: 'proton' | 'wine'
   proton: string
   wine: string
@@ -115,6 +117,9 @@ export interface PlatformFacts {
   cacheDir: string
   logs: string
   runnerChoices: LinuxOptions['runner'][]
+  engineChoices?: NonNullable<LinuxOptions['engine']>[]
+  automaticEngine?: 'pengvin' | 'vodka'
+  pengvin?: string | null
   defaultPins: LinuxOptions['pins']
   pickers: [string, 'directory' | 'fileOrDirectory' | 'file' | 'exe'][]
   prefixes: [string, string] | null

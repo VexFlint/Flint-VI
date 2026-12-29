@@ -15,12 +15,16 @@ pub(crate) struct RunningChild {
     group: Pid,
     stopping: Option<Instant>,
     killed: bool,
+    /// PengVIn's game is in a group of its own. It ends it on the first signal and kills it on the second.
+    own_game: bool,
+    insisted: bool,
 }
 impl RunningChild {
     pub(crate) fn spawn(
         cmd: Command,
         installation: &mut crate::instance::Installation,
     ) -> Result<Self> {
+        let own_game = super::pengvin::marked(&cmd);
         let mut child = installation
             .spawn(cmd)
             .context("Starting the Linux runner")?;
@@ -35,6 +39,8 @@ impl RunningChild {
             group,
             stopping: None,
             killed: false,
+            own_game,
+            insisted: false,
         })
     }
 
@@ -51,12 +57,17 @@ impl RunningChild {
             self.stopping = Some(Instant::now());
         }
         if let Some(start) = self.stopping {
-            if !self.killed && start.elapsed() >= Duration::from_millis(900) {
+            let (insist, kill) = if self.own_game { (8000, 11000) } else { (u64::MAX, 900) };
+            if !self.insisted && start.elapsed() >= Duration::from_millis(insist) {
+                self.signal(Signal::TERM)?;
+                self.insisted = true;
+            }
+            if !self.killed && start.elapsed() >= Duration::from_millis(kill) {
                 self.signal(Signal::KILL)?;
                 self.killed = true;
             }
             ensure!(
-                start.elapsed() < Duration::from_secs(8),
+                start.elapsed() < Duration::from_millis(kill + 7100),
                 "Runner group did not stop after SIGKILL"
             );
         }
@@ -139,4 +150,30 @@ fn stop_after_leader_exit_escalates_without_touching_another_group() {
     assert!(other.try_wait().unwrap().is_none());
     other.kill().unwrap();
     other.wait().unwrap();
+}
+
+#[test]
+fn pengvin_gets_the_time_to_end_its_game() {
+    use std::{process::Stdio, thread::sleep};
+    let tmp = tempfile::tempdir().unwrap();
+    // Its game has a group of its own and takes longer to end than a Wine group gets.
+    let script = r#"trap 'sleep 1.5; touch ended; exit 130' TERM; touch alive; while :; do sleep 0.05; done"#;
+    let mut cmd = Command::new("/bin/bash");
+    cmd.current_dir(tmp.path()).args(["-c", script]).env("FLINT_ENGINE", "pengvin").stdout(Stdio::null());
+    let mut installation =
+        crate::instance::lock_install_pair(tmp.path(), &tmp.path().join("app")).unwrap();
+    let mut running = RunningChild::spawn(cmd, &mut installation).unwrap();
+    let start = Instant::now();
+    while !tmp.path().join("alive").exists() {
+        assert!(start.elapsed() < Duration::from_secs(2));
+        sleep(Duration::from_millis(10));
+    }
+    let status = loop {
+        if let Some(status) = running.poll(true).unwrap() {
+            break status;
+        }
+        sleep(Duration::from_millis(20));
+    };
+    assert_eq!(status.code(), Some(130));
+    assert!(!running.killed && tmp.path().join("ended").exists());
 }

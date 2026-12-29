@@ -521,6 +521,7 @@ fn tile_layout_failure_surfaces_the_repair_instead_of_a_crash_card() {
             started: 0,
             unknown_prepare: false,
             compatibility_mode: false,
+            refused: None,
             diagnostics: diagnostics_for(kind, &[&error, "Stack backtrace:", "  0: example"]),
         };
         let diagnose = |report: &RunReport| diagnose_exit(kind, report, Path::new(""), Path::new(""), None);
@@ -603,6 +604,7 @@ fn matching_crash_file_suppresses_plain_startup_recovery() {
         started: 17,
         unknown_prepare: false,
         compatibility_mode: false,
+        refused: None,
         diagnostics: diagnostics(&[PIECES]),
     };
     let diagnose = || diagnose_exit(Kind::Play, &report, temp.path(), Path::new(""), None);
@@ -817,6 +819,7 @@ fn play_removal_uses_only_a_fresh_matching_crash_record_without_a_stderr_fault()
             started: 17,
             unknown_prepare: false,
             compatibility_mode: false,
+            refused: None,
             diagnostics: diagnostics(stderr),
         };
         let stdout = Line {
@@ -1335,6 +1338,7 @@ fn rtss_report(exit: u32, lines: &[&str]) -> RunReport {
         started: 17,
         unknown_prepare: false,
         compatibility_mode: false,
+        refused: None,
         diagnostics: diagnostics(lines),
     }
 }

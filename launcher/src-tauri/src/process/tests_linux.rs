@@ -246,6 +246,7 @@ fn native_argv_environment_checks_and_fallback() {
                             String::from_utf8_lossy(&out.stderr)
                         )),
                         compatibility_mode: false,
+                        refused: None,
                         pid: 0,
                         started: 0,
                         diagnostics: Default::default(),
@@ -378,6 +379,7 @@ fn host_signal_and_exit_do_not_claim_guest_crashes() {
             started: 1,
             unknown_prepare: false,
             compatibility_mode: false,
+            refused: None,
             diagnostics: Diagnostics::default(),
         };
         let (message, hardware, startup, crash) =

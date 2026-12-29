@@ -551,10 +551,11 @@ pub(crate) fn check_path(key: &str, path: &Path) -> Result<()> {
             ensure!(!path.as_os_str().is_empty(), "Check the Flint core in Settings → Launcher → Folders.");
             super::validate_runtime(path)?;
         }
-        "proton" | "wine" | "protonPrefix" | "winePrefix" | "fsr" => {
+        "pengvin" | "proton" | "wine" | "protonPrefix" | "winePrefix" | "fsr" => {
             if !path.as_os_str().is_empty() {
                 let p = env.expand(path)?;
                 match key {
+                    "pengvin" => ensure!(p.is_file(), "Choose the PengVIn program"),
                     "wine" => ensure!(p.is_file(), "Select the Wine executable"),
                     "proton" => ensure!(p.join("proton").is_file(), "Choose a Proton installation"),
                     "fsr" => ensure!(p.is_dir(), "Choose the FSR runtime folder"),
