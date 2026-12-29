@@ -32,6 +32,37 @@ mod exe_icon;
 #[path = "build_support/shader_output.rs"]
 mod shader_output;
 
+/// Upstream compiled these with DXC 1.9.2602.17, the others with 1.8.2502.11, and
+/// `v072_cache_compat::shipped_replacements` pins the bytes of both.
+const DXC_1_9: [&str; 7] = [
+    "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "96ccb14ef981fd85", "b1eb5db361c10621",
+    "c07823591d4c66c0", "dbdbf36298727135",
+];
+
+/// Release builds name DXC 1.9 in `DXC_1_9`: it makes its seven first, and
+/// `replacements` then finds them fresh. Without it `dxc()` compiles them all.
+fn replacements_by_dxc_1_9() {
+    println!("cargo:rerun-if-env-changed=DXC_1_9");
+    let Some(dxc) = std::env::var_os("DXC_1_9").filter(|d| !d.is_empty()).map(PathBuf::from) else { return };
+    let target = Path::new(env!("CARGO_MANIFEST_DIR")).ancestors().nth(2).unwrap().join("target");
+    let shaders = target.with_file_name("shaders");
+    let out = target.join("shader-replace");
+    std::fs::create_dir_all(&out).unwrap_or_else(|e| panic!("{}: {e}", out.display()));
+    let guard = std::fs::File::options().create(true).truncate(false).read(true).write(true)
+        .open(target.join("shader-replace.lock"))
+        .expect("open shader replacement build lock");
+    guard.lock().expect("lock shader replacement outputs");
+    let mut newest = None;
+    newest_include(&shaders, &mut newest);
+    for hash in DXC_1_9 {
+        let from = shaders.join("replace").join(format!("{hash}.compute.hlsl"));
+        let to = out.join(format!("{hash}.compute.dxil"));
+        if modified(&to) < newest.max(modified(&from)) {
+            compile(&dxc, &from, &to, "cs_6_6", "-O3").unwrap_or_else(|e| panic!("replacement shader: {e}"));
+        }
+    }
+}
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     // Set by hand for a training build (Cargo.toml, `pgo-flush`).
@@ -43,6 +74,7 @@ fn main() {
         println!("cargo:rustc-link-arg-bins=/EXPORT:D3D12SDKPath,DATA");
         icon();
     }
+    replacements_by_dxc_1_9();
     replacements();
     build_id();
 }
@@ -133,21 +165,6 @@ fn dxc() -> PathBuf {
     "dxc".into()
 }
 
-/// Upstream compiled these with DXC 1.9.2602.17, the others with 1.8.2502.11, and
-/// `v072_cache_compat::shipped_replacements` pins the bytes of both. Release
-/// builds name the first in `DXC_1_9`; without it `dxc()` compiles all.
-const DXC_1_9: [&str; 7] = [
-    "002e93a6cc2aa355", "07c93bfb77fecebb", "0e64f14fae060d04", "96ccb14ef981fd85", "b1eb5db361c10621",
-    "c07823591d4c66c0", "dbdbf36298727135",
-];
-
-/// The compiler for one source file.
-fn dxc_for(from: &Path) -> Option<PathBuf> {
-    let name = from.file_name()?.to_str()?;
-    DXC_1_9.iter().any(|hash| name.starts_with(hash)).then(|| std::env::var_os("DXC_1_9"))?
-        .filter(|d| !d.is_empty()).map(PathBuf::from)
-}
-
 /// One file compiled; written beside the output and renamed, so a reader
 /// never sees half a file, and on failure the old output stays.
 fn compile(dxc: &Path, from: &Path, to: &Path, profile: &str, opt: &str) -> Result<(), String> {
@@ -213,7 +230,7 @@ fn compile_pending(jobs: Vec<(&Path, PathBuf, &str, &str)>, failed: &mut Vec<Str
     let queue = std::sync::Mutex::new(jobs.into_iter());
     let worker = || {
         std::iter::from_fn(|| queue.lock().unwrap().next())
-            .filter_map(|(from, to, profile, opt)| compile(dxc_for(from).as_deref().unwrap_or(&compiler), from, &to, profile, opt).err())
+            .filter_map(|(from, to, profile, opt)| compile(&compiler, from, &to, profile, opt).err())
             .collect::<Vec<_>>()
     };
     std::thread::scope(|scope| {
@@ -234,7 +251,6 @@ fn replacements() {
     println!("cargo:rerun-if-changed={}", shaders.display());
     println!("cargo:rerun-if-changed={}", out.display());
     println!("cargo:rerun-if-env-changed=DXC");
-    println!("cargo:rerun-if-env-changed=DXC_1_9");
     let Ok(entries) = std::fs::read_dir(&sources) else {
         return;
     };
