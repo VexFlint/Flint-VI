@@ -55,7 +55,11 @@ foreach ($file in $files) {
     $part = "$to.part"
     New-Item -ItemType Directory -Force -Path (Split-Path -Parent $to) | Out-Null
     $url = "https://raw.githubusercontent.com/GPUOpen-LibrariesAndSDKs/FidelityFX-SDK/$sdk/$($file.Path)"
-    Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $part
+    # GitHub's file host answers 503 now and then. The hash check below stays as it is.
+    for ($try = 1; ; $try++) {
+        try { Invoke-WebRequest -UseBasicParsing -Uri $url -OutFile $part; break }
+        catch { if ($try -ge 4) { throw }; Start-Sleep -Seconds (5 * $try) }
+    }
     $actual = (Get-FileHash -Algorithm SHA256 $part).Hash.ToLowerInvariant()
     if ($actual -ne $file.Sha256) {
         Remove-Item $part
