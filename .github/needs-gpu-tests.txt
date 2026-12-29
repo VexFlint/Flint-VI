@@ -1,5 +1,5 @@
-# Tests that need a real graphics card. GitHub's Windows machines have none, so
-# release.yml skips these exact names there.
+# Tests that need a real graphics card. GitHub's machines have none, so release.yml
+# and ci.yml skip these names.
 # Run on an RX 9070 XT (GE-Proton11-17, Microsoft d3dcompiler_47) on 2026-12-28:
 # all pass except the marked ones. Those expect SetPredication to skip a copy, and
 # the copy happened. They were not checked on Windows with a card.

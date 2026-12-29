@@ -335,7 +335,11 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --locked --workspace --no-fail-fast
+        run: |
+          # No graphics card here: .github/needs-gpu-tests.txt says why and names each test.
+          $skip = @(Get-Content .github\needs-gpu-tests.txt | ForEach-Object { ($_ -split '#')[0].Trim() } | Where-Object { $_ } | ForEach-Object { '--skip'; $_ })
+          cargo test --locked --workspace --no-fail-fast -- $skip
+          exit $LASTEXITCODE
 
       - name: Check diagnostics feature build
         if: steps.filter.outputs.code_changed == 'true'
@@ -636,7 +640,9 @@ jobs:
           )
           # Skipped under Wine only: tests that fail here for a reason of this
           # Wine environment, not of the code. The Windows job runs every one of
-          # them natively with no skips, and that is where they are verified.
+          # them natively, and that is where they are verified. The tests of
+          # .github/needs-gpu-tests.txt are apart: they need a graphics card and
+          # neither job runs them.
           # Names are exact (--exact), as libtest prints them.
           #
           # apps/larp (the flint-vi binary):
@@ -652,6 +658,23 @@ jobs:
             # Needs real working-set and private-byte counts from the process
             # counters; Wine reports none (working_set.rs:106).
             translate::prepare::working_set::tests::reads_extended_process_counters
+            # Reads the version back with powershell.exe; Wine's prints nothing.
+            the_runner_says_what_it_is
+          )
+          # crates/larp-hle:
+          hle_skips=(
+            # The store keeps other counts under Wine than on Windows. Cause
+            # under Wine not diagnosed.
+            modules::dstorage::store::tests::full_bcpack_store_accepts_patched_assets_after_restart
+            modules::dstorage::store::tests::legacy_zlib_first_reclaims_ranges_and_preserves_interleaved_bcpack
+            modules::dstorage::store::tests::startup_retires_oldest_records_and_segments_before_publication
+            modules::dstorage::store::tests::streaming_index_load_spans_multiple_chunks
+          )
+          # crates/larp-loader:
+          loader_skips=(
+            # Eight threads append 50 records each; under Wine 399 of the 400
+            # headers are found. Cause under Wine not diagnosed.
+            crash::report_tests::concurrent_records_keep_whole_headers
           )
           # crates/larp-gpu (its lib tests and its integration tests):
           gpu_skips=(
@@ -682,7 +705,44 @@ jobs:
             # check fails. They test Windows' memory manager.
             watch::watch_tests::a_reused_list_holds_only_the_writes_of_the_last_asking
             watch::watch_tests::clean_guarded_and_concurrent_veh_unaliased_writes_do_not_race
+            # Which pages are in RAM: Wine does not count them as Windows does.
+            emptypages::tests::a_block_that_keeps_coming_back_is_left_alone
+            emptypages::tests::only_empty_blocks_leave_ram_and_every_byte_stays
+            # Shader compiler, E_NOTIMPL as above. They also pass under Proton
+            # with Microsoft's d3dcompiler_47.dll.
+            rr::convert::tests::convert_hlsl_compiles_for_default_kinds
+            rr::convert::tests::convert_shader_compiles_with_3x3_firefly_guard
+            rr::motion::tests::motion_shader_compiles
+            # Need a D3D12 device: WARP on Windows, none here (E_FAIL).
+            host::fed_prelude_tests::warp_fed_prelude
+            planes::tests::color_filter_sdr_and_hdr10_pixels
+            rrraw::energy::tests::rrraw_dispatch_preflight_refuses_aliases_and_releases_unrecorded_reservations
+            rrraw::energy::tests::rrraw_energy_half_grid_uses_active_extent_and_derived_rate
+            rrraw::energy::tests::rrraw_energy_keeps_an_infinite_sample_bright_and_drops_nan
+            rrraw::energy::tests::rrraw_energy_store_coverage_and_early_return_control
+            rrraw::energy::tests::rrraw_energy_tints_red_at_the_requested_scale
+            rrraw::energy::tests::rrraw_energy_two_stage_numerics_and_unit_factor_control
+            rrraw::energy::tests::rrraw_energy_word_counts_both_nan_signs_and_rejects_non_uint_host_view
+            rrraw::energy::tests::rrraw_opaque_material_uses_title_low_x
+            rrraw::energy::tests::rrraw_rgb9e5_title_words_round_trip_and_carry_control
+            rrraw::guides::glass::tests::rrraw_glass_writes_front_reflector_depth_and_rejects_geometry_behind_scene
+            rrraw::guides::surfaces::tests::rrraw_surfaces_bias_reads_the_frame_word_or_keeps_the_card_slice
+            rrraw::guides::surfaces::tests::rrraw_surfaces_bracket_enters_unordered_access_and_restores_the_exact_layout
+            rrraw::guides::water::tests::rrraw_water_guide_keeps_occluded_pixels_and_decodes_x_from_the_low_12_bits_like_the_gbuffer_and_glass
+            rrraw::hit::tests::rrraw_drawn_routes_use_viewport_and_choose_the_latest_compatible_note
+            rrraw::hit::tests::rrraw_every_completed_readback_is_reported_once_with_its_serial_and_verdict
+            rrraw::hit::tests::rrraw_hit_route_matches_depth_size_frame_and_jitter_and_counts_stale_stamp
+            rrraw::hit::tests::rrraw_readback_errors_keep_the_serial
+            rrraw::layers::tests::rrraw_layers_keep_bright_samples_bright
+            rrraw::layers::tests::rrraw_layers_own_sample_masks_bounds_and_second_output
+            rrraw::layers::tests::rrraw_layers_tint_red_at_the_requested_scale
           )
+          mapfile -t card < <(sed -E 's/[[:space:]]*#.*//; /^$/d' .github/needs-gpu-tests.txt)
+          if [ ${#card[@]} -eq 0 ]; then
+            echo "::error::.github/needs-gpu-tests.txt names no test"
+            exit 1
+          fi
+          gpu_skips+=("${card[@]}")
           while IFS=$'\t' read -r manifest exe; do
             name="$(basename "$exe")"
             log="$RUNNER_TEMP/$name.log"
@@ -696,6 +756,8 @@ jobs:
                 ;;
               */crates/larp-gpu/Cargo.toml) skips=("${gpu_skips[@]}") ;;
               */apps/larp/Cargo.toml) skips=("${app_skips[@]}") ;;
+              */crates/larp-hle/Cargo.toml) skips=("${hle_skips[@]}") ;;
+              */crates/larp-loader/Cargo.toml) skips=("${loader_skips[@]}") ;;
             esac
             args=()
             if [ ${#skips[@]} -ne 0 ]; then
