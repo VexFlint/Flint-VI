@@ -511,7 +511,7 @@ jobs:
           cp dist-runtimes/xess/LICENSE.txt "$STAGE/licenses/Intel-XeSS-LICENSE.txt"
           cp dist-runtimes/xess/third-party-programs.txt "$STAGE/licenses/Intel-XeSS-third-party-programs.txt"
           cp dist-runtimes/root/sdl3-license.txt "$STAGE/licenses/SDL3-zlib-LICENSE.txt"
-          cp crates/larp-overlay/assets/OFL.txt "$STAGE/licenses/Archivo-OFL.txt"
+          cp launcher/src/fonts/OFL.txt "$STAGE/licenses/Outfit-OFL.txt"
           cp crates/larp-gpu/d3d12ma/LICENSE.txt "$STAGE/licenses/D3D12MA-LICENSE.txt"
           cp crates/larp-gpu/d3d12ma/NOTICES.txt "$STAGE/licenses/D3D12MA-NOTICES.txt"
           cp crates/larp-gpu/src/nis/LICENSE.txt "$STAGE/licenses/NIS-LICENSE.txt"
