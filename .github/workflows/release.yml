@@ -217,7 +217,11 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --workspace --locked --no-fail-fast -- --skip resource::idle::tests::default_off_skips_stamps --skip resource::idle::tests::only_noted_idle_copies_lower_and_next_use_raises_once --skip resource::placed_unmap_tests::last_anchor_detaches_views_and_tick_reaps_after_copy_release --skip rr::tests::gather_clears_stale_gap_even_when_rr_is_off --skip rrraw --skip texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once
+        run: |
+          # No graphics card here: .github/needs-gpu-tests.txt says why and names each test.
+          $skip = @(Get-Content .github\needs-gpu-tests.txt | ForEach-Object { ($_ -split '#')[0].Trim() } | Where-Object { $_ } | ForEach-Object { '--skip'; $_ })
+          cargo test --workspace --locked --no-fail-fast -- $skip
+          exit $LASTEXITCODE
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
