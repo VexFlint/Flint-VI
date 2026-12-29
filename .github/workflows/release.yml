@@ -217,7 +217,11 @@ jobs:
         env:
           TEMP: ${{ runner.temp }}
           TMP: ${{ runner.temp }}
-        run: cargo test --workspace --locked --no-fail-fast
+        run: |
+          # No graphics card here: .github/needs-gpu-tests.txt says why and names each test.
+          $skip = @(Get-Content .github\needs-gpu-tests.txt | ForEach-Object { ($_ -split '#')[0].Trim() } | Where-Object { $_ } | ForEach-Object { '--skip'; $_ })
+          cargo test --workspace --locked --no-fail-fast -- $skip
+          exit $LASTEXITCODE
 
       - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
@@ -486,7 +490,8 @@ jobs:
           if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail v072_cache_compat::shipped_replacements' }
           Remove-Item Env:VODKA_SHADER_REPLACE_DIR
           $env:LARP_SHADER_REPLACE = $package
-          cargo test --locked -p larp-gpu --lib packaged_ -- --ignored
+          # packaged_road_switches reads a shader container from the game, which must not be here.
+          cargo test --locked -p larp-gpu --lib packaged_ -- --ignored --skip packaged_road_switches
           if ($LASTEXITCODE -ne 0) { throw 'The staged shader replacements fail the packaged_ tests' }
 
       - name: Stage release packages (GPL-3.0 code + pinned, signed Windows runtimes)
