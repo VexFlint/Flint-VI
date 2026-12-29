@@ -42,7 +42,7 @@ SHA-256 of the shipped files:
 
 | Component | Licence text |
 |---|---|
-| Archivo font (The Archivo Project Authors) | `licenses\Archivo-OFL.txt` (SIL OFL 1.1) |
+| Outfit font (The Outfit Project Authors) | `licenses\Outfit-OFL.txt` (SIL OFL 1.1) |
 | D3D12 Memory Allocator (AMD) | `licenses\D3D12MA-LICENSE.txt`, `licenses\D3D12MA-NOTICES.txt` (MIT) |
 | NVIDIA Image Scaling shader (NVIDIA) | `licenses\NIS-LICENSE.txt` (MIT) |
 | VI-Ultrawide (outcome) | `licenses\VI-Ultrawide-CREDITS.txt` |
