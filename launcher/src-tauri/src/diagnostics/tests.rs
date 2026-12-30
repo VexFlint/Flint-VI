@@ -444,6 +444,78 @@ fn play_line(history: &mut History, source: &'static str, text: &str, crash: Opt
     );
 }
 
+fn dlssg_error(index: usize, code: &str) -> String {
+    format!(
+        "2026-01-01T00:00:00.{index:06}Z ERROR larp_gpu::streamline: Streamline: \
+         [00-00-00][streamline][error][tid:7][1s:{index}ms:0us]commonEntry.cpp:899\
+         [evaluateNGXFeature] [sl.dlss_g] NGX evaluate feature failed {code}"
+    )
+}
+
+fn check_dlssg_tail(hw: &hardware::Hardware) {
+    let temp = tempfile::tempdir().unwrap();
+    let mut history = History::default();
+    history.begin(Kind::Play);
+    play_line(&mut history, "stderr", "DLSS frame generation: running status=0x0 presented_each=6", None);
+    // The burst in #479 fills all but three lines of the default report.
+    for i in 1..=37 {
+        play_line(&mut history, "stderr", &dlssg_error(i, "0xbad00001"), None);
+    }
+    for line in ["ending", "memory released", "stopped"] {
+        play_line(&mut history, "stderr", line, None);
+    }
+    let build = |n| report(&Config::default(), temp.path(), &history, n, hw);
+    let text = build(40);
+    let game = section(&text, "Game");
+    assert!(game.contains("presented_each=6"));
+    assert!(game.contains("00:00:00.000001Z"));
+    assert!(game.contains("00:00:00.000037Z"));
+    assert!(game.contains("37 occurrences"));
+    assert_eq!(game.matches("0xbad00001").count(), 2);
+    assert!(game.ends_with("[stderr] stopped\n"));
+    assert!(!build(0).contains("0xbad00001"));
+}
+
+#[test]
+fn dlssg_runs_stop_at_other_messages_results_and_attempts() {
+    let mut history = History::default();
+    history.begin(Kind::Play);
+    let error = dlssg_error(1, "0xbad00001");
+    let different = dlssg_error(2, "0xbad00002");
+    for msg in [&error, &error, &different, &different] {
+        play_line(&mut history, "stderr", msg, None);
+    }
+    play_line(&mut history, "stderr", "state changed", None);
+    play_line(&mut history, "stderr", &different, None);
+    play_line(&mut history, "stderr", &different, None);
+    history.begin(Kind::Play);
+    play_line(&mut history, "stderr", &different, None);
+    let temp = tempfile::tempdir().unwrap();
+    let text = report_for_tests(&Config::default(), temp.path(), &history);
+    let game = section(&text, "Game");
+    assert_eq!(game.matches("0xbad00001").count(), 2);
+    assert_eq!(game.matches("0xbad00002").count(), 5);
+    assert!(!game.contains("occurrences"));
+    assert!(game.contains("-- attempt #2 --"));
+}
+
+#[test]
+fn dlssg_burst_keeps_the_last_good_state() {
+    check_dlssg_tail(&hardware_fixture());
+}
+
+#[cfg(windows)]
+#[test]
+#[ignore = "requires a D3D12 hardware adapter"]
+fn dlssg_burst_in_windows_hardware_report() {
+    let facts = crate::platform::checks::facts(None);
+    assert!(facts.host_usable && facts.luid.is_some());
+    let hw = hardware::for_diagnostics();
+    assert!(hw.gpu.as_ref() == Some(&facts.gpu)
+        || hw.additional_adapters.iter().any(|card| card.gpu == facts.gpu));
+    check_dlssg_tail(&hw);
+}
+
 fn overrides(upscaler: &str) -> settings::Values {
     settings::Values::from([("upscaler".to_owned(), upscaler.to_owned())])
 }

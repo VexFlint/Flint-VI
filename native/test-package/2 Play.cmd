@@ -12,12 +12,11 @@ set /p GAME=<"game-folder.txt"
 set /p DLSS=<"dlss.txt"
 echo Starting the game. Keep this window open.
 echo The first start can restart the game once. That is normal.
-"%~dp0vodka-native.exe" play "%GAME%" %DLSS% --resolution auto
-if errorlevel 1 echo The game stopped with an error.
+"%~dp0vodka-native.exe" play "%GAME%" %DLSS% --resolution auto --warmup-learned
+if errorlevel 1 echo Native play failed. Check the error above.
 echo.
-echo The log is the newest play-....log in this folder:
-echo   %LOCALAPPDATA%\flint\Native
-echo Please send it with your report. It can contain folder names of your PC.
+echo Use only the play log named for this launch. If none is listed, skip the log.
+echo Keep full logs private. Remove paths and personal details before sharing error text.
 :end
 echo.
 pause

@@ -29,6 +29,31 @@ impl Drop for Folder {
     }
 }
 
+/// Keep the original handle busy so buffered reads use the damaged spare. Direct reads reopen the clean original.
+pub(in crate::system) fn went_bad(kept: &Path, drive: &Path) -> (&'static File, Arc<OwnedHandle>) {
+    let wide: Vec<u16> = drive.as_os_str().encode_wide().chain([0]).collect();
+    let file = File::open(&wide, &kept.file_name().unwrap().to_string_lossy()).unwrap();
+    let mut readers = file.readers.lock().unwrap();
+    let source = readers.source.clone();
+    readers.spare.push(Arc::new(std::fs::File::open(kept).unwrap().into()));
+    drop(readers);
+    (Box::leak(Box::new(file)), source)
+}
+
+/// Any part of a file is had from the drive as it is from memory, and what is behind its end is not.
+#[test]
+fn the_drive_gives_the_same_bytes() {
+    let folder = Folder::new("drive");
+    let all = bytes(20_000, 3);
+    let file = folder.file("a.bin", &all).file();
+    for (at, n) in [(0, 20_000), (0, 1), (4096, 4096), (4095, 2), (5000, 9001), (19_999, 1)] {
+        assert_eq!(file.from_drive(at, n).unwrap(), all[at as usize..][..n], "{at} {n}");
+    }
+    for (at, n) in [(19_999, 2), (20_000, 1), (16_384, 4096), (40_960, 10)] {
+        assert!(file.from_drive(at, n).is_err(), "{at} {n}");
+    }
+}
+
 pub(in crate::system) fn open_at(path: &Path) -> &'static GameFile {
     let there: Vec<u16> = path.as_os_str().encode_wide().chain([0]).collect();
     let name = format!("g:\\{}", path.file_name().unwrap().to_string_lossy());
@@ -120,7 +145,7 @@ fn a_path_goes_to_its_drive() {
 /// This machine may have a drive G: or T: of its own. A path that begins with one of the real folders is real already.
 #[test]
 fn a_real_path_stays() {
-    let drives = [Drive::new(b'g', Path::new(r"G:\Games\Größe")), Drive::new(b't', Path::new("T:/while/")), Drive::only(Path::new(r"G:\data\storage"))];
+    let drives = [Drive::new(b'g', Path::new(r"G:\Games\Größe")), Drive::new(b't', Path::new("T:/while/")), Drive::storage(Path::new(r"G:\data\storage"), 0)];
     let real = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
     let once = real("g:/common/data.meta");
     assert_eq!(once, r"G:\Games\Größe\common\data.meta");
@@ -136,6 +161,141 @@ fn a_real_path_stays() {
     let drives = [Drive::new(b'g', Path::new(r"T:\")), Drive::new(b't', Path::new(r"G:\"))];
     let real = |path: &str| String::from_utf16(&super::real(&drives, &spelled(path))).unwrap();
     assert_eq!((real("g:/x"), real("t:/x")), (r"T:\x".into(), r"G:\x".into()));
+}
+
+#[test]
+fn storage_avoids_occupied_drives_and_stays_under_its_root() {
+    let root = Path::new(r"G:\data\storage");
+    let bit = |letter: u8| 1u32 << (letter - b'a');
+    assert_eq!(Drive::storage(root, u32::MAX).letter, 0);
+    assert_eq!(Drive::storage(root, !(bit(b'g') | bit(b't') | bit(b'c'))).letter, 0);
+    let drives = [Drive::storage(root, bit(b'y') | bit(b'z'))];
+    let resolve = |name: &str| String::from_utf16(&real(&drives, &spelled(name))).unwrap();
+    assert_eq!(resolve(r"X:\"), r"G:\data\storage\");
+    assert_eq!(resolve(r"\\?\x:\é\test"), r"G:\data\storage\é\test");
+    assert_eq!(resolve(r"\??\x:/kept.txt"), r"G:\data\storage\kept.txt");
+    assert_eq!(resolve("x:/cache/../kept.txt"), r"G:\data\storage\kept.txt");
+    assert_eq!(resolve("x:/cache/../"), r"G:\data\storage\");
+    assert_eq!(resolve("x:/./in/a/../"), r"G:\data\storage\in\");
+    for name in ["X:/../saves", r"x:\in\.. \..\saves", "x:/G:/data", "x:/nested:stream"] {
+        assert!(resolve(name).is_empty());
+    }
+    assert!(mount(&super::super::game().saves).is_none());
+}
+
+#[test]
+fn virtual_tails_keep_parents_inside_the_mount() {
+    let drives = [
+        Drive::new(b'g', Path::new(r"D:\game")),
+        Drive::new(b't', Path::new(r"\\server\share\temp")),
+    ];
+    let resolve = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    assert_eq!(resolve("G:/a/./b/../file"), r"D:\game\a\file");
+    assert_eq!(resolve("xg:/../../file"), r"D:\game\file");
+    assert_eq!(resolve(r"\??\T:\a\..\..\file"), r"\\server\share\temp\file");
+    assert_eq!(resolve("G:/a/../"), r"D:\game\");
+    assert_eq!(resolve("G:/a/.."), r"D:\game");
+    assert_eq!(resolve("G:/a/.. /lost"), "");
+    assert_eq!(resolve("T:/a/.. /lost"), "");
+    let long = "a/../".repeat(60);
+    assert_eq!(resolve(&format!("g:/{long}file")), r"\\?\D:\game\file");
+    assert_eq!(resolve(&format!("t:/{long}file")), r"\\?\UNC\server\share\temp\file");
+}
+
+#[test]
+fn virtual_tails_recognize_previously_translated_roots() {
+    let drives = [
+        Drive::new(b'g', Path::new(r"\\?\G:\Games\Title")),
+        Drive::new(b't', Path::new(r"T:\scratch")),
+        Drive::new(b'z', Path::new(r"G:\Games\Title\storage")),
+    ];
+    let resolve = |path: &str| String::from_utf16(&real(&drives, &spelled(path))).unwrap();
+    let game = resolve("G:/movie");
+    assert_eq!(game, r"\\?\G:\Games\Title\movie");
+    assert_eq!(resolve(&game), game);
+    assert_eq!(resolve(r"\\?\G:\Games\Title\..\movie"), game);
+    assert_eq!(resolve(r"T:\scratch\..\movie"), r"T:\scratch\movie");
+    assert_eq!(resolve(r"G:\Games\Title\storage\..\movie"), "");
+    let roots = [Drive::new(b'g', Path::new(r"D:\"))];
+    assert_eq!(String::from_utf16(&real(&roots, r"g:\a\..")).unwrap(), r"D:\");
+}
+
+#[test]
+fn virtual_tails_stop_scanning_at_the_path_limit() {
+    let mut narrow = vec![b'x'; 32_768];
+    narrow.push(0);
+    let mut long = vec![b'x' as u16; 32_768];
+    long.push(0);
+    // SAFETY: the test arrays have a terminator one unit beyond the permitted scan.
+    unsafe {
+        assert!(path_of(narrow.as_ptr().cast()).is_none());
+        assert!(wide(long.as_ptr()).is_empty());
+        assert_eq!(path_of(narrow.as_ptr().add(1).cast()).unwrap().len(), 32_767);
+        assert_eq!(wide(long.as_ptr().add(1)).len(), 32_767);
+    }
+}
+
+#[test]
+fn translated_mounts_use_absolute_roots_for_long_and_short_names() {
+    for root in [r"game", r"other\..\game"] {
+        let drives = [Drive::new(b'g', Path::new(root))];
+        let resolve = |name: &str| String::from_utf16(&real(&drives, &spelled(name))).unwrap();
+        let expected = std::path::absolute("game").unwrap().join("clip");
+        let short = resolve("g:/clip");
+        let long = resolve(&format!("g:/{}clip", "a/../".repeat(60)));
+        assert_eq!(Path::new(&short), expected);
+        assert_eq!(long.strip_prefix(r"\\?\"), Some(short.as_str()));
+    }
+}
+
+#[test]
+fn translated_mounts_check_storage_tails_in_both_spellings() {
+    let drives = [Drive::new(b'g', Path::new(r"G:\data")), Drive::new(b'x', Path::new(r"G:\data\storage"))];
+    for root in [r"X:", r"G:\data\storage", r"\\?\G:\data\storage"] {
+        for name in ["nested:stream", "../outside", "path/.. /outside"] {
+            assert!(real(&drives, &spelled(&format!("{root}/{name}"))).is_empty(), "{root} {name}");
+        }
+        let path = real(&drives, &spelled(&format!("{root}/tmp/../clip")));
+        assert_eq!(String::from_utf16(&path).unwrap(), r"G:\data\storage\clip");
+    }
+}
+
+#[test]
+fn virtual_tails_leave_the_fixed_buffer_for_the_engine_name() {
+    let root = mapped(drives(), r"g:\", true);
+    let n = ROOM.checked_sub(root.len() + 1).unwrap();
+    for (length, fits) in [(n, true), (n + 1, false)] {
+        let name = format!("g:/{}", "x".repeat(length));
+        let guest = std::ffi::CString::new(name.as_bytes()).unwrap();
+        let mut out = [0xffffu16; ROOM + 1];
+        assert_eq!(path(out.as_mut_ptr(), guest.as_ptr()), out.as_mut_ptr());
+        assert_eq!(out[ROOM], 0xffff);
+        if fits {
+            assert_eq!(out[..root.len()], root);
+            assert!(out[root.len()..ROOM - 1].iter().all(|&c| c == u16::from(b'x')));
+            assert_eq!(out[ROOM - 1], 0);
+        } else {
+            assert_eq!(&out[..2], &[0, 0xffff]);
+        }
+        let direct = there(&name);
+        assert!(direct.starts_with(&VERBATIM));
+        assert_eq!(direct.last(), Some(&0));
+    }
+
+    let drives = [Drive::new(b'g', Path::new("G:/games/title"))];
+    let long = "x".repeat(250);
+    let file = format!(r"g:\games\title\{long}");
+    let direct = String::from_utf16(&real(&drives, &file)).unwrap();
+    assert_eq!(direct, format!(r"\\?\G:\games\title\{long}"));
+    assert_eq!(real(&drives, &direct), direct.encode_utf16().collect::<Vec<_>>());
+}
+
+pub(in crate::system) fn engine_path(name: &CStr) -> PathBuf {
+    let mut out = [0u16; ROOM];
+    path(out.as_mut_ptr(), name.as_ptr());
+    let len = out.iter().position(|&x| x == 0).unwrap();
+    assert_eq!(there(name.to_str().unwrap()), out[..=len]);
+    String::from_utf16(&out[..len]).unwrap().into()
 }
 
 #[test]
@@ -165,6 +325,7 @@ fn simultaneous_reads_keep_their_offsets_and_file() {
     std::fs::rename(&path, folder.0.join("moved.bin")).unwrap();
     std::fs::write(&path, [0; 1024]).unwrap();
     file.anew();
+    assert_eq!(file.from_drive(127, out.len()).unwrap(), data[127..146]);
     let start = std::sync::Barrier::new(8);
     std::thread::scope(|s| {
         for i in 0..8 {
@@ -303,4 +464,39 @@ fn the_games_own_files_can_be_read() {
     }
     println!("{files} files, blocks by kind {blocks:?}, {} MiB", bytes >> 20);
     assert!(files > 100 && blocks[8] > 1000 && blocks[1] > 100 && blocks[7] > 10);
+}
+
+/// Blocks of the game's files that lie one behind the other are the same whether many are asked for at once or each by itself.
+#[test]
+#[ignore = "needs the game's folder (HUSTLER_TEST_GAME)"]
+fn the_games_own_files_are_the_same_read_together() {
+    const LINE: usize = 64;
+    threads();
+    let mut folders = vec![PathBuf::from(std::env::var("HUSTLER_TEST_GAME").unwrap())];
+    let (mut lines, mut blocks, before) = (0, 0, reads::together());
+    while let Some(folder) = folders.pop() {
+        for entry in std::fs::read_dir(folder).unwrap().map(|entry| entry.unwrap()) {
+            if entry.file_type().unwrap().is_dir() {
+                folders.push(entry.path());
+                continue;
+            }
+            let file = open_at(&entry.path());
+            let table = file.table();
+            let count = table.len().saturating_sub(1);
+            for first in (0..count.saturating_sub(LINE)).step_by((count / 4).max(LINE)) {
+                let line: Vec<Block> = (first..first + LINE).map(|i| Block::between(table[i], table[i + 1])).collect();
+                let read = |out: &mut [Vec<u8>], at_once: bool| {
+                    let all = line.iter().zip(out).flat_map(|(block, out)| file.reads(block.first, out.as_mut_ptr() as usize, block.bytes).unwrap());
+                    if at_once { reads::now(all.collect()) } else { all.collect::<Vec<_>>().into_iter().all(|one| reads::now(vec![one])) }
+                };
+                let mut out = [(); 2].map(|()| line.iter().map(|block| vec![1; block.bytes as usize]).collect::<Vec<_>>());
+                assert!(read(&mut out[0], false) && read(&mut out[1], true), "{} from block {first} on", file.file.name);
+                assert!(out[0] == out[1], "{} from block {first} on", file.file.name);
+                (lines, blocks) = (lines + 1, blocks + LINE);
+            }
+        }
+    }
+    let together = reads::together() - before;
+    println!("{lines} lines of {LINE} blocks, {together} of {blocks} blocks read together with the one before");
+    assert!(lines > 50 && together > 0);
 }

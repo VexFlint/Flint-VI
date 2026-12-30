@@ -1,10 +1,46 @@
-//! What the window shows, as files (PNG) for whoever asks: the test scenes ([`crate::scene`]).
+//! The window as PNG files for the title and test scenes ([`crate::scene`]).
 use std::path::{Path, PathBuf};
 use std::sync::{Mutex, MutexGuard, PoisonError};
 
 use zlib_rs::crc32::crc32;
 
-use super::frames;
+use super::{frames, screen::Shot as PhotoFrame};
+
+#[path = "../../../../../crates/larp-gpu/src/primitive/half.rs"]
+mod half;
+use half::half_to_f32;
+#[path = "../../../../../crates/larp-gpu/src/capture/photo/shared.rs"]
+mod photo;
+
+pub(crate) fn claim_photo() -> Option<std::sync::mpsc::Sender<PhotoFrame>> {
+    photo::PHOTOS.take()
+}
+
+/// The presenter delivers a completed readback. The requester converts and compresses it.
+pub(crate) fn capture_png() -> std::io::Result<(u64, Vec<u8>)> {
+    let (id, receive) = photo::PHOTOS.request()?;
+    let frame = photo::PHOTOS.wait(id, receive, photo::PRESENT_TIMEOUT)?;
+    Ok((id, photo_png(&frame)?))
+}
+
+fn photo_png(frame: &PhotoFrame) -> std::io::Result<Vec<u8>> {
+    use std::io::Error;
+    let [width, height] = frame.size.map(|n| n as usize);
+    let stride = photo::pixel_size(frame.format)?;
+    let row = width.checked_mul(stride).ok_or_else(|| Error::other("photo width overflow"))?;
+    let end = height.checked_sub(1).and_then(|n| n.checked_mul(frame.pitch)).and_then(|at| at.checked_add(row));
+    if row == 0 || frame.pitch < row || end.is_none_or(|end| end > frame.rows.len()) {
+        return Err(Error::other("incomplete photo readback"));
+    }
+    let pq = (frame.white > 0.0).then(|| photo::pq_table(frame.white));
+    let mut rgb = Vec::with_capacity(width * height * 3);
+    for bytes in frame.rows.chunks(frame.pitch).take(height) {
+        for pixel in bytes[..row].chunks_exact(stride) {
+            rgb.extend_from_slice(&photo::photo_pixel(frame.format, pixel, pq.as_ref()));
+        }
+    }
+    png(frame.size, &rgb)
+}
 
 /// So many frames later than it was asked for a picture is taken: the ones before are on their way, without what the engine does now.
 const LATER: u64 = 3;
@@ -53,7 +89,7 @@ pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
     };
     // (Packing it takes longer than a frame.)
     let write = move || {
-        let file = picture.map(|(size, texels)| png(size, &texels));
+        let file = picture.and_then(|(size, texels)| png(size, &texels).map_err(|e| e.to_string()));
         for path in paths {
             let done = file.as_ref().map_err(Clone::clone).and_then(|file| std::fs::write(&path, file).map_err(|e| e.to_string()));
             if let Some(w) = wishes().iter_mut().find(|w| w.path == path && w.taken) {
@@ -68,7 +104,7 @@ pub(super) fn give(n: u64, picture: Result<([u32; 2], Vec<u8>), String>) {
 }
 
 /// A picture of eight bits a colour as a PNG file.
-fn png([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
+fn png([width, height]: [u32; 2], texels: &[u8]) -> std::io::Result<Vec<u8>> {
     let mut rows = Vec::with_capacity(texels.len() + height as usize);
     for row in texels.chunks_exact(3 * width.max(1) as usize) {
         // (No row is told by the one above it.)
@@ -76,7 +112,10 @@ fn png([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
         rows.extend_from_slice(row);
     }
     let mut packed = vec![0; zlib_rs::compress_bound(rows.len())];
-    let (packed, _) = zlib_rs::compress_slice(&mut packed, &rows, zlib_rs::DeflateConfig::new(3));
+    let (packed, code) = zlib_rs::compress_slice(&mut packed, &rows, zlib_rs::DeflateConfig::new(3));
+    if code != zlib_rs::ReturnCode::Ok || packed.len() > u32::MAX as usize {
+        return Err(std::io::Error::other("cannot compress the picture"));
+    }
     let head = [&width.to_be_bytes()[..], &height.to_be_bytes(), &[8, 2, 0, 0, 0]].concat();
     let mut file = b"\x89PNG\r\n\x1a\n".to_vec();
     for (name, data) in [(b"IHDR", &head[..]), (b"IDAT", packed), (b"IEND", &[])] {
@@ -87,12 +126,68 @@ fn png([width, height]: [u32; 2], texels: &[u8]) -> Vec<u8> {
         let sum = crc32(0, &file[from..]);
         file.extend(sum.to_be_bytes());
     }
-    file
+    Ok(file)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use windows::Win32::Graphics::Dxgi::Common::*;
+
+    fn pixels(file: &[u8]) -> Vec<u8> {
+        let len = u32::from_be_bytes(file[33..37].try_into().unwrap()) as usize;
+        let mut rows = [0; 64];
+        let (data, code) = zlib_rs::decompress_slice(&mut rows, &file[41..41 + len], Default::default());
+        assert_eq!(code, zlib_rs::ReturnCode::Ok);
+        data.to_vec()
+    }
+
+    #[test]
+    fn photo_rows_honor_the_last_short_pitch_and_reject_invalid_extents() {
+        let mut shot = PhotoFrame {
+            size: [1, 2], format: DXGI_FORMAT_B8G8R8A8_UNORM, pitch: 8,
+            rows: vec![3, 2, 1, 255, 99, 99, 99, 99, 6, 5, 4, 255], white: 0.0,
+        };
+        assert_eq!(pixels(&photo_png(&shot).unwrap()), [0, 1, 2, 3, 0, 4, 5, 6]);
+        shot.rows.pop();
+        assert!(photo_png(&shot).is_err());
+        for pitch in [0, 3, usize::MAX] {
+            shot.pitch = pitch;
+            assert!(photo_png(&shot).is_err());
+        }
+        shot.size = [1, 0];
+        assert!(photo_png(&shot).is_err());
+    }
+
+    #[test]
+    fn photo_colors_match_normal_for_half_float_and_hdr10() {
+        let mut shot = PhotoFrame {
+            size: [1, 1], format: DXGI_FORMAT_R16G16B16A16_FLOAT, pitch: 8,
+            rows: vec![0, 0x3c, 0, 0x38, 0, 0, 0, 0x3c], white: 0.0,
+        };
+        assert_eq!(pixels(&photo_png(&shot).unwrap()), [0, 255, 128, 0]);
+        shot.format = DXGI_FORMAT_R10G10B10A2_UNORM;
+        shot.rows = (520u32 | 520 << 10 | 520 << 20).to_le_bytes().to_vec();
+        shot.white = 100.0;
+        assert_eq!(pixels(&photo_png(&shot).unwrap()), [0, 241, 241, 241]);
+        shot.format = DXGI_FORMAT_UNKNOWN;
+        assert!(photo_png(&shot).is_err());
+    }
+
+    #[test]
+    fn an_abandoned_photo_cannot_fill_a_retry() {
+        use std::time::Duration;
+        let requests = photo::PhotoRequests::new();
+        let (old, first) = requests.request().unwrap();
+        assert!(requests.request().is_err());
+        let late = requests.take().unwrap();
+        let (id, next) = requests.request().unwrap();
+        assert!(requests.wait(old, first, Duration::ZERO).is_err());
+        let frame = PhotoFrame { size: [1, 1], format: DXGI_FORMAT_R8G8B8A8_UNORM, pitch: 4, rows: vec![4; 4], white: 0.0 };
+        assert!(late.send(frame.clone()).is_err());
+        assert!(requests.take().unwrap().send(frame).is_ok());
+        assert_eq!(requests.wait(id, next, Duration::ZERO).unwrap().rows, [4; 4]);
+    }
 
     #[test]
     fn a_picture_is_written_for_who_asked_and_told_once() {

@@ -4,10 +4,11 @@
 //! The pack's format is described in [`crate::native_pack`]. What the renderer of `crates/hustler-pc` binds for a program is all in the data
 //! before its code, so whatever it has to know stands there: also the structures a program traces rays through ([`described`]).
 
+use std::cmp::Reverse;
 use std::collections::{BTreeMap, BTreeSet};
 use std::io::Write;
 use std::path::{Path, PathBuf};
-use std::sync::Mutex;
+use std::sync::{Mutex, OnceLock};
 use std::sync::atomic::{AtomicUsize, Ordering::Relaxed};
 
 use larp_shader::RootType;
@@ -17,10 +18,14 @@ use larp_shader::emit::{HostShader, Strips, USER_ZERO};
 use crate::native_pack::{Form, Pack, check_of};
 use crate::shader_replace::{fingerprint, stage_name};
 
+mod raw_format;
+mod rr_raw;
+
 /// Places of the stages in the pack.
 const PLACES: [&str; 5] = ["quad", "vertex", "pixel", "compute", "mesh"];
 const QUAD: u8 = 0;
 const PIXEL: u8 = 2;
+const COMPUTE: u8 = 3;
 const MESH: u8 = 4;
 
 type Result<T> = std::result::Result<T, String>;
@@ -49,7 +54,8 @@ pub fn settings() -> Result<String> {
     if std::env::var("VODKA_NATIVE_ADAPTER").is_ok_and(|wanted| wanted != adapter) {
         return Err("The graphics adapter changed during preparation. Retry prepare.".into());
     }
-    Ok(format!("{adapter} {}", crate::shader_cache::settings()))
+    let raw = format!("rr-raw-v{}-{:03x}", raw_format::VERSION, raw_format::KEEP);
+    Ok(format!("{adapter} {} {raw}", crate::shader_cache::settings()))
 }
 
 fn plain() -> Form {
@@ -90,21 +96,26 @@ fn translated(container: &[u8], quad: bool) -> Result<(HostShader, Vec<u8>)> {
     Ok((host, bindings))
 }
 
-/// `f` of every one of `items`, `threads` at a time. (Large programs go deep.)
-fn on_threads<T: Sync, R: Send>(items: &[T], threads: usize, f: impl Fn(&T) -> R + Sync) -> Vec<R> {
-    let (next, results) = (AtomicUsize::new(0), Mutex::new(Vec::with_capacity(items.len())));
+/// Take the most costly jobs first, breaking ties by hash. Return results in input order.
+fn on_threads<T: Sync, R: Send + Sync, K: Ord>(
+    items: &[(u64, T)], threads: usize, cost: impl Fn(&(u64, T)) -> K, f: impl Fn(&(u64, T)) -> R + Sync,
+) -> Vec<R> {
+    let mut jobs: Vec<_> = (0..items.len()).collect();
+    jobs.sort_by_cached_key(|&i| (Reverse(cost(&items[i])), items[i].0));
+    let results: Vec<_> = items.iter().map(|_| OnceLock::new()).collect();
+    let next = AtomicUsize::new(0);
     std::thread::scope(|scope| {
         for _ in 0..threads.max(1) {
             let run = || {
-                while let Some(item) = items.get(next.fetch_add(1, Relaxed)) {
-                    let one = f(item);
-                    results.lock().unwrap_or_else(|e| e.into_inner()).push(one);
+                while let Some(&i) = jobs.get(next.fetch_add(1, Relaxed)) {
+                    results[i].set(f(&items[i])).unwrap_or_else(|_| unreachable!("a job was taken twice"));
                 }
             };
+            // Large programs go deep.
             std::thread::Builder::new().stack_size(64 << 20).spawn_scoped(scope, run).expect("Windows gives a thread");
         }
     });
-    results.into_inner().unwrap_or_else(|e| e.into_inner())
+    results.into_iter().map(|slot| slot.into_inner().expect("every job ran")).collect()
 }
 
 /// `f`, whose panic is an error like any other: one program the translator gives up on is no reason to go without the rest.
@@ -134,7 +145,22 @@ pub fn programs(game: &[(u64, &[u8])], threads: usize, done: &(dyn Fn() + Sync))
             };
             let stage = if quad { QUAD } else { stage as u8 };
             count(PLACES[usize::from(stage)]);
-            made.push(Made { hash, stage, form: plain().number(), mark: mark_of(&host), bindings, code: host.dxil });
+            let mark = mark_of(&host);
+            // Pack these beside their originals so changing the start-only
+            // option never needs a new pack. A refusal leaves stock intact.
+            if stage == COMPUTE && larp_shader::emit::host_nvidia() && raw_format::PROGRAMS.contains(&hash) {
+                match caught(|| rr_raw::make(hash, container, &host, mark, &bindings)) {
+                    Ok(raw) => {
+                        made.push(raw);
+                        count("raw reflections");
+                    }
+                    Err(why) => {
+                        count("raw reflections unavailable");
+                        eprintln!("{hash:016x}: raw reflections unavailable, keeping the original: {why}");
+                    }
+                }
+            }
+            made.push(Made { hash, stage, form: plain().number(), mark, bindings, code: host.dxil });
             if stage != PIXEL {
                 break;
             }
@@ -142,13 +168,39 @@ pub fn programs(game: &[(u64, &[u8])], threads: usize, done: &(dyn Fn() + Sync))
         done();
         made
     };
-    let made = on_threads(game, threads, one).into_iter().flatten().collect();
+    let made = on_threads(game, threads, |(_, container)| container.len(), one).into_iter().flatten().collect();
     (made, counts.into_inner().unwrap_or_else(|e| e.into_inner()))
 }
 
 /// Whether two programs bind the same: a half goes in the place of the whole program, with that one's binding data.
 fn binds_alike(half: &HostShader, whole: &HostShader) -> bool {
     fingerprint(half) == fingerprint(whole)
+}
+
+/// A mesh may need the pixel signature without needing a joined pixel half.
+#[derive(Default)]
+struct PixelSlot {
+    whole: OnceLock<Result<HostShader>>,
+    linked: OnceLock<Result<Made>>,
+}
+
+/// Cache even a translator panic. Each pair decides separately whether the error is fatal.
+fn cached<T>(slot: &OnceLock<Result<T>>, make: impl FnOnce() -> Result<T>) -> Result<&T> {
+    slot.get_or_init(|| caught(make)).as_ref().map_err(Clone::clone)
+}
+
+impl PixelSlot {
+    /// The mesh half depends only on the link key for this mesh. Link the pixel only if it needs a half.
+    fn link(
+        &self, by_key: &mut BTreeMap<u64, Result<Option<Made>>>, key: u64,
+        make_mesh: impl FnOnce() -> Result<Option<Made>>, make_pixel: impl FnOnce() -> Result<Made>,
+    ) -> Result<Option<&Made>> {
+        match by_key.entry(key).or_insert_with(|| caught(make_mesh)) {
+            Ok(Some(_)) => cached(&self.linked, make_pixel).map(Some),
+            Ok(None) => Ok(None),
+            Err(why) => Err(why.clone()),
+        }
+    }
 }
 
 /// The joined halves of the pairs (mesh program, pixel program) that need them. Some mesh programs hand on more than a mesh program may here;
@@ -161,41 +213,58 @@ pub fn joined_halves(game: &BTreeMap<u64, &[u8]>, pairs: &BTreeSet<(u64, u64)>, 
     let as_is = |make: &dyn Fn() -> std::result::Result<Option<HostShader>, larp_shader::ShaderError>| {
         with_postfx_strips(Strips::default(), || with_direct_tables(false, make)).map_err(|e| e.to_string())
     };
+    let half = |hash, stage, host: HostShader| Made {
+        hash, stage, form: Form::joined(false).number(), mark: mark_of(&host), bindings: Vec::new(), code: host.dxil,
+    };
     let mut by_mesh: BTreeMap<u64, Vec<u64>> = BTreeMap::new();
+    let mut slots = BTreeMap::<_, PixelSlot>::new();
     for &(mesh, pixel) in pairs.iter().filter(|(mesh, pixel)| game.contains_key(mesh) && game.contains_key(pixel)) {
         by_mesh.entry(mesh).or_default().push(pixel);
+        for quad in [false, true] {
+            slots.entry((pixel, quad)).or_default();
+        }
     }
     let by_mesh: Vec<(u64, Vec<u64>)> = by_mesh.into_iter().collect();
-    let failures = Mutex::new(Vec::new());
     let of_mesh = |(mesh, pixels): &(u64, Vec<u64>)| {
         let (mesh, original) = (*mesh, game[mesh]);
+        let mut by_key = BTreeMap::new();
         let mut made = Vec::new();
+        let mut failures = Vec::new();
         let (usual, _) = match caught(|| translated(original, false)) {
             Ok(pair) => pair,
             Err(why) => {
                 if pixels.iter().any(|&pixel| [false, true].iter().any(|&quad| required.contains(&(mesh, pixel, quad)))) {
-                    failures.lock().unwrap().push(format!("mesh {mesh:016x}: {why}"));
+                    failures.push(format!("mesh {mesh:016x}: {why}"));
                 } else {
                     eprintln!("skipping speculative mesh {mesh:016x}: {why}");
                 }
-                return made;
+                return (by_key, made, failures);
             }
         };
         if values_handed_on(&usual.dxil) >= values_handed_on(original) {
-            return made;
+            return (by_key, made, failures);
         }
         for &pixel in pixels {
             for quad in [false, true] {
                 let pair = caught(|| {
-                    let (whole, _) = translated(game[&pixel], quad)?;
-                    let Some(first) = as_is(&|| link_mesh(original, &usual.dxil, &whole.dxil, false))? else { return Ok(None) };
-                    let second = as_is(&|| link_pixel(game[&pixel], quad, false).map(Some))?.ok_or("no pixel half")?;
-                    if !binds_alike(&first, &usual) || !binds_alike(&second, &whole) {
-                        return Err("a half binds otherwise than its program".to_owned());
-                    }
+                    let slot = &slots[&(pixel, quad)];
+                    let whole = cached(&slot.whole, || translated(game[&pixel], quad).map(|(host, _)| host))?;
                     let key = link_key(original, &whole.dxil).map_err(|e| e.to_string())?;
-                    let half = |hash, stage, host: HostShader| Made { hash, stage, form: Form::joined(false).number(), mark: mark_of(&host), bindings: Vec::new(), code: host.dxil };
-                    Ok(Some([half(mesh ^ key, MESH, first), half(pixel, if quad { QUAD } else { PIXEL }, second)]))
+                    let make_mesh = || {
+                        let Some(first) = as_is(&|| link_mesh(original, &usual.dxil, &whole.dxil, false))? else { return Ok(None) };
+                        if !binds_alike(&first, &usual) {
+                            return Err("a half binds otherwise than its program".to_owned());
+                        }
+                        Ok(Some(half(mesh ^ key, MESH, first)))
+                    };
+                    let make_pixel = || {
+                        let linked = as_is(&|| link_pixel(game[&pixel], quad, false).map(Some))?.ok_or("no pixel half")?;
+                        if !binds_alike(&linked, whole) {
+                            return Err("a half binds otherwise than its program".to_owned());
+                        }
+                        Ok(half(pixel, if quad { QUAD } else { PIXEL }, linked))
+                    };
+                    Ok(slot.link(&mut by_key, key, make_mesh, make_pixel)?.map(|second| (key, second)))
                 });
                 match pair {
                     Ok(Some(halves)) => made.push(((mesh, pixel), halves)),
@@ -203,7 +272,7 @@ pub fn joined_halves(game: &BTreeMap<u64, &[u8]>, pairs: &BTreeSet<(u64, u64)>, 
                     Err(why) => {
                         let reason = format!("{mesh:016x} with {pixel:016x}{}: not joined, {why}", if quad { ", quad" } else { "" });
                         if required.contains(&(mesh, pixel, quad)) {
-                            failures.lock().unwrap().push(reason);
+                            failures.push(reason);
                         } else {
                             eprintln!("skipping speculative pair: {reason}");
                         }
@@ -211,17 +280,23 @@ pub fn joined_halves(game: &BTreeMap<u64, &[u8]>, pairs: &BTreeSet<(u64, u64)>, 
                 }
             }
         }
-        made
+        (by_key, made, failures)
     };
+    let cost = |(mesh, pixels): &(u64, Vec<u64>)| (pixels.len(), game[mesh].len());
     let (mut halves, mut needed) = (BTreeMap::new(), BTreeSet::new());
-    for (pair, both) in on_threads(&by_mesh, threads, of_mesh).into_iter().flatten() {
-        needed.insert(pair);
-        for half in both {
-            halves.entry((half.hash, half.stage)).or_insert(half);
+    let mut failures = Vec::new();
+    for (mut by_key, made, errors) in on_threads(&by_mesh, threads, cost, of_mesh) {
+        failures.extend(errors);
+        for (pair, (key, second)) in made {
+            needed.insert(pair);
+            // Move the mesh half once, and only if at least one pixel linked successfully.
+            if let Some(Ok(Some(first))) = by_key.remove(&key) {
+                halves.entry((first.hash, first.stage)).or_insert(first);
+            }
+            halves.entry((second.hash, second.stage)).or_insert_with(|| second.clone());
         }
     }
     eprintln!("{} pairs need joined halves: {} halves", needed.len(), halves.len());
-    let failures = failures.into_inner().unwrap();
     if !failures.is_empty() {
         return Err(failures.join("\n"));
     }
@@ -319,6 +394,111 @@ mod tests {
 
     fn made(hash: u64, stage: u8, bindings: &[u8], code: &[u8]) -> Made {
         Made { hash, stage, form: 0, mark: [stage; 16], bindings: bindings.to_vec(), code: code.to_vec() }
+    }
+
+    #[test]
+    fn longest_jobs_start_first_and_each_result_keeps_its_place() {
+        let jobs = [(5, (1, 90)), (3, (2, 10)), (2, (2, 50)), (1, (2, 10))];
+        for threads in [0, 1, 4] {
+            let visits = Mutex::new(Vec::new());
+            let results = on_threads(&jobs, threads, |&(_, cost)| cost, |&(hash, _)| {
+                visits.lock().unwrap().push(hash);
+                hash
+            });
+            assert_eq!(results, [5, 3, 2, 1]);
+            let mut visits = visits.into_inner().unwrap();
+            if threads <= 1 {
+                assert_eq!(visits, [2, 1, 3, 5]);
+            }
+            visits.sort_unstable();
+            assert_eq!(visits, [1, 2, 3, 5]);
+        }
+    }
+
+    #[test]
+    fn pixel_variants_share_successes_errors_and_panics_across_meshes() {
+        let slots: BTreeMap<_, _> = [(7, false), (7, true), (8, false), (8, true), (9, false)]
+            .map(|key| (key, PixelSlot::default())).into();
+        let calls = [const { AtomicUsize::new(0) }; 4];
+        let meshes = [(1, ()), (2, ()), (3, ()), (4, ())];
+        let ready = std::sync::Barrier::new(meshes.len());
+        let results = on_threads(&meshes, meshes.len(), |_| 0, |_| {
+            ready.wait();
+            let pixel = cached(&slots[&(7, false)].linked, || {
+                calls[0].fetch_add(1, Relaxed);
+                Ok(made(7, PIXEL, b"", b"DXBC pixel"))
+            });
+            let quad = cached(&slots[&(7, true)].linked, || {
+                calls[1].fetch_add(1, Relaxed);
+                Err("no pixel half".to_owned())
+            });
+            let failed = cached(&slots[&(8, false)].whole, || {
+                calls[2].fetch_add(1, Relaxed);
+                Err("bad container".to_owned())
+            });
+            let panicked = cached(&slots[&(8, true)].whole, || {
+                calls[3].fetch_add(1, Relaxed);
+                panic!("translator panic")
+            });
+            (pixel.map(|p| p.code.as_slice()), quad.map(|_| ()), failed.map(|_| ()), panicked.map(|_| ()))
+        });
+        for (pixel, quad, failed, panicked) in results {
+            assert_eq!(pixel, Ok(&b"DXBC pixel"[..]));
+            assert_eq!(quad, Err("no pixel half".to_owned()));
+            assert_eq!(failed, Err("bad container".to_owned()));
+            assert_eq!(panicked, Err("the translator gave up".to_owned()));
+        }
+        assert_eq!(calls.map(AtomicUsize::into_inner), [1; 4]);
+        assert!(slots[&(8, false)].linked.get().is_none());
+        assert!(slots[&(9, false)].whole.get().is_none());
+        assert!(slots[&(9, false)].linked.get().is_none());
+    }
+
+    #[test]
+    fn pixels_share_mesh_results_only_within_one_mesh_and_link_key() {
+        for mesh in [10, 20] {
+            let mut by_key = BTreeMap::new();
+            let mut calls = [0; 4];
+            for pixel in [7, 8] {
+                for (key, call) in calls.iter_mut().enumerate() {
+                    let slot = PixelSlot::default();
+                    let key = key as u64;
+                    let result = slot.link(&mut by_key, key, || {
+                        *call += 1;
+                        match key {
+                            0 => Ok(Some(made(mesh ^ key, MESH, b"", b"mesh"))),
+                            1 => Ok(None),
+                            2 => Err("mesh failed".to_owned()),
+                            _ => panic!("mesh panic"),
+                        }
+                    }, || Ok(made(pixel, PIXEL, b"", b"pixel")));
+                    let expected = match key {
+                        0 => Ok(Some(pixel)),
+                        1 => Ok(None),
+                        2 => Err("mesh failed".to_owned()),
+                        _ => Err("the translator gave up".to_owned()),
+                    };
+                    assert_eq!(result.map(|half| half.map(|p| p.hash)), expected);
+                    assert_eq!(slot.linked.get().is_some(), key == 0);
+                }
+            }
+            assert_eq!(calls, [1; 4]);
+            assert!(matches!(&by_key[&0], Ok(Some(first)) if first.hash == mesh));
+        }
+    }
+
+    #[test]
+    fn only_required_mesh_failures_are_returned_in_hash_order() {
+        let game = BTreeMap::from([(1, &b"x"[..]), (2, b"xx"), (3, b"xxx"), (7, b"p"), (8, b"q")]);
+        let pairs = BTreeSet::from([(1, 7), (2, 7), (3, 7), (3, 8), (4, 7)]);
+        let required = BTreeSet::from([(1, 7, true), (3, 8, false), (4, 7, false)]);
+        let why = |mesh| translated(game[&mesh], false).unwrap_err();
+        let expected = format!("mesh 0000000000000001: {}\nmesh 0000000000000003: {}", why(1), why(3));
+        for threads in [1, 4] {
+            assert_eq!(joined_halves(&game, &pairs, &required, threads).err(), Some(expected.clone()));
+            let (made, needed) = joined_halves(&game, &pairs, &BTreeSet::new(), threads).unwrap();
+            assert!(made.is_empty() && needed.is_empty());
+        }
     }
 
     #[test]

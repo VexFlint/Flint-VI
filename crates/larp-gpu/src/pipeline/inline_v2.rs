@@ -338,6 +338,7 @@ pub(super) fn legacy_pass() -> blake3::Hash {
             "        if self.stage == \"compute\" && crate::rr::fsr_rr_map_only() {\n            crate::rr::probe_fsr_rr_compute(&self.hash, &self.container);\n        }\n",
             "",
         )
+        .replace("pub(crate) mod entry;\n", "")
         .replace(
             "\n/// Whether startup or loading holds the title for pipeline compiles.\npub(crate) fn bulk_building() -> bool {\n    make::bulk_building()\n}\n",
             "",

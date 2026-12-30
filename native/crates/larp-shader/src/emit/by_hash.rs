@@ -31,6 +31,13 @@
 //! Containers that differ only around the code share either of the first two keys, so such a
 //! rule holds for each of them; a rule of the third kind is for the one container.
 
+// Beer by Foxhound via larp-more-better v0.8.1 (GPL-3.0-or-later), ported by tomk134.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/3417f47782d37fdeb4f9b4f8cdd8d323ea3f3957
+#[path = "../../../../../crates/larp-shader/src/emit/by_hash/rr_raw.rs"]
+pub(super) mod raw_sites;
+pub use raw_sites::{RR_RAW, RrRaw, rr_raw};
+pub(super) use raw_sites::with_rr_raw;
+
 use crate::dxbc::{Container, FourCC};
 use crate::ir::Reg;
 
@@ -1082,6 +1089,7 @@ pub fn rules_for(container: &[u8]) -> [u8; 32] {
         any = true;
     }
     any |= feed_water_fallback(&mut f, h);
+    any |= raw_sites::feed_rr_raw(h, &mut f);
     // (tag 7)
     let sited = super::sites::feed(h, &mut f);
     if sited {
@@ -1220,6 +1228,9 @@ mod floor_grain_tests;
 
 #[cfg(test)]
 mod reflection_tests;
+
+#[cfg(test)]
+mod rr_raw_tests;
 
 #[cfg(test)]
 mod sun_tile_tests;

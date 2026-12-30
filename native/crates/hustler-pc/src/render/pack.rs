@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's smooth lamp shadows (83340ca1, e4df26cc) to Native.
 //! `native.pack`: the finished PC programs of the whole game in one file.
 //!
 //! The file, all numbers little endian: `HUSTLER2`, the number of programs (u32), nought (u32); for each program 56 bytes, by rising key:
@@ -8,10 +9,11 @@
 //! It is mapped, not read: 800 MB of which a place of the game needs a few dozen, and the driver takes the code from where it lies.
 //! A program's binding data is read when it is first asked for and kept.
 //!
-//! Of the forms two are of use here. [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
+//! [`USUAL`] is the program as it is. [`JOINED`] is one half of a pair of a mesh and a pixel program
 //! whose values between them would not fit a mesh program's output if the mesh program handed on all it can: there the usual mesh program
 //! hands on its positions alone (what the depth passes want), and the joined one the values the pixel program reads. A joined program
 //! reads the same bindings as its usual form, so the file has none beside it. [`super::joined`] says which are whose.
+//! The optional [`rr_raw`] compute programs share the usual bindings and carry a check of the pair in their place.
 use std::fs::File;
 use std::ops::Deref;
 use std::os::windows::io::AsRawHandle;
@@ -29,6 +31,7 @@ use super::bindings::Bindings;
 use super::desc::Stage;
 
 mod index;
+pub(super) mod rr_raw;
 use index::{Entry, HEAD, JOINED, USUAL, index};
 #[cfg(test)]
 use index::{ENTRY, TAG};
@@ -107,7 +110,7 @@ pub struct Program {
 
 pub struct Pack {
     map: Arc<Map>,
-    /// The programs of the two forms, by rising key.
+    /// The programs of the supported forms, by rising key.
     programs: Vec<Entry>,
     /// See [`Self::with_others`].
     others: Option<PathBuf>,
@@ -145,6 +148,11 @@ impl Pack {
         let map = Map::of(&file).ok()?;
         tracing::warn!(file = %file.display(), "PC renderer: a program of a folder runs in the place of the pack's");
         Some(Code { at: 0, len: map.len, map: Arc::new(map) })
+    }
+
+    /// A custom set of programs is authoritative, including the bindings it expects.
+    pub(super) fn custom_programs(&self) -> bool {
+        self.others.is_some()
     }
 
     /// Whether it has a finished program `hash` of `stage`.

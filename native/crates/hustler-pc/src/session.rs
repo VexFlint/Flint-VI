@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-28. Count saved Render scale with the other Native options.
+// VODKA Continued, 2026-12-28. Separate saved and fixed settings as in Normal's startup report (ce75e9b6).
 //! What the launcher reads of a session. When the game has ended, it looks through the log for which version ran, with which console's settings, how fast
 //! it was and what stopped it, and shows that. It knows the words of the programs it was first made for: the lines here have them, and must keep them.
 //! (What else there is to know the log says in its own words.)
@@ -53,18 +55,40 @@ fn sum(bytes: &[u8]) -> Option<[u8; 32]> {
     (answer == 0).then_some(sum)
 }
 
-/// What the player has set, of so many options: what counts, and what this program has nothing for (yet), which the launcher does not look at.
-pub(crate) fn settings(file: &Path, set: &[(&str, String)], later: &[(&str, String)], of: usize) {
-    head("settings", &options(file, set, later, of));
+/// The first list is the player's file. Other sources follow the launcher's
+/// semicolon delimiter so a fixed value cannot masquerade as a saved choice.
+#[derive(Default)]
+pub(crate) struct Settings {
+    pub total: usize,
+    pub saved: Vec<String>,
+    pub desktop: Vec<String>,
+    pub fixed: Vec<String>,
+    pub output: Option<String>,
 }
 
-fn options(file: &Path, set: &[(&str, String)], later: &[(&str, String)], of: usize) -> String {
-    let list = |some: &[(&str, String)]| some.iter().map(|(key, value)| format!("{key}={value}")).collect::<Vec<_>>().join(", ");
-    let mut text = format!("{}: {} of {of} options set: {}", file.display(), set.len() + later.len(), list(set));
-    if !later.is_empty() {
-        text += &format!("; not in this program yet: {}", list(later));
+impl Settings {
+    pub(crate) fn report(&self, file: &Path) {
+        head("settings", &self.options(file));
+        let output = self.output.as_deref().unwrap_or("the title's own, its saved setting");
+        head("resolution", &format!("the title's output size this run: {output}"));
     }
-    text
+
+    fn options(&self, file: &Path) -> String {
+        let mut text = if self.saved.is_empty() {
+            format!("{}: no active choices in the file", file.display())
+        } else {
+            format!("{}: {} of {} options set: {}", file.display(), self.saved.len(), self.total, self.saved.join(", "))
+        };
+        for (label, entries) in [
+            ("desktop defaults", &self.desktop),
+            ("fixed by the environment", &self.fixed),
+        ] {
+            if !entries.is_empty() {
+                text += &format!("; {label}: {}", entries.join(", "));
+            }
+        }
+        text
+    }
 }
 
 /// How many bytes NVIDIA's driver has for this program's programs (0: nobody has told it).
@@ -111,12 +135,20 @@ mod tests {
 
     #[test]
     fn the_head_has_the_words_the_launcher_looks_for() {
-        let [size, rate, upscaler] = [("resolution", "2560x1440"), ("frame_rate", "60"), ("upscaler", "dlss")].map(|(key, value)| (key, value.to_owned()));
-        let settings = |later: &[_]| line("settings", &options(Path::new(r"D:\Data\7952987A\settings.ini"), &[size.clone(), rate.clone()], later, 60));
-        assert_eq!(settings(&[]), r"settings       D:\Data\7952987A\settings.ini: 2 of 60 options set: resolution=2560x1440, frame_rate=60");
-        // (Its list ends at a semicolon.)
-        let some = r"settings       D:\Data\7952987A\settings.ini: 3 of 60 options set: resolution=2560x1440, frame_rate=60; not in this program yet: upscaler=dlss";
-        assert_eq!(settings(&[upscaler]), some);
+        let mut report = Settings {
+            total: 60,
+            saved: vec!["frame_rate=60".into(), "upscaler=dlss".into()],
+            ..Default::default()
+        };
+        let settings = |s: &Settings| line("settings", &s.options(Path::new("settings.ini")));
+        assert_eq!(settings(&Settings::default()), "settings       settings.ini: no active choices in the file");
+        let saved = "settings       settings.ini: 2 of 60 options set: frame_rate=60, upscaler=dlss";
+        assert_eq!(settings(&report), saved);
+        report.desktop.push("hdr=off".into());
+        report.fixed.push("upscaler=fsr (LARP_UPSCALER)".into());
+        let text = settings(&report);
+        assert_eq!(text.split(';').next().unwrap(), saved);
+        assert_eq!(text, format!("{saved}; desktop defaults: hdr=off; fixed by the environment: upscaler=fsr (LARP_UPSCALER)"));
         assert_eq!(line("console", "Xbox Series S"), "console        Xbox Series S");
         // The program of these tests, as Windows' own tool for such sums has it.
         let text = program().unwrap();

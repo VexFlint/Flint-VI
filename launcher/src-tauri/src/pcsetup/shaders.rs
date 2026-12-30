@@ -13,12 +13,11 @@ pub struct ShaderPackAudit {
 
 /// Resolves the active `shader-replace` directory the same way `process.rs` does.
 pub fn resolve_shader_replace_dir(config: &Config, root: &Path) -> Option<PathBuf> {
-    if !config.paths.shader_replace.as_os_str().is_empty() {
-        return config
-            .paths
-            .shader_replace
-            .is_dir()
-            .then(|| config.paths.shader_replace.clone());
+    // A remembered folder that is gone, of a deleted older installation say,
+    // must not stop the game: the one beside the program is the right one.
+    let chosen = &config.paths.shader_replace;
+    if chosen.is_absolute() && chosen.is_dir() {
+        return Some(chosen.clone());
     }
     crate::platform::shader_dir(root)
 }

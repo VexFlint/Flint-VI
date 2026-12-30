@@ -430,6 +430,12 @@ pub(crate) struct Backup {
 pub(crate) const BACKUP_VERSION: u32 = 1;
 
 impl Backup {
+    // A new change can replace a live restore point only if the original
+    // bytes have already been put back, including by hand.
+    fn blocks_apply(&self, current: &RawValue) -> bool {
+        self.state != BackupState::Restored && self.before != *current
+    }
+
     /// Restore is offered while the value is still exactly what Flint wrote.
     pub(crate) fn restorable(&self, current: &Result<RawValue, u32>) -> bool {
         !matches!(self.state, BackupState::Restored)
@@ -521,11 +527,7 @@ pub(crate) fn apply_transaction(
     }
     match store.load_backup() {
         Err(_) => return HelperCode::BackupFailed,
-        // Never overwrite a restore point that still describes the value,
-        // unless the value is already back to what it saved.
-        Ok(Some(old)) if old.state != BackupState::Restored && old.before != current => {
-            return HelperCode::Outstanding;
-        }
+        Ok(Some(old)) if old.blocks_apply(&current) => return HelperCode::Outstanding,
         Ok(_) => {}
     }
     let mut backup = Backup {
@@ -809,7 +811,13 @@ pub(crate) fn pagefile_check(snapshot: &Snapshot) -> Check {
             Check::new("pagefile", TITLE, Status::Ok, format!("Custom, up to {} GB.", max_mib / 1024))
         }
         Assessment::Review(plan) => {
-            problem_check(&plan.problem, snapshot.facts.ram_mib).review("Review fix", true, true)
+            let problem = problem_check(&plan.problem, snapshot.facts.ram_mib);
+            if snapshot.backup.as_ref().is_some_and(|b| b.blocks_apply(&plan.before)) {
+                // Keep Restore available below while the saved change still matches.
+                if restorable.is_some() { problem } else { problem.guide("pagefile-manual") }
+            } else {
+                problem.review("Review fix", true, true)
+            }
         }
         Assessment::Manual(Manual::NoTarget(problem)) => {
             problem_check(&problem, snapshot.facts.ram_mib).guide("pagefile-no-drive")
@@ -1452,6 +1460,34 @@ mod tests {
         assert!(classify(Elevation::Exited(0), "restored", || true).succeeded());
         // The launcher's own readback disagrees with the helper's success.
         assert_eq!(classify(Elevation::Exited(0), "configured", || false), Outcome::new("verifyUnknown"));
+    }
+
+    #[test]
+    fn an_outstanding_restore_point_rules_out_a_second_pagefile_fix() {
+        let (mut store, mut facts, expected) = example();
+        assert_eq!(apply_transaction(&mut store, &facts, &expected, "first", 1, 1), HelperCode::Done);
+        let backup = store.backup.clone().unwrap();
+        // After a restart the configured drive is tight and another has room.
+        facts.volumes[1].free = Some(GIB);
+        facts.volumes.push(vol('G', 100));
+        let current = store.read();
+        let second = plan(assess(&current, &facts));
+        assert_eq!(second.target.letter, 'G');
+        assert_eq!(
+            apply_transaction(&mut store, &facts, &fingerprint(&second), "second", 2, 2),
+            HelperCode::Outstanding
+        );
+        let check = pagefile_check(&snapshot(current, facts.clone(), Some(backup.clone())));
+        assert_eq!((check.status, check.review, check.restore), (Status::Warn, None, true));
+        assert!(!check.admin && !check.reboot);
+
+        // A different manual edit blocks both actions. Putting back the exact
+        // original bytes allows a new review again.
+        let check = pagefile_check(&snapshot(raw(&[]), facts.clone(), Some(backup.clone())));
+        assert_eq!((check.status, check.review, check.restore), (Status::Bad, None, false));
+        assert_eq!(check.guide, Some("pagefile-manual"));
+        let check = pagefile_check(&snapshot(Ok(backup.before.clone()), facts, Some(backup)));
+        assert_eq!((check.review, check.restore), (Some("Review fix"), false));
     }
 
     #[test]

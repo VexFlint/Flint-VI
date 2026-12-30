@@ -1,3 +1,7 @@
+// VODKA Continued, 2026-12-29. Adapt rodziggy's window IME handling from 9c233531.
+// VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
+// VODKA Continued, 2026-12-28. Adapt Sanjxz's DLSS-G extent checks (626106f7) and pause on missing inputs.
+// VODKA Continued, 2026-12-27. Route overlay and first-person keys from native settings.
 //! The game's window (docs/PC_SYSTEM.md, "The window"): an ordinary one, or one that covers the screen it is on.
 //!
 //! The engine makes one window as it starts and asks Windows for its messages once a frame, on the same thread; its own procedure only hands them
@@ -19,6 +23,7 @@ use windows_sys::Win32::UI::WindowsAndMessaging::*;
 
 use super::imports::Ours;
 use super::tasks::lock;
+use crate::windowplace;
 
 /// What the input side does with a message; an answer: it was for it, and nobody else sees it.
 pub type Messages = fn(window: *mut c_void, message: u32, wparam: usize, lparam: isize) -> Option<isize>;
@@ -187,12 +192,16 @@ fn refit(window: HWND) {
     }
 }
 
+fn fullscreen_area(outer: &RECT, picture: [i32; 2], stretch: bool) -> RECT {
+    if stretch { *outer } else { fullscreen_client(outer, picture) }
+}
+
 fn fullscreen_frame(window: HWND, message: u32, lparam: LPARAM, picture: [i32; 2]) -> Option<LRESULT> {
     match message {
         WM_NCCALCSIZE if lparam != 0 => {
             // SAFETY: Windows supplies a RECT, or NCCALCSIZE_PARAMS with the proposed RECT first.
             let area = unsafe { &mut *(lparam as *mut RECT) };
-            *area = fullscreen_client(area, picture);
+            *area = fullscreen_area(area, picture, crate::ultrawide::stretch());
             Some(0)
         }
         WM_NCPAINT => {
@@ -216,18 +225,51 @@ fn screen(of: HWND, otherwise: u32) -> (HMONITOR, RECT, RECT) {
     }
 }
 
-/// What a screen shows now, if Windows knows.
-fn mode_of(monitor: HMONITOR) -> Option<DEVMODEW> {
-    // SAFETY: plain questions; the answers go into structures that say their size.
-    let (known, mode) = unsafe {
+/// The same device name as DXGI gives its output.
+pub(crate) fn display_name(window: usize) -> Option<[u16; 32]> {
+    // SAFETY: Windows identifies the monitor nearest this window.
+    monitor_name(unsafe { MonitorFromWindow(window as HWND, MONITOR_DEFAULTTONEAREST) })
+}
+
+fn monitor_name(monitor: HMONITOR) -> Option<[u16; 32]> {
+    // SAFETY: a query into a structure that says its size.
+    unsafe {
         let mut info: MONITORINFOEXW = std::mem::zeroed();
         info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
-        let mut mode: DEVMODEW = std::mem::zeroed();
-        mode.dmSize = size_of::<DEVMODEW>() as u16;
-        let known = GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0 && EnumDisplaySettingsW(info.szDevice.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) != 0;
-        (known, mode)
-    };
-    known.then_some(mode)
+        (GetMonitorInfoW(monitor, (&raw mut info).cast()) != 0).then_some(info.szDevice)
+    }
+}
+
+/// What a screen shows now, if Windows knows.
+fn mode_of(monitor: HMONITOR) -> Option<DEVMODEW> {
+    device_mode(&monitor_name(monitor)?)
+}
+
+fn device_mode(device: &[u16; 32]) -> Option<DEVMODEW> {
+    let mut mode = DEVMODEW { dmSize: size_of::<DEVMODEW>() as u16, ..Default::default() };
+    // SAFETY: the device name is NUL terminated and the buffer declares its size.
+    (unsafe { EnumDisplaySettingsW(device.as_ptr(), ENUM_CURRENT_SETTINGS, &mut mode) } != 0).then_some(mode)
+}
+
+fn device_name(name: &str) -> Option<[u16; 32]> {
+    let mut device = [0; 32];
+    for (i, unit) in name.encode_utf16().enumerate() {
+        if unit == 0 {
+            return None;
+        }
+        *device.get_mut(i)? = unit;
+    }
+    (device[0] != 0 && device[31] == 0).then_some(device)
+}
+
+fn opening_device(selected: Option<&str>, primary: impl FnOnce() -> Option<[u16; 32]>) -> Option<[u16; 32]> {
+    selected.and_then(device_name).or_else(primary)
+}
+
+pub(crate) fn first_display() -> Option<[u16; 32]> {
+    opening_device(windowplace::target().as_ref().map(|t| t.device.as_str()), || {
+        monitor_name(screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).0)
+    })
 }
 
 /// How many pictures a second a screen shows, if Windows knows.
@@ -236,8 +278,11 @@ fn refresh_of(monitor: HMONITOR) -> Option<u32> {
     mode_of(monitor).map(|mode| mode.dmDisplayFrequency).filter(|&hz| hz > 1)
 }
 
-/// The size of the main screen in its own dots, whatever Windows enlarges.
+/// The size of the opening display in physical pixels, whatever Windows enlarges.
 pub(crate) fn first_screen() -> Option<(u32, u32)> {
+    if let Some(target) = windowplace::target() {
+        return Some(target.size);
+    }
     let mode = mode_of(screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).0)?;
     Some((mode.dmPelsWidth, mode.dmPelsHeight)).filter(|&(w, h)| w > 0 && h > 0)
 }
@@ -249,6 +294,7 @@ fn look_at_screen(window: HWND, anew: bool) {
     if SHOWN_ON.swap(monitor as isize, AcqRel) == monitor as isize && !anew {
         return;
     }
+    crate::render::hdr::changed();
     let hz = refresh_of(monitor).unwrap_or(0);
     // (As it comes, it is on the screen the settings were told of before.)
     if REFRESH.swap(hz, AcqRel) != hz && ours().is_some() {
@@ -261,11 +307,42 @@ fn picture() -> [i32; 2] {
     [(packed >> 32) as i32, packed as u32 as i32]
 }
 
-fn ordinary_place(of: HWND) -> RECT {
+fn frame_size() -> [i32; 2] {
     let mut frame = RECT { left: 0, top: 0, right: 0, bottom: 0 };
     // SAFETY: a plain question.
     unsafe { AdjustWindowRectEx(&mut frame, ORDINARY, 0, 0) };
-    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, size(&frame))
+    size(&frame)
+}
+
+fn ordinary_place(of: HWND) -> RECT {
+    place(picture(), &screen(of, MONITOR_DEFAULTTOPRIMARY).2, frame_size())
+}
+
+/// A borderless window covers the same display as its restored frame. Keep the frame for Alt+Enter.
+fn restored_place(
+    whole: bool,
+    (left, top, w, h): (i32, i32, i32, i32),
+    monitor: impl FnOnce(&RECT) -> Option<RECT>,
+) -> Option<(RECT, Option<RECT>)> {
+    let rect = RECT { left, top, right: left.checked_add(w)?, bottom: top.checked_add(h)? };
+    if whole { Some((monitor(&rect)?, Some(rect))) } else { Some((rect, None)) }
+}
+
+fn initial_place(whole: bool, width: i32, height: i32) -> RECT {
+    let [fw, fh] = frame_size();
+    let restored = windowplace::restore_own(width, height, (fw, fh));
+    let monitor = |rect: &RECT| {
+        let mut info = MONITORINFO { cbSize: size_of::<MONITORINFO>() as u32, ..Default::default() };
+        // SAFETY: the restored rectangle uses the window thread's coordinates. The buffer declares its size.
+        (unsafe { GetMonitorInfoW(MonitorFromRect(rect, MONITOR_DEFAULTTONULL), &mut info) } != 0).then_some(info.rcMonitor)
+    };
+    if let Some((at, before)) = restored.and_then(|rect| restored_place(whole, rect, monitor)) {
+        *lock(&BEFORE) = before;
+        return at;
+    }
+    *lock(&BEFORE) = None;
+    let (_, screen, work) = screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY);
+    if whole { screen } else { place([width, height], &work, [fw, fh]) }
 }
 
 fn move_to(window: HWND, r: &RECT, more: SET_WINDOW_POS_FLAGS) {
@@ -303,6 +380,10 @@ fn on_a_screen(r: &RECT) -> bool {
 
 /// From the one way to the other. On the window's thread.
 fn change(window: HWND, whole: bool) {
+    windowplace::placing(windows::Win32::Foundation::HWND(window), |_| switch(window, whole), |_| WHOLE.load(Acquire));
+}
+
+fn switch(window: HWND, whole: bool) {
     let style = |style: u32| {
         // SAFETY: the game's window, on its own thread.
         unsafe { SetWindowLongPtrA(window, GWL_STYLE, (style | WS_VISIBLE) as isize) };
@@ -326,6 +407,25 @@ fn change(window: HWND, whole: bool) {
 
 // ---- What the engine calls ---------------------------------------------------------------------------------------------------------------
 
+/// The game and the preparation window take keys without text composition.
+/// Detach only the new window. Its thread still owns the default input context.
+pub(crate) fn disable_ime(window: HWND) {
+    #[link(name = "imm32")]
+    unsafe extern "system" {
+        fn ImmAssociateContext(window: HWND, context: *mut c_void) -> *mut c_void;
+    }
+    detach_context(window, |window, context| {
+        // SAFETY: the calling thread just created this window. The null context detaches it.
+        unsafe { ImmAssociateContext(window, context) };
+    });
+}
+
+fn detach_context(window: HWND, associate: impl FnOnce(HWND, *mut c_void)) {
+    if !window.is_null() {
+        associate(window, std::ptr::null_mut());
+    }
+}
+
 /// The engine asks for a window as large as its pictures.
 extern "system" fn create(
     more: u32,
@@ -343,18 +443,20 @@ extern "system" fn create(
 ) -> HWND {
     PICTURE.store(u64::from(width as u32) << 32 | u64::from(height as u32), Release);
     let whole = BEGINS_WHOLE.load(Acquire);
-    let at = if whole { screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).1 } else { ordinary_place(std::ptr::null_mut()) };
+    let at = initial_place(whole, width, height);
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
     // SAFETY: the engine's class and name; a window of the thread that asks for it.
     let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    disable_ime(window);
     if !window.is_null() {
         WHOLE.store(whole, Release);
         *lock(&SCREEN) = its_screen(window);
         // (Before anybody can ask for it.)
         look_at_screen(window, true);
         WINDOW.store(window as isize, Release);
+        windowplace::begin(windows::Win32::Foundation::HWND(window), whole);
         if whole {
             refit(window);
         }
@@ -394,8 +496,6 @@ enum Wish {
 
 /// In what comes with a key: it was down already.
 const STILL_DOWN: isize = 1 << 30;
-/// The key for looking through the eyes of the person played.
-const F7: usize = 0x76;
 /// The name of a timer.
 const HELD: usize = 0x850;
 
@@ -422,6 +522,7 @@ fn wish(message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<Wish> {
 }
 
 fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Option<LRESULT> {
+    windowplace::message(windows::Win32::Foundation::HWND(window), message, |_| WHOLE.load(Acquire));
     match wish(message, wparam, lparam) {
         Some(Wish::End) => {
             super::ending::end("the window was closed");
@@ -451,10 +552,26 @@ fn looked_at(window: HWND, message: u32, wparam: WPARAM, lparam: LPARAM) -> Opti
     if whole && let Some(answer) = fullscreen_frame(window, message, lparam, picture()) {
         return Some(answer);
     }
+    if crate::panels::open() {
+        match message {
+            WM_KILLFOCUS | WM_CANCELMODE => crate::panels::suspend(),
+            WM_SETCURSOR if (lparam & 0xffff) as u32 == HTCLIENT => {
+                // SAFETY: shared system cursor, on the thread owning the client area.
+                unsafe { SetCursor(LoadCursorW(std::ptr::null_mut(), IDC_ARROW)) };
+                return Some(1);
+            }
+            WM_MOUSEMOVE | WM_LBUTTONDOWN | WM_LBUTTONUP | WM_LBUTTONDBLCLK | WM_MOUSEWHEEL
+                if !hustler_input::mnk::capturing_rebind() => {
+                crate::panels::pointer::window_message(window, message, wparam, lparam);
+                return Some(0);
+            }
+            _ => {}
+        }
+    }
     if crate::panels::message(message, wparam, lparam) {
         return Some(0);
     }
-    if message == WM_KEYDOWN && wparam == F7 && lparam & STILL_DOWN == 0 {
+    if message == WM_KEYDOWN && wparam != 0 && wparam == usize::from(hustler_input::mnk::first_person_key()) && lparam & STILL_DOWN == 0 {
         crate::settings::change_first_person();
     }
     if let Some(answer) = MESSAGES.get().and_then(|messages| messages(window, message, wparam, lparam)) {
@@ -502,6 +619,15 @@ pub(crate) fn lives(window: usize) -> bool {
     unsafe { IsWindow(window as HWND) != 0 }
 }
 
+/// A minimized window can keep its old client rectangle. Neither that
+/// rectangle nor a temporarily empty client can show interpolated pictures.
+pub(crate) fn drawable(window: usize) -> bool {
+    let window = window as HWND;
+    let mut client = RECT::default();
+    // SAFETY: Windows checks the handle and writes into our rectangle.
+    !is_small(window) && unsafe { GetClientRect(window, &mut client) != 0 } && size(&client).into_iter().all(|n| n > 0)
+}
+
 /// It shows pictures of this size from here on.
 pub(crate) fn shows(window: usize, [width, height]: [u32; 2]) {
     if handle() != Some(window) {
@@ -518,7 +644,11 @@ pub(crate) fn shows(window: usize, [width, height]: [u32; 2]) {
 pub(crate) fn refresh() -> Option<u32> {
     match ours() {
         Some(_) => Some(REFRESH.load(Acquire)).filter(|&hz| hz > 0),
-        None => refresh_of(screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).0),
+        None => first_display()
+            .and_then(|name| device_mode(&name))
+            .map(|mode| mode.dmDisplayFrequency)
+            .filter(|&hz| hz > 1)
+            .or_else(|| refresh_of(screen(std::ptr::null_mut(), MONITOR_DEFAULTTOPRIMARY).0)),
     }
 }
 
@@ -535,6 +665,43 @@ mod tests {
 
     fn rect(left: i32, top: i32, right: i32, bottom: i32) -> RECT {
         RECT { left, top, right, bottom }
+    }
+
+    #[test]
+    fn opening_falls_back_to_the_primary_device_before_hdr_detection() {
+        let primary = device_name("A");
+        assert_eq!(opening_device(None, || primary), primary);
+        assert_eq!(opening_device(Some("B"), || primary), device_name("B"));
+        assert!(opening_device(None, || None).is_none());
+    }
+
+    #[test]
+    fn opening_uses_a_terminated_device_name() {
+        let name = r"\\.\DISPLAY2";
+        let device = device_name(name).unwrap();
+        assert_eq!(String::from_utf16(&device[..name.len()]).unwrap(), name);
+        assert_eq!(device[name.len()], 0);
+        assert!(device_name("").is_none() && device_name("a\0b").is_none());
+        assert!(device_name(&"x".repeat(31)).is_some() && device_name(&"x".repeat(32)).is_none());
+    }
+
+    #[test]
+    fn opening_on_another_monitor_keeps_the_frame_for_alt_enter() {
+        let bounds = |r: RECT| [r.left, r.top, r.right, r.bottom];
+        for left in [-3840, -1920, 0, 1920, 3840] {
+            for top in [-1080, 0, 1080] {
+                let display = rect(left, top, left + 1920, top + 1080);
+                let saved = (left + 26, top + 41, 1280, 720);
+                let frame = [left + 26, top + 41, left + 1306, top + 761];
+                let (at, before) = restored_place(false, saved, |_| None).unwrap();
+                assert_eq!(bounds(at), frame);
+                assert!(before.is_none());
+                let (at, before) = restored_place(true, saved, |r| (bounds(*r) == frame).then_some(display)).unwrap();
+                assert_eq!(bounds(at), bounds(display));
+                assert_eq!(bounds(before.unwrap()), frame);
+                assert!(restored_place(true, saved, |_| None).is_none());
+            }
+        }
     }
 
     #[test]
@@ -565,6 +732,55 @@ mod tests {
         assert_eq!(of(rect(0, 0, 1920, 1080), picture), [0, 0, 1920, 1080]);
         assert_eq!(of(rect(0, 0, 1366, 768), picture), [0, 0, 1366, 768]);
         assert_eq!(of(rect(0, 0, 3440, 1440), [0, 0]), [0, 0, 3440, 1440]);
+    }
+
+    #[test]
+    fn matching_presets_use_the_entire_client_including_wide_monitors() {
+        use larp_game::settings::{RESOLUTIONS, size_of};
+        for preset in RESOLUTIONS {
+            let (width, height) = size_of(preset.value);
+            let (w, h) = (width as i32, height as i32);
+            let screen = rect(-w, 0, 0, h);
+            let client = fullscreen_client(&screen, [w, h]);
+            assert_eq!([client.left, client.top, client.right, client.bottom], [-w, 0, 0, h], "{}", preset.text);
+        }
+        let wide = fullscreen_client(&rect(0, 0, 5120, 1440), [3840, 1080]);
+        assert_eq!(size(&wide), [5120, 1440]);
+        let normal = fullscreen_client(&rect(0, 0, 1920, 1080), [5120, 1440]);
+        assert_eq!([normal.left, normal.top, normal.right, normal.bottom], [0, 270, 1920, 810]);
+    }
+
+    #[test]
+    fn only_explicit_stretch_fills_a_different_shape() {
+        let monitor = rect(-1920, 0, 0, 1080);
+        let bounds = |stretch| {
+            let area = fullscreen_area(&monitor, [5120, 1440], stretch);
+            [area.left, area.top, area.right, area.bottom]
+        };
+        assert_eq!(bounds(false), [-1920, 270, 0, 810]);
+        assert_eq!(bounds(true), [-1920, 0, 0, 1080]);
+    }
+
+    #[test]
+    fn interpolation_requires_a_nonempty_unminimized_client() {
+        use windows_sys::w;
+        for (style, width, height, expected) in [
+            (WS_POPUP, 640, 480, true),
+            (WS_POPUP, 0, 480, false),
+            (WS_POPUP, 640, 0, false),
+            (WS_POPUP | WS_MINIMIZE, 640, 480, false),
+        ] {
+            // SAFETY: a hidden system control created and destroyed on this thread.
+            let drawable_now = unsafe {
+                let null = std::ptr::null_mut();
+                let window = CreateWindowExW(0, w!("STATIC"), w!(""), style, 0, 0, width, height, null, null, null, null);
+                assert!(!window.is_null());
+                let result = drawable(window as usize);
+                DestroyWindow(window);
+                result
+            };
+            assert_eq!(drawable_now, expected, "style {style:x}, {width} by {height}");
+        }
     }
 
     #[test]
@@ -616,10 +832,21 @@ mod tests {
     }
 
     #[test]
+    fn keyboard_windows_detach_only_their_own_input_context() {
+        detach_context(std::ptr::null_mut(), |_, _| panic!("creation failed"));
+        let mut token = 0u32;
+        let window = (&raw mut token).cast();
+        let mut called = None;
+        detach_context(window, |target, context| called = Some((target, context)));
+        assert_eq!(called, Some((window, std::ptr::null_mut())));
+    }
+
+    #[test]
     fn messages_are_told_apart() {
         const ALT: isize = 1 << 29;
         let of = |message, wparam: u32, lparam| wish(message, wparam as usize, lparam);
         assert_eq!(of(WM_CLOSE, 0, 0), Some(Wish::End));
+        assert_eq!(of(WM_DESTROY, 0, 0), Some(Wish::End));
         // (Windows uses the lowest four bits itself.)
         assert_eq!(of(WM_SYSCOMMAND, SC_CLOSE | 3, 0), Some(Wish::End));
         assert_eq!(of(WM_SYSCOMMAND, SC_KEYMENU, 0), Some(Wish::Nothing));

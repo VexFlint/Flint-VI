@@ -16,6 +16,19 @@ pub(super) mod place {
     /// Where the engine copies the bytes of a file's structure into memory of its own, to bring them up to date from then on.
     pub(crate) const BYTES_COPIED: usize = 0x4EE_17BD;
     pub(crate) const BYTES_COPIED_CALL: [u8; 5] = [0xE8, 0x9E, 0xED, 0x05, 0x01];
+    // Ray-hit material limit and list fullness adapted from TrustNo1/Darner 4bfc1c65 (GPL-3.0-or-later).
+    /// The engine uses this limit both to allocate and to fill the per-frame material tables.
+    pub(crate) const MATERIALS_FIT: usize = 0x4EE_01C7;
+    pub(crate) const MATERIALS_FIT_SMALL: [u8; 5] = [0xB8, 0x00, 0x20, 0x00, 0x00];
+    pub(crate) const MATERIALS_FIT_LARGE: [u8; 5] = [0xB8, 0x00, 0x40, 0x00, 0x00];
+    /// This frame's material count, new file structures and their limit, and bytes in use.
+    pub(crate) const MATERIALS_USED: usize = 0x840_D918;
+    pub(crate) const FILES_NEW: usize = 0x840_D8E8;
+    pub(crate) const FILES_NEW_MOST: usize = 0x840_D908;
+    pub(crate) const BYTES_COUNTED: usize = 0x840_DB10;
+    /// The engine's byte budget and the part pending release.
+    pub(crate) const BYTES_MOST: usize = 0x842_07F0;
+    pub(crate) const BYTES_GOING: usize = 0x842_0800;
 }
 
 slots! { O_MEMORY O_MEMORY_BACK O_FILE O_GONE O_STRETCH }
@@ -93,7 +106,10 @@ extern "system" fn of_file(
 /// Structures nobody uses any more are given back, list by list.
 extern "system" fn gone(list: u32) {
     // SAFETY: the engine's own call, before it empties the list.
-    listening("structures' end", |s| unsafe { s.gone(list) });
+    listening("structures' end", |s| unsafe {
+        s.how_full();
+        s.gone(list);
+    });
     original!(O_GONE, fn(u32) -> (), list);
 }
 
@@ -144,6 +160,23 @@ impl State {
             if at.is_none() {
                 put(entry + 0x18, 0u64);
             }
+        }
+    }
+
+    /// Sample the ray lists before the engine discards structures that did not fit this frame.
+    ///
+    /// # Safety
+    /// The engine's frame counters must be readable on this thread.
+    unsafe fn how_full(&self) {
+        // SAFETY: the caller guarantees access to the counters at these offsets.
+        unsafe {
+            let at = |place: usize| self.base + place;
+            let most = get::<u64>(at(place::BYTES_MOST)).saturating_sub(get(at(place::BYTES_GOING)));
+            self.r.rays.full(
+                u64::from(get::<u16>(at(place::MATERIALS_USED))),
+                [get::<u32>(at(place::FILES_NEW)), get::<u32>(at(place::FILES_NEW_MOST))].map(u64::from),
+                [get::<u64>(at(place::BYTES_COUNTED)), most],
+            );
         }
     }
 
@@ -224,15 +257,17 @@ pub(super) fn hooks() -> Vec<Hook> {
     }
 }
 
-/// What is changed besides whole functions: the import, and the one copy.
+/// Also patch the import, the Series S material limit and the copy call.
 ///
 /// # Safety
 /// As [`super::install`].
 pub(super) unsafe fn install(base: usize) -> Result<(), String> {
-    // SAFETY: the caller's: the image's table of imports, and a call in its code.
+    // SAFETY: the caller provides the image's import table and code.
     unsafe {
         let was: [u8; 8] = get(base + place::SIZES);
         larp_loader::patch(base + place::SIZES, &was, &(sizes as *const () as usize).to_le_bytes()).map_err(|e| format!("the import of a structure's sizes: {e}"))?;
+        larp_loader::patch(base + place::MATERIALS_FIT, &place::MATERIALS_FIT_SMALL, &place::MATERIALS_FIT_LARGE)
+            .map_err(|e| format!("how many materials rays may hit: {e}"))?;
         larp_loader::call_site(base + place::BYTES_COPIED, &place::BYTES_COPIED_CALL, bytes_copied as *const () as usize)
             .map_err(|e| format!("the copy of a file's structure: {e}"))
     }

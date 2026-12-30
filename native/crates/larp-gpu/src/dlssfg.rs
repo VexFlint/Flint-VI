@@ -1383,14 +1383,15 @@ impl Presenting {
         }
     }
 
-    /// Waits until every list of ours has run (bounded: a removed device
-    /// never signals).
-    fn wait(&self) {
-        let until = Instant::now() + Duration::from_secs(2);
-        // SAFETY: our fence.
-        while unsafe { self.fence.GetCompletedValue() } < self.sent && Instant::now() < until {
-            std::thread::sleep(Duration::from_micros(200));
-        }
+    fn wait_for_resize(&self) -> Result<(), ResizeFailure> {
+        let start = Instant::now();
+        wait_for_resize_fence(
+            self.sent,
+            // SAFETY: our fence, queried while the presenter is locked.
+            || unsafe { self.fence.GetCompletedValue() },
+            || start.elapsed(),
+            std::thread::sleep,
+        )
     }
 
     /// Our pictures for a frame of this size and format, with `count`
@@ -2348,6 +2349,62 @@ fn streamline_frame(
     false
 }
 
+#[derive(Debug, PartialEq, Eq)]
+enum ResizeFailure {
+    DeviceRemoved,
+    Timeout { submitted: u64, completed: u64 },
+}
+
+fn wait_for_resize_fence(
+    submitted: u64,
+    mut read: impl FnMut() -> u64,
+    mut elapsed: impl FnMut() -> Duration,
+    mut sleep: impl FnMut(Duration),
+) -> Result<(), ResizeFailure> {
+    let mut final_read = false;
+    loop {
+        let completed = read();
+        // Device removal reports the maximum value, even on an idle fence.
+        if completed == u64::MAX {
+            return Err(ResizeFailure::DeviceRemoved);
+        }
+        if completed >= submitted {
+            return Ok(());
+        }
+        if final_read {
+            return Err(ResizeFailure::Timeout { submitted, completed });
+        }
+        // The fence may have advanced between the read and the clock check.
+        let remaining = Duration::from_secs(2).saturating_sub(elapsed());
+        if remaining.is_zero() {
+            final_read = true;
+        } else {
+            sleep(remaining.min(Duration::from_micros(200)));
+        }
+    }
+}
+
+/// Hold each presenter through its wait and reset, one lock at a time.
+fn prepare_presenters_for_resize<T>(
+    side: &Mutex<Option<T>>,
+    paced: &Mutex<Option<T>>,
+    mut wait: impl FnMut(&T) -> Result<(), ResizeFailure>,
+    reset_side: impl FnOnce(&mut T),
+    cancel_pending: impl FnOnce(&mut T),
+) -> Result<(), ResizeFailure> {
+    if let Some(p) = held(paced).as_mut() {
+        // Stop the pacer first so it cannot submit more work while the
+        // host reports a failure on either fence.
+        cancel_pending(p);
+        wait(p)?;
+    }
+    if let Some(p) = held(side).as_mut() {
+        wait(p)?;
+        reset_side(p);
+    }
+    Ok(())
+}
+
 /// The swap chain's buffers are about to be made again: nothing of ours
 /// waits to be shown, and no list of ours that names a buffer still runs.
 pub(crate) fn before_resize() {
@@ -2358,19 +2415,33 @@ pub(crate) fn before_resize() {
         SL_PRESENTS.store(0, Relaxed);
         *held(&SL_EARLIER) = None;
     }
-    if let Some(p) = held(&SL_SIDE).as_mut() {
-        p.wait();
-        p.reap();
-        p.warp_field = None;
-        p.field_refused = false;
+    match prepare_presenters_for_resize(
+        &SL_SIDE,
+        &PRESENTING,
+        Presenting::wait_for_resize,
+        |p| {
+            // Every retired item is covered by the last confirmed submission.
+            p.retiring.clear();
+            p.warp_field = None;
+            p.field_refused = false;
+        },
+        |p| {
+            DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
+            p.waiting.clear();
+            p.anew = true;
+            p.earlier = None;
+        },
+    ) {
+        Ok(()) => {}
+        Err(ResizeFailure::DeviceRemoved) => {
+            crate::host::fail(format_args!("frame generation: device removed before resize"));
+        }
+        Err(ResizeFailure::Timeout { submitted, completed }) => {
+            crate::host::fail(format_args!(
+                "frame generation: resize timed out (submitted {submitted}, completed {completed})"
+            ));
+        }
     }
-    let mut presenting = held(&PRESENTING);
-    let Some(p) = presenting.as_mut() else { return };
-    DROPPED.fetch_add(p.waiting.len() as u64, Relaxed);
-    p.waiting.clear();
-    p.anew = true;
-    p.earlier = None;
-    p.wait();
 }
 
 /// The thread that shows the pictures that wait, each at its time.
@@ -2446,6 +2517,84 @@ pub(crate) fn report(frames: f64) {
 #[cfg(test)]
 mod tests {
     use super::{Arc, AtomicBool, COPY_SLOTS, CopySlot, continuous_interval, copy_slot, dlss_status, recent_presents};
+    use super::{
+        Duration, Mutex, ResizeFailure, prepare_presenters_for_resize, wait_for_resize_fence,
+    };
+
+    fn resize_at_deadline(readings: &[u64]) -> Result<(), ResizeFailure> {
+        let mut readings = readings.iter().copied();
+        let result = wait_for_resize_fence(
+            42,
+            || readings.next().expect("extra fence read"),
+            || Duration::from_secs(2),
+            |_| panic!("slept past the deadline"),
+        );
+        assert_eq!(readings.next(), None);
+        result
+    }
+
+    #[test]
+    fn resize_accepts_confirmed_completion_immediately() {
+        for completed in [42, 43] {
+            let result =
+                wait_for_resize_fence(42, || completed, || unreachable!(), |_| unreachable!());
+            assert_eq!(result, Ok(()));
+        }
+    }
+
+    #[test]
+    fn resize_accepts_completion_on_the_final_read() {
+        assert_eq!(resize_at_deadline(&[41, 42]), Ok(()));
+    }
+
+    #[test]
+    fn resize_rejects_work_still_pending_after_the_deadline() {
+        let mut elapsed = [Duration::ZERO, Duration::from_millis(2001)].into_iter();
+        let mut readings = [40, 41, 41].into_iter();
+        let mut sleeps = Vec::new();
+        let result = wait_for_resize_fence(
+            42,
+            || readings.next().unwrap(),
+            || elapsed.next().unwrap(),
+            |delay| sleeps.push(delay),
+        );
+        assert_eq!(result, Err(ResizeFailure::Timeout { submitted: 42, completed: 41 }));
+        assert_eq!(readings.next(), None);
+        assert_eq!(sleeps, [Duration::from_micros(200)]);
+    }
+
+    #[test]
+    fn resize_rejects_device_removal_even_on_the_final_read() {
+        assert_eq!(resize_at_deadline(&[u64::MAX]), Err(ResizeFailure::DeviceRemoved));
+        assert_eq!(resize_at_deadline(&[41, u64::MAX]), Err(ResizeFailure::DeviceRemoved));
+    }
+
+    #[test]
+    fn resize_requires_both_side_and_paced_presenters_to_finish() {
+        let complete = &[42][..];
+        let pending = &[41, 41][..];
+        let removed = &[u64::MAX][..];
+        let timeout = || Err(ResizeFailure::Timeout { submitted: 42, completed: 41 });
+        for (side, paced, expected, resets) in [
+            (Some(pending), Some(complete), timeout(), [false, true]),
+            (Some(complete), Some(removed), Err(ResizeFailure::DeviceRemoved), [false, true]),
+            (Some(complete), Some(complete), Ok(()), [true, true]),
+            (None, Some(pending), timeout(), [false, true]),
+            (Some(removed), None, Err(ResizeFailure::DeviceRemoved), [false, false]),
+        ] {
+            let mut side_reset = false;
+            let mut paced_reset = false;
+            let result = prepare_presenters_for_resize(
+                &Mutex::new(side),
+                &Mutex::new(paced),
+                |readings| resize_at_deadline(readings),
+                |_| side_reset = true,
+                |_| paced_reset = true,
+            );
+            assert_eq!(result, expected);
+            assert_eq!([side_reset, paced_reset], resets);
+        }
+    }
 
     #[test]
     fn guide_copy_brackets_queue_specific_srvs_on_the_recording_list() {

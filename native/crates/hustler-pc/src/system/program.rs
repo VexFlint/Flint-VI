@@ -13,8 +13,10 @@ use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 pub const LIBRARY: &str = "hustler_game.dll";
 pub const START: &str = "hustler_start";
 
-/// Libraries Windows has too, but which only ours may answer: the network (the game stays on this computer) and the gamepads.
-const OURS: [&str; 3] = ["ws2_32.dll", "winhttp.dll", "gameinput.dll"];
+/// Only our implementations may supply networking, gamepads and the offline game runtime.
+fn ours(library: &str) -> bool {
+    super::network::Api::library(library).is_some() || library.eq_ignore_ascii_case("gameinput.dll") || super::runtime::ours(library)
+}
 
 /// Microsoft's Direct3D 12 runtime beside the program: the system's Direct3D asks the program's exports for its version and folder.
 const D3D12_VERSION: u32 = 620;
@@ -111,7 +113,7 @@ pub fn windows_has(library: &str, symbol: &ImportSymbol) -> bool {
 /// Whether a program made here ([`make`]) gets a function from Windows itself.
 #[cfg(test)]
 pub(super) fn given(library: &str, symbol: &ImportSymbol) -> bool {
-    !OURS.contains(&library.to_ascii_lowercase().as_str()) && windows_has(library, symbol)
+    !ours(library) && windows_has(library, symbol)
 }
 
 /// A function of this Windows'.
@@ -193,7 +195,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let name = (rows[0][0] - data.rva) as usize;
     let name = data.bytes[name..name + 8].to_vec();
     data.set(slot, &name);
-    for module in info.imports.iter().filter(|m| !OURS.contains(&m.dll.to_ascii_lowercase().as_str())) {
+    for module in info.imports.iter().filter(|m| !ours(&m.dll)) {
         let had: Vec<(bool, &ImportEntry)> = module.entries.iter().map(|e| (has(&module.dll, &e.symbol), e)).collect();
         for run in had.chunk_by(|a, b| a.0 == b.0).filter(|run| run[0].0) {
             let run: Vec<ImportEntry> = run.iter().map(|(_, e)| (*e).clone()).collect();
@@ -515,6 +517,14 @@ mod tests {
         // A program without the console's ways is left alone: this one is a library.
         assert!(make(&std::fs::read(r"C:\Windows\System32\version.dll").unwrap(), [0; 32], "", &windows_has).is_err());
         assert!(own().is_none(), "the test's own program is not one of ours");
+    }
+
+    #[test]
+    fn network_imports_are_left_for_the_offline_resolver() {
+        for dll in ["ws2_32.dll", "WinHTTP.dll", "winhttp", r"sub\WS2_32.dll"] {
+            assert!(ours(dll));
+        }
+        assert!(!ours("notwinhttp.dll"));
     }
 
     #[test]

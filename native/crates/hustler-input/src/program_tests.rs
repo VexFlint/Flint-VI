@@ -35,7 +35,12 @@ const REPLACED: [(usize, usize); 10] = [
 ];
 
 /// What the rest of this crate changes in the program, and how many bytes at most.
-const CHANGED_TOO: [(usize, usize, &str); 14] = [
+const CHANGED_TOO: [(usize, usize, &str); 19] = [
+    (0x1AA_9BB0, 6, "lines played by the controller speaker"),
+    (0x1D2_DD9D, 5, "the controller speaker mixer group"),
+    (0x4DE_69CF, 5, "the controller speaker fallback"),
+    (0x4DE_6AB3, 5, "the controller speaker group lookup"),
+    (0x4DE_6BC0, 6, "the controller speaker send"),
     (0x7C_5EE1, 5, "the camera's turn back to the middle in a vehicle"),
     (0xD1_AB6A, 5, "the notch in a PlayStation pad's trigger in vehicles"),
     (0xE4_E3D0, 8, "the camera by the mouse"),
@@ -224,7 +229,7 @@ fn everything_finds_its_place_in_the_program() {
         unsafe {
             engine::install(base).unwrap();
             playstation::install_hook(base, size);
-            haptics::install(base);
+            haptics::install(base, size);
             mouselook::install_asked(base);
             vehicle::install(base);
             native_actions::install(base);

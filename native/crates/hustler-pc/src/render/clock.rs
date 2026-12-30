@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The card's time of our lists, by what they do (`LARP_PC_RENDER_TIMES`: 1 by programs of dispatches and by targets of draws, 2 by programs of
 //! draws too; without it there is no clock, and nothing of it is done). `1/10`: in every tenth stretch between two reports only, so that somebody can
@@ -285,7 +286,7 @@ mod tests {
         let Some(gpu) = Gpu::get() else { return };
         let clock = Clock { names_only: true, ..Clock::new(&gpu.device).expect("a clock") };
         gpu.run(|list| {
-            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, beside: false, marks: Vec::new(), crumbs: Vec::new() };
+            let mut open = Open { list: list.cast().unwrap(), number: 5, name: 0, beside: false, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None };
             clock.close(&mut open);
             clock.mark(&mut open, 11, || "a kind".into());
             clock.mark(&mut open, 11, || unreachable!("it is the same kind"));
@@ -318,7 +319,7 @@ mod tests {
         for number in [3usize, 7] {
             let mut marks = Vec::new();
             gpu.run(|list| {
-                let mut open = Open { list: list.cast().unwrap(), number, name: 0, beside: false, marks: Vec::new(), crumbs: Vec::new() };
+                let mut open = Open { list: list.cast().unwrap(), number, name: 0, beside: false, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None };
                 clock.mark(&mut open, 11, || "a large copy".into());
                 // SAFETY: buffers of this size; nobody else uses them.
                 unsafe { open.list.CopyBufferRegion(&to, 0, &from, 0, bytes) };

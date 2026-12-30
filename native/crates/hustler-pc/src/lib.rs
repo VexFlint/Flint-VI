@@ -20,9 +20,28 @@ pub mod mods;
 pub mod panels;
 pub mod render;
 pub mod scale;
+mod ultrawide;
 pub mod scene;
 mod session;
 pub mod settings;
 pub mod start;
 pub mod system;
 pub mod title;
+
+#[path = "../../../../crates/larp-gpu/src/gamedisplay.rs"]
+mod gamedisplay;
+#[allow(dead_code)]
+#[path = "../../../../crates/larp-gpu/src/outputrate.rs"]
+mod outputrate;
+#[allow(dead_code)]
+#[path = "../../../../crates/larp-gpu/src/windowplace.rs"]
+mod windowplace;
+
+fn runs_under_wine() -> bool {
+    use windows_sys::Win32::System::LibraryLoader::{GetModuleHandleA, GetProcAddress};
+    // SAFETY: query an export of the already loaded system module.
+    unsafe {
+        let dll = GetModuleHandleA(c"ntdll.dll".as_ptr().cast());
+        !dll.is_null() && GetProcAddress(dll, c"wine_get_version".as_ptr().cast()).is_some()
+    }
+}

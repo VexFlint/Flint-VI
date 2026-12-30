@@ -1708,11 +1708,9 @@ extern "system" fn wait(this: This, fence: This, value: u64) -> HRESULT {
     S_OK
 }
 
-/// `LARP_NATIVE_FENCE`: the title queue's wait for a real fence, as a wait
-/// of host queue `to` (what is sent to it after runs once the fence has
-/// reached `value`); nothing is held on the CPU. Behind what the queue holds
-/// for memory values it is held in its place, and put on the host queue when
-/// the queue gets to it ([`drain_held`]).
+/// `LARP_NATIVE_FENCE`: put the wait on the host queue once its signal is
+/// issued. Until then, or behind earlier held work, keep the wait in order
+/// for [`drain_held`].
 fn wait_native(this: This, fence: This, value: u64) {
     let to = crate::queues::for_kind(queue(this).kind);
     {
@@ -1727,7 +1725,8 @@ fn wait_native(this: This, fence: This, value: u64) {
         }
         held.push_back(Held::Wait(crate::fence::FenceRef::retain(fence), value));
     }
-    // The queue was given something to hold already, and may be free to go.
+    // An unissued signal can leave even an empty queue holding its first wait.
+    mark_waiting(this);
     release_held(false, Releaser::Queue);
 }
 
@@ -2356,36 +2355,78 @@ mod tests {
         }
     }
 
+    fn make_fence(initial: u64) -> This {
+        let mut out: This = std::ptr::null();
+        assert_eq!(
+            crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
+            S_OK
+        );
+        out
+    }
+
+    fn make_queue() -> This {
+        let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
+        let mut q: This = std::ptr::null();
+        assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
+        q
+    }
+
+    fn release_com(obj: This) -> u32 {
+        // SAFETY: a live object of ours; slot 2 of its table is Release.
+        let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
+        rel(obj)
+    }
+
+    fn refs(obj: This) -> u32 {
+        object::add_ref(obj);
+        release_com(obj)
+    }
+
+    #[test]
+    fn first_deferred_native_wait_registers_the_queue_and_releases_the_pass() {
+        let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
+        let (q, gate) = (make_queue(), make_fence(0));
+        let baseline = refs(gate);
+        let ran = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        let pass = || {
+            let ran = ran.clone();
+            pass_in_order(q, move |held| ran.lock().unwrap().push(held));
+        };
+
+        // A software fence cannot emit a host wait, so exercise the fallback directly.
+        assert!(!crate::fence::is_native(gate));
+        wait_native(q, gate, 1);
+        pass();
+        assert_eq!(queues_holding(), 1);
+        assert_eq!(*lock(&WAITING), [q as usize]);
+        assert!(ran.lock().unwrap().is_empty());
+        assert_eq!(refs(gate), baseline + 1);
+
+        crate::fence::set(gate, 1);
+        release_held(false, Releaser::Fence);
+        assert_eq!(*ran.lock().unwrap(), [true]);
+        assert!(lock(&queue(q).held).is_empty());
+        assert_eq!(queues_holding(), 0);
+        assert!(lock(&WAITING).is_empty());
+        assert_eq!(refs(gate), baseline);
+
+        // The same wait is now satisfied, so the next pass runs immediately.
+        wait_native(q, gate, 1);
+        pass();
+        assert_eq!(*ran.lock().unwrap(), [true, false]);
+        assert_eq!(queues_holding(), 0);
+        assert!(lock(&WAITING).is_empty());
+        assert_eq!(refs(gate), baseline);
+        assert_eq!(release_com(q), 0);
+        assert_eq!(release_com(gate), 0);
+    }
+
     /// A held wait and a held signal keep a reference of their own to their
     /// fence (#3033): the title may release its last one first. Draining
     /// drops it; so does releasing the queue that still holds them.
     #[test]
     fn queued_wait_and_signal_retain_fence_until_drained_or_queue_released() {
         let _guard = QUEUE_TEST.lock().unwrap_or_else(|e| e.into_inner());
-        let make_fence = |initial: u64| -> This {
-            let mut out: This = std::ptr::null();
-            assert_eq!(
-                crate::fence::create(std::ptr::null(), initial, 0, &crate::fence::FENCE_IIDS[0], &mut out),
-                S_OK
-            );
-            out
-        };
-        let make_queue = || -> This {
-            let desc = QueueDesc { kind: 0, priority: 0, flags: 0, nodes: 0 };
-            let mut q: This = std::ptr::null();
-            assert_eq!(create(std::ptr::null(), &raw const desc, &QUEUE_IIDS[0], &mut q), S_OK);
-            q
-        };
-        let release_com = |obj: This| -> u32 {
-            // SAFETY: a live object of ours; slot 2 of its table is Release.
-            let rel: extern "system" fn(This) -> u32 = unsafe { std::mem::transmute(*(*obj).table().add(2)) };
-            rel(obj)
-        };
-        let refs = |obj: This| -> u32 {
-            object::add_ref(obj);
-            release_com(obj)
-        };
-
         let (q, gate, signalled) = (make_queue(), make_fence(0), make_fence(0));
         assert_eq!(refs(gate), 1);
         assert_eq!(wait(q, gate, 1), S_OK);

@@ -127,7 +127,8 @@ pub(super) fn resolve_mfg_unlocker(
     if runtime != DlssFg::Unlocker {
         return Ok(None);
     }
-    if !launch.mfg_unlocker.as_os_str().is_empty() {
+    // A file that is gone does not stop the game: the installed one is used, or none.
+    if launch.mfg_unlocker.is_file() {
         config::validate_path("mfgUnlocker", &launch.mfg_unlocker)?;
         return Ok(Some(launch.mfg_unlocker.clone()));
     }

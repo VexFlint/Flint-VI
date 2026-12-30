@@ -59,6 +59,10 @@ fn sources_holds_every_source_but_the_data_entries_once() {
     let src = Path::new(env!("CARGO_MANIFEST_DIR")).join("src");
     let mut files = Vec::new();
     rust_files(&src, &mut files);
+    // Normal and Native compile these two modules from the same files.
+    for dir in ["by_hash", "lower"] {
+        files.push(src.join(format!("../../../../crates/larp-shader/src/emit/{dir}/rr_raw.rs")));
+    }
     files.sort();
 
     let sources = larp_shader::sources();

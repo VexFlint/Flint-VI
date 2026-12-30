@@ -57,6 +57,7 @@ pub(crate) fn strength_changed(feedback: Feedback) {
 fn tell(target: MotorTarget, motors: Motors) {
     match target {
         MotorTarget::Host(place) => xinput::rumble(place, motors),
+        MotorTarget::Sdl(place, id) => crate::mapped::rumble(place, id, motors),
         MotorTarget::Hid(id) => playstation::rumble(id, motors),
     }
 }

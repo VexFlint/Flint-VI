@@ -395,6 +395,10 @@ pub const USER_QUAD_MASK: u32 = 0x109;
 /// values for some reads of root constants at a row the code names, in pixel
 /// programs of mesh-shader pipelines (objects drawn black or flashing). The
 /// same rows read at an unknown row are always right. Ported from LarpCity #2811.
+/// Constant views at root parameters have the same fault: there the pixel
+/// programs add it to the rows their code names (`root_cbv_zero_wanted`).
+/// Without it lamp shadow maps lost whole objects for single frames, or had
+/// ones that throw no shadow: the row with its strength came back wrong.
 pub const USER_ZERO: u32 = 0x10a;
 /// `RootType::Other` code of a packed 32-bit user-data dword holding 2-bit
 /// `(bias >> 2)` alignment shifts (`0, 4, 8, or 12` bytes) for up to 16

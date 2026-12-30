@@ -1,5 +1,7 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
+// VODKA Continued, 2026-12-26. Identify a rejected option parameter.
 //! Taken from Darner (`crates/darner-gpu/src/streamline/abi.rs`, GPL-3.0-or-later),
-//! a fork of the same base as this layer; unchanged but for this note.
+//! a fork of the same base as this layer. VODKA names the invalid parameter result below.
 //!
 //! The part of NVIDIA Streamline's C ABI this crate calls (SDK 2.14, the
 //! `sl_*.h` headers of the SDK's `include` folder), written down by hand from
@@ -76,6 +78,7 @@ pub const FEATURE_LATEWARP: u32 = 6;
 pub const BUFFER_DEPTH: u32 = 0;
 pub const BUFFER_MOTION_VECTORS: u32 = 1;
 pub const BUFFER_HUDLESS_COLOR: u32 = 2;
+pub const BUFFER_DISTORTION: u32 = 50;
 pub const BUFFER_SCALING_INPUT_COLOR: u32 = 3;
 pub const BUFFER_SCALING_OUTPUT_COLOR: u32 = 4;
 pub const BUFFER_EXPOSURE: u32 = 13;
@@ -707,6 +710,7 @@ pub const RESULT_OS_OUT_OF_DATE: i32 = 3;
 pub const RESULT_OS_DISABLED_HWS: i32 = 4;
 pub const RESULT_NO_SUPPORTED_ADAPTER_FOUND: i32 = 6;
 pub const RESULT_ADAPTER_NOT_SUPPORTED: i32 = 7;
+pub const RESULT_INVALID_PARAMETER: i32 = 25;
 pub const RESULT_FEATURE_NOT_SUPPORTED: i32 = 32;
 pub const RESULT_WARN_OUT_OF_VRAM: i32 = 39;
 
@@ -823,6 +827,7 @@ mod tests {
         assert_eq!(result_name(RESULT_OS_DISABLED_HWS), "OS hardware scheduling disabled");
         assert_eq!(result_name(RESULT_NO_SUPPORTED_ADAPTER_FOUND), "no supported adapter found");
         assert_eq!(result_name(RESULT_ADAPTER_NOT_SUPPORTED), "adapter not supported");
+        assert_eq!(result_name(RESULT_INVALID_PARAMETER), "invalid parameter");
         assert_eq!(result_name(26), "missing constants");
         assert_eq!(result_name(RESULT_FEATURE_NOT_SUPPORTED), "feature not supported");
         assert_eq!(result_name(RESULT_WARN_OUT_OF_VRAM), "warning: out of VRAM");

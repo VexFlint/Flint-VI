@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1200, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1200 at 0f4d17c9f8fa694a5bf61d8f36d48641ece94bb4
@@ -46,6 +47,7 @@ use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::Interface;
 
 use super::ends::Ends;
+use super::dlss::raw;
 use super::engine::{self, Engine, Pipe, Roots, at, block};
 use super::fast::Map;
 use super::kept::Kept;
@@ -65,6 +67,8 @@ use super::targets::Targets;
 use super::textures::{Shape, Tex, Textures};
 use super::views::{BLOCK, Blocks, DrawBuffer, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
+
+mod raw_capture;
 use crate::title::get;
 
 /// A piece of the tables' buffer a recorder writes words and constants to.
@@ -146,6 +150,8 @@ fn take_entry(entries: &mut &[(u8, u32)], entry: u32) -> bool {
 
 /// A list of ours that is being recorded.
 pub(crate) struct Open {
+    pub(super) upscaler: Option<Assets>,
+    pub(super) scene: Option<Box<super::framegen::Inputs>>,
     pub(crate) list: ID3D12GraphicsCommandList7,
     /// Whatever the lists' keeper wants to know it by.
     pub(crate) number: usize,
@@ -157,6 +163,30 @@ pub(crate) struct Open {
     pub(crate) marks: Vec<u64>,
     /// What its markers stand for, while the runtime keeps its commands ([`crash`]).
     pub(crate) crumbs: Vec<String>,
+    /// Only an upscale list can have a sharpening pass.
+    pub(crate) sharpen: Option<Arc<super::sharpen::Flight>>,
+}
+
+pub(super) enum Assets {
+    Upscale(Arc<dyn Send + Sync>),
+    Raw(Box<raw::Flight>),
+}
+
+impl Open {
+    fn raw(&mut self) -> &mut raw::Flight {
+        // The dedicated upscale list attaches its ordinary references last.
+        let assets = self.upscaler.get_or_insert_with(|| Assets::Raw(Box::default()));
+        let Assets::Raw(work) = assets else { unreachable!("upscale list already sealed") };
+        work
+    }
+
+    fn retain_upscale(&mut self, held: impl Send + Sync + 'static) {
+        if let Some(Assets::Raw(work)) = &mut self.upscaler {
+            work.keep.push(Box::new(held));
+        } else {
+            self.upscaler = Some(Assets::Upscale(Arc::new(held)));
+        }
+    }
 }
 
 /// Borrow only the open list, leaving other recorder fields free to change. The recorder
@@ -252,6 +282,7 @@ pub(crate) trait Lists: Send + Sync {
 
 /// Everything recorders share.
 pub(crate) struct Renderer {
+    rr: super::rr::State,
     pub(crate) device: ID3D12Device,
     pub(crate) engine: Engine,
     pub(crate) space: Arc<Space>,
@@ -332,6 +363,9 @@ counts! {
     runs_again,
     /// Entries of ready tables the engine has written.
     ready_written,
+    /// Draws of the lit windows of far buildings, and those the engine did not have wait for the dispatch before them.
+    far_windows,
+    far_windows_unsaid,
     /// Constants copied for a list, and their bytes.
     beside,
     beside_bytes,
@@ -379,6 +413,7 @@ impl Renderer {
         let rays = Arc::new(Rays::new(device, space.mapper())?);
         views.of_rays(rays.clone());
         Ok(Renderer {
+            rr: super::rr::State::default(),
             signatures: [
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW, 16)?,
                 signature(D3D12_INDIRECT_ARGUMENT_TYPE_DRAW_INDEXED, 20)?,
@@ -508,6 +543,7 @@ impl Renderer {
         if !self.ends.frame(Instant::now(), |when| self.lists.through(when)) {
             return;
         }
+        self.rr.frame(self);
         self.pieces.frame();
         self.kept.frame();
         self.uploads.frame();
@@ -559,8 +595,16 @@ impl Renderer {
             n(&c.changes),
             n(&c.entered),
             n(&c.handed)
-        )
+        ) + &format!("; {} draws of far windows, {} of them right behind a dispatch the engine did not have them wait for", n(&c.far_windows), n(&c.far_windows_unsaid))
     }
+}
+
+/// `LARP_PC_RENDER_WINDOW_WAIT=0`: the lit windows of far buildings are drawn without waiting for what chose them, unless the engine says so. (They
+/// flash then: the card may read the counts and places while they are written. The other renderer has this wait too: LARP_WINDOW_FENCE, by BUZZARDGTA
+/// and Obuk0.)
+fn far_windows_wait() -> bool {
+    static ON: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    *ON.get_or_init(|| std::env::var("LARP_PC_RENDER_WINDOW_WAIT").map_or(true, |v| v.trim() != "0"))
 }
 
 /// What a draw draws.
@@ -1093,6 +1137,11 @@ impl Recorder {
     /// # Safety
     /// See [`Self::begin`].
     pub(crate) unsafe fn aside(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&ID3D12GraphicsCommandList7)) -> bool {
+        // SAFETY: the caller's.
+        unsafe { self.aside_with(textures, |_, list| f(list)) }
+    }
+
+    unsafe fn aside_with(&mut self, textures: &[Arc<Tex>], f: impl FnOnce(&mut Self, &ID3D12GraphicsCommandList7)) -> bool {
         self.end();
         // SAFETY: the caller's.
         if !unsafe { self.begin() } {
@@ -1102,7 +1151,7 @@ impl Recorder {
         self.mark(clock::ASIDE, || "lists of our own".into());
         let list = self.list();
         self.tracker.emit(&list);
-        f(&list);
+        f(self, &list);
         textures.iter().for_each(|t| self.tracker.after_visit(t, Range::whole(t)));
         self.tracker.memory();
         self.worked = true;
@@ -1111,38 +1160,81 @@ impl Recorder {
     }
 
     /// The engine has an upscaler called: `f` records one of ours, in a list by itself, whose number this says. `objects`: colour, depth, motion,
-    /// exposure, output.
+    /// exposure, reactive mask, transparency mask, output.
     ///
     /// # Safety
     /// See [`Self::begin`].
-    pub(crate) unsafe fn upscale(&mut self, objects: [usize; 5], f: impl FnOnce(&ID3D12GraphicsCommandList7, &super::dlss::Given)) -> Result<u64, String> {
+    pub(super) unsafe fn upscale(&mut self, objects: [usize; 7], rr: Option<super::rr::Request>, f: impl FnOnce(&ID3D12GraphicsCommandList7, &mut super::dlss::Given)) -> Result<u64, String> {
         // (What the engine said of these textures until now.)
         // SAFETY: the caller's, as below.
         unsafe { self.barriers() };
         let r = self.shared();
-        let [color, depth, motion, exposure, output] = objects;
+        let [color, depth, motion, exposure, reactive, transparency, output] = objects;
         let there = |object: usize, name: &str| r.texture(object, true).ok_or_else(|| format!("the {name} is no texture of ours ({object:#x})"));
         let (color, depth, motion, output) = (there(color, "colour")?, there(depth, "depth")?, there(motion, "motion")?, there(output, "output")?);
-        let exposure = if exposure == 0 { None } else { r.texture(exposure, true) };
+        // Optional inputs can refer to title objects with no resident host texture.
+        let optional = |id| if id == 0 { None } else { r.texture(id, true) };
+        let exposure = optional(exposure);
+        let reactive = optional(reactive);
+        let transparency = optional(transparency);
         if output.flags & D3D12_RESOURCE_FLAG_ALLOW_UNORDERED_ACCESS.0 as u32 == 0 {
             return Err("shaders cannot write the output".into());
         }
         self.tracker.wrote(&output);
-        let all: Vec<_> = [&color, &depth, &motion, &output].into_iter().chain(&exposure).cloned().collect();
-        let given = super::dlss::Given {
+        let mut all: Vec<_> = [&color, &depth, &motion, &output].into_iter().chain(&exposure).chain(&reactive).chain(&transparency).cloned().collect();
+        let sources = rr.and_then(|request| r.rr.sources(&r.textures, request, r.ends.all(), &color, &output));
+        if let Some(inputs) = &sources {
+            for tex in &inputs.textures {
+                if !all.iter().any(|t| t.id == tex.id) { all.push(tex.clone()); }
+            }
+        }
+        let mut given = super::dlss::Given {
+            guides: None, scene: None,
+            keep: None,
+            copies: None,
+            reactive: reactive.as_ref().map(|t| &t.resource),
+            transparency: transparency.as_ref().map(|t| &t.resource),
+            device: &r.device, sharpen: None,
             color: &color.resource,
             depth: &depth.resource,
             motion: &motion.resource,
             exposure: exposure.as_ref().map(|t| &t.resource),
             output: &output.resource,
         };
-        let record = |list: &ID3D12GraphicsCommandList7| {
+        let record = |rec: &mut Self, list: &ID3D12GraphicsCommandList7| {
+            if let Some(inputs) = &sources {
+                let first = rec.ring_slots(super::rr::DESCRIPTORS);
+                given.guides = r.rr.convert(r, list, first, inputs, &color).inspect_err(|why| r.why(why)).ok();
+            }
+            let raw_request = rr.filter(|_| crate::settings::raw_running());
+            if let Some(request) = raw_request && let Some(guides) = given.guides.take() {
+                let first = rec.ring_slots(super::rr::raw::DESCRIPTORS);
+                let ticket = rec.open.as_mut().unwrap().raw().ticket.clone();
+                given.guides = raw::passes().filter(|_| !rec.compute_queue).and_then(|passes| {
+                    let context = super::rr::raw::Context { device: &r.device, views: &r.views, frame: raw::Frame::now(r.ends.all()) };
+                    r.rr.raw.convert(passes, &context, list, first, request, &depth, [reactive.as_ref(), transparency.as_ref()], &guides, &ticket)
+                        .inspect_err(|why| r.why(why)).ok()
+                });
+                rec.open.as_mut().unwrap().raw().keep.push(Box::new(guides));
+            }
             super::layouts::to_write(list, &output, true);
-            f(list, &given);
+            f(list, &mut given);
+            let open = rec.open.as_mut().expect("a list is open");
+            if let Some(request) = raw_request {
+                let guide = given.guides.as_ref().and_then(|g| g.raw.as_ref());
+                open.raw().picture(raw::Frame::now(r.ends.all()), request, guide);
+            }
+            // The copy may be discarded before present, even on a failed upscale.
+            open.scene = given.scene;
+            open.sharpen = given.sharpen;
+            if let Some(flight) = &open.sharpen {
+                flight.record(list);
+            }
+            open.retain_upscale((given.keep, given.copies, given.guides));
             super::layouts::to_write(list, &output, false);
         };
         // SAFETY: the caller's.
-        if unsafe { self.aside(&all, record) } { Ok(self.number) } else { Err("there is no list for it".into()) }
+        if unsafe { self.aside_with(&all, record) } { Ok(self.number) } else { Err("there is no list for it".into()) }
     }
 
     /// The engine's segment ended: what it said of textures is said anew.
@@ -1291,6 +1383,15 @@ impl Recorder {
                 self.write_down(Pipe::Graphics, "LEFT OUT (arguments)", None, None, None);
                 return;
             }
+            if matches!(work, Work::Indirect { .. }) && self.program.as_ref().is_some_and(|(_, p)| p.draws_far_windows()) {
+                r.counts.far_windows.fetch_add(1, Relaxed);
+                if self.tracker.unsaid() {
+                    r.counts.far_windows_unsaid.fetch_add(1, Relaxed);
+                    if far_windows_wait() {
+                        self.tracker.memory();
+                    }
+                }
+            }
             let list = commands(&self.open);
             self.tracker.emit(list);
             let counted = if listing::on() { listing::count(list) } else { None };
@@ -1308,6 +1409,11 @@ impl Recorder {
             }
             if !drawn {
                 return;
+            }
+            if matches!(work, Work::Vertices { count: 3, instances: 1, .. })
+                && crate::settings::raw_running() && made.trace_draw()
+            {
+                self.raw_draw(made);
             }
             if listing::on() {
                 let (what, from) = match work {
@@ -1354,6 +1460,33 @@ impl Recorder {
                 self.write_down(pipe, "LEFT OUT (no pipeline)", None, None, None);
                 return;
             };
+            let active = crate::settings::raw_running();
+            let hash = (active || crate::settings::raw_watching()).then(|| made.compute_hash()).flatten();
+            let filter = hash.and_then(raw::filter);
+            let mut raw_hash = hash.filter(|&h| active && raw_capture::observed(h));
+            // As in Normal, a predicated compute trace cannot establish a
+            // camera stamp. Only direct traces and verified draws can do so.
+            if indirect.is_some() && raw_hash == Some(raw::COMPUTE_TRACE) { raw_hash = None; }
+            let predicate = if let (Some(_), Some(address)) = (raw_hash, indirect) {
+                let address = r.space.title_address(address);
+                self.reach("raw reflection arguments", address, 12);
+                let list = self.list();
+                self.tracker.memory();
+                self.tracker.emit(&list);
+                let condition = r.space.place(address).and_then(|(buffer, at)| {
+                    raw::passes()?.predicate(&r.device, &list, buffer, at).ok()
+                });
+                if let Some(gate) = &condition {
+                    self.open.as_mut().unwrap().raw().predicates.push(gate.clone());
+                    self.state = 0;
+                    self.sets[1].anew(0);
+                } else {
+                    crate::settings::stand_down_raw("The raw reflection producer has an unverified GPU dispatch count.");
+                    raw_hash = None;
+                }
+                condition
+            } else { None };
+            let made = raw_hash.and_then(raw::sibling).unwrap_or(made);
             if clock::running().is_some() || crash::on() {
                 let names = self.program.as_ref().map(|(_, p)| p.names()).unwrap_or_default();
                 self.mark(object as u64, || names.clone());
@@ -1374,7 +1507,33 @@ impl Recorder {
                     }
                 }
             }
+            self.tracker.dispatched();
             slow::is_over(began, || format!("to dispatch {} ({pipe:?}, {indirect:x?})", made.past()));
+            if let Some(receipt) = filter {
+                match indirect {
+                    None => self.open.as_mut().unwrap().raw().direct(receipt, groups),
+                    Some(address) => {
+                        if let Some((buffer, at)) = r.space.place(r.space.title_address(address)) {
+                            let list = self.list();
+                            self.open.as_mut().unwrap().raw().indirect(receipt, &r.device, &list, buffer, at);
+                        }
+                    }
+                }
+            }
+            if let Some(hash) = raw_hash {
+                if let Some(gate) = predicate {
+                    if hash == super::pack::rr_raw::CULL {
+                        // The cull writes in place. Even when it did no work,
+                        // the same surface still holds the opaque prepass.
+                        self.raw_dispatch(pipe, made, hash, Some(&gate.ticket));
+                    } else {
+                        let list = self.list();
+                        gate.when_nonempty(&list, || self.raw_dispatch(pipe, made, hash, Some(&gate.ticket)));
+                    }
+                } else if !groups.contains(&0) {
+                    self.raw_dispatch(pipe, made, hash, None);
+                }
+            }
             if listing::on() {
                 let what = indirect.map_or_else(|| format!("dispatch {} {} {}", groups[0], groups[1], groups[2]), |a| format!("dispatch at {a:#x}"));
                 self.write_down(pipe, &what, indirect.map(|a| (2, a)), Some((made, 0)), None);
@@ -1672,10 +1831,12 @@ impl Recorder {
             self.targets.room();
             self.bound.clear();
             let mut handles = [D3D12_CPU_DESCRIPTOR_HANDLE::default(); 8];
+            let mut targets = [(0, 0); 8];
             for (i, h) in handles.iter_mut().enumerate().take(colours as usize) {
                 // SAFETY: a target view the engine has bound.
                 let (tex, t) = unsafe { self.targets.get(&r.textures, views[i], false) }?;
                 *h = t.at;
+                targets[i] = (t.shows.object, t.format);
                 self.bound.extend(t.with(&tex));
             }
             let depth = match views[8] {
@@ -1690,6 +1851,9 @@ impl Recorder {
             // SAFETY: descriptors of our own heaps, read during the call.
             unsafe {
                 commands(&self.open).OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
+            }
+            if depth.is_some() && count == colours && super::dlss::rr_requested() {
+                r.rr.capture(r.ends.all(), &targets[..colours as usize], &self.bound);
             }
             self.targets_of = Some((views, colours));
         }
@@ -2277,7 +2441,10 @@ impl Recorder {
                 self.set(n, v.param, Kind::Shader, if va == 0 { nothing } else { va & !15 });
             }
             for v in &stage.structures {
-                let at = roots.table_at(v.slot).map_or(0, |i| self.structure_of(n, i, v.entry));
+                let at = match roots.table_at(v.slot) {
+                    Some(i) => self.structure_of(n, i, v.entry)?,
+                    None => 0,
+                };
                 self.set(n, v.param, Kind::Shader, at);
                 if let Some(param) = v.places {
                     let places = r.rays.beside(at).map_or(nothing, |place| r.rays.pool() + place);

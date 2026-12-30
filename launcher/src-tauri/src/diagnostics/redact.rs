@@ -7,6 +7,35 @@ use std::{borrow::Cow, net::Ipv6Addr, path::Path, sync::LazyLock};
 static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/+").unwrap());
 static EXTENDED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/{2,}\?/+(?:unc/+)?").unwrap());
+// As `without_user` in larp-core's logging.rs, for the launcher's own file.
+static USER_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
+    Regex::new(r#"(?i)(^|[^a-z0-9._)>/\\-])([/\\]+(?:users|home)[/\\]+)(?:([^/\\"'<>|:*?\r\n]+)([/\\])|([^/\\"'<>|:*?\r\n ,;)]+))"#).unwrap()
+});
+
+/// `line` without the user's name in the path of their folder.
+pub(crate) fn without_user(line: &str) -> Cow<'_, str> {
+    USER_FOLDER.replace_all(line, |caps: &regex::Captures<'_>| {
+        let part = |i| caps.get(i).map_or("", |m| m.as_str());
+        let name = if part(3).eq_ignore_ascii_case("public") || part(5).eq_ignore_ascii_case("public") { "Public" } else { "<user>" };
+        format!("{}{}{name}{}", part(1), part(2), part(4))
+    })
+}
+
+#[test]
+fn the_launchers_log_keeps_the_folders_of_a_path_and_not_the_users_name() {
+    for (line, expected) in [
+        (r"[stderr] folder=Z:\home\jane\Games usable=97", r"[stderr] folder=Z:\home\<user>\Games usable=97"),
+        (r#"at "C:\\Users\\Jane Doe\\AppData" and C:/users/jane/x"#, r#"at "C:\\Users\\<user>\\AppData" and C:/users/<user>/x"#),
+        (r"\\?\C:\Users\jänë\x", r"\\?\C:\Users\<user>\x"),
+        ("log: /home/jane/.cache/vodka", "log: /home/<user>/.cache/vodka"),
+        (r"C:\Users\jane not found", r"C:\Users\<user> not found"),
+        (r"C:\Users\Public\x D:\Games\Users\save assets/home/menu", r"C:\Users\Public\x D:\Games\Users\save assets/home/menu"),
+        ("nothing", "nothing"),
+    ] {
+        assert_eq!(without_user(line), expected);
+    }
+}
+
 static OTHER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     // A masked address inside a path must not expose the rest of it.
     Regex::new(r#"(?i)(?:[a-z]:/+|//+|(?:^|[\s=:(\["'])/(?:<ADDRESS>|[^/\s])|(?:^|[\s=:(\["'])~/)(?:<ADDRESS>|[^"<>\r\n])*"#)
@@ -18,7 +47,15 @@ static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static PRIVATE_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|computername|machine[_-]?name|user|userprofile)\s*[:=]|(?:^|\s)host\s*[:=]|\bbearer\s+").unwrap()
+    // Accept quoted keys in structured logs. Keep the stricter boundary on
+    // host so a Rust module path ending in ::host: stays useful.
+    Regex::new(concat!(
+        r"(?i)(?:\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|",
+        r"larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|",
+        r"password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|",
+        r#"computername|machine[_-]?name|user|userprofile)|(?:^|[\s"'])host)["']?\s*[:=]|\bbearer\s+"#,
+    ))
+    .unwrap()
 });
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\w.+%-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
@@ -285,6 +322,22 @@ mod tests {
             "info std::thread::Builder video::decoder::ffmpeg",
             "0xC0000005 amdxc64.dll+0x1234",
         ] {
+            assert_eq!(s.line(line), line);
+        }
+    }
+
+    #[test]
+    fn quoted_private_fields_are_scrubbed_like_plain_assignments() {
+        let s = scrubber();
+        for line in [
+            r#"{"access_token":"sample"}"#,
+            r#"context={"Host" : "sample"}"#,
+            r#"'username' = 'sample'"#,
+            r#""API-Key": "sample""#,
+        ] {
+            assert_eq!(s.line(line), "<PRIVATE>");
+        }
+        for line in [r#"{"token_count":2}"#, "larp_gpu::host: device lost"] {
             assert_eq!(s.line(line), line);
         }
     }

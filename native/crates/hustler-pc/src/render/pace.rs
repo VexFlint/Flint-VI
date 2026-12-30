@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Read the effective pacing interval for the advisor.
 //! When the engine's frames begin and its pictures may be shown (`docs/PC_RENDER.md`, "Pace").
 //!
 //! The engine tells its device how long a frame is to be and then waits for events: the beginning of the next frame, which it only looks at and
@@ -8,7 +9,7 @@
 //! In the city the game does not keep a high rate, and one frame takes half as long again as the next. Shown as they come, that is what an eye sees as
 //! jitter, at whatever rate. So the turn of the picture is held back a little then, to even steps the game does keep ([`framepace`], the normal
 //! renderer's): a late frame is never held.
-use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
+use std::sync::atomic::{AtomicU32, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -24,6 +25,14 @@ const BEGINS_ANYWAY: u32 = 2;
 const SIXTIETH: Duration = Duration::from_micros(16_667);
 /// Windows wakes a thread somewhat late: the end of a wait is not slept.
 const AWAKE: Duration = Duration::from_micros(1500);
+
+/// The title's effective interval, before any extra hold for a picture.
+/// Reflex reads this without locking the clock. Zero until the first set or wait.
+static INTERVAL_US: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn interval_us() -> u32 {
+    INTERVAL_US.load(Relaxed)
+}
 
 /// How long a frame is when the engine asks for `asked` and the player wants at most `cap` of them a second. The engine's own settings end at 60,
 /// so what is as short as that is as short as the player likes; what it wants longer (a film of 30 pictures a second) stays so.
@@ -97,6 +106,7 @@ impl Pace {
             let mut c = self.clock();
             c.asked = asked;
             c.set(every, Instant::now());
+            INTERVAL_US.store(every.as_micros() as u32, Relaxed);
         }
         tracing::info!("PC renderer: the engine wants a frame every {microseconds} microseconds; it gets one every {every:?}");
     }
@@ -113,12 +123,13 @@ impl Pace {
             if every != c.every {
                 c.set(every, now);
             }
+            INTERVAL_US.store(every.as_micros() as u32, Relaxed);
             let (tick, left) = c.next(place, limit, now);
             (tick, left, every)
         };
         let came = left <= limit;
         // (Generated frames have a pace of their own.)
-        let evens = event == PICTURE && came && limit >= every && framepace::enabled() && super::streamline::count() == 0;
+        let evens = event == PICTURE && came && limit >= every && framepace::enabled() && !super::framegen::on();
         let mut even = evens.then(|| self.even.lock().unwrap_or_else(PoisonError::into_inner));
         let mut held = Duration::ZERO;
         if let Some((of, pacer)) = even.as_deref_mut() {
@@ -127,8 +138,13 @@ impl Pace {
             }
             held = pacer.arrived(now, every.as_micros() as u32).unwrap_or_default();
         }
-        let slept = left.max(held).min(limit).saturating_sub(now.elapsed());
-        sleep(slept);
+        let cap = left.min(limit);
+        let target = cap.max(held.min(limit));
+        let wait = remaining(event, target, || now.elapsed(), super::reflex::before_pace);
+        let started = Instant::now();
+        let elapsed = started.duration_since(now);
+        let slept = sleep_until(started, wait.min(target.saturating_sub(elapsed)));
+        super::reflex::nvapi::paced(cap_wait(cap, target, elapsed, slept).as_micros() as u64);
         if let Some((_, pacer)) = even.as_deref_mut() {
             pacer.released(Instant::now());
         }
@@ -145,6 +161,14 @@ impl Pace {
         (came, begins.then(|| (self.begins)(every)))
     }
 
+    /// The effective clock interval includes the engine's own cap and
+    /// slower sequences. Read it only on the panel worker.
+    pub(super) fn frame_cap(&self) -> Option<u32> {
+        let every = self.clock().every;
+        let fps = every.as_secs_f64().recip().round();
+        (fps >= 1.0 && fps.is_finite()).then_some(fps as u32)
+    }
+
     pub(super) fn line(&self) -> String {
         let (asked, every) = {
             let c = self.clock();
@@ -155,17 +179,32 @@ impl Pace {
     }
 }
 
-fn sleep(time: Duration) {
-    if time.is_zero() {
-        return;
+fn remaining(event: u32, target: Duration, elapsed: impl Fn() -> Duration, before_pace: impl FnOnce()) -> Duration {
+    let left = target.saturating_sub(elapsed());
+    if event == FRAME || left.is_zero() {
+        return left;
     }
-    let until = Instant::now() + time;
+    before_pace();
+    target.saturating_sub(elapsed())
+}
+
+// As in Normal, an adaptive hold (including its oversleep) says nothing about the engine's cap.
+fn cap_wait(cap: Duration, target: Duration, elapsed: Duration, blocked: Duration) -> Duration {
+    if target > cap { blocked.min(cap.saturating_sub(elapsed)) } else { blocked }
+}
+
+fn sleep_until(started: Instant, time: Duration) -> Duration {
+    if time.is_zero() {
+        return Duration::ZERO;
+    }
+    let until = started + time;
     if let Some(most) = time.checked_sub(AWAKE) {
         std::thread::sleep(most);
     }
     while Instant::now() < until {
         std::hint::spin_loop();
     }
+    started.elapsed()
 }
 
 #[cfg(test)]
@@ -173,6 +212,68 @@ mod tests {
     use super::*;
 
     const MS: Duration = Duration::from_millis(1);
+
+    #[test]
+    fn reflex_does_not_count_the_adaptive_hold_as_a_frame_cap() {
+        assert_eq!(cap_wait(Duration::ZERO, 3 * MS, Duration::ZERO, 3 * MS), Duration::ZERO);
+        assert_eq!(cap_wait(2 * MS, 5 * MS, MS, 6 * MS), MS);
+        assert_eq!(cap_wait(2 * MS, 5 * MS, 3 * MS, 2 * MS), Duration::ZERO);
+        assert_eq!(cap_wait(2 * MS, 5 * MS, 6 * MS, Duration::ZERO), Duration::ZERO);
+        assert_eq!(cap_wait(2 * MS, 2 * MS, MS, 3 * MS), 3 * MS);
+        assert_eq!(sleep_until(Instant::now(), Duration::ZERO), Duration::ZERO);
+    }
+
+    #[test]
+    fn the_submission_marker_cannot_extend_the_picture_deadline() {
+        for delay in [MS, 2 * MS, 3 * MS] {
+            let elapsed = std::cell::Cell::new(MS);
+            let wait = remaining(PICTURE, 3 * MS, || elapsed.get(), || elapsed.set(MS + delay));
+            assert_eq!(wait, (2 * MS).saturating_sub(delay));
+        }
+        assert_eq!(remaining(FRAME, 3 * MS, || MS, || panic!("frame origin")), 2 * MS);
+        assert_eq!(remaining(PICTURE, MS, || MS, || panic!("already due")), Duration::ZERO);
+    }
+
+    #[test]
+    fn reflex_follows_the_clock_from_startup_through_live_caps_and_films() {
+        const CHILD: &str = "VODKA_TEST_REFLEX_CLOCK";
+        if std::env::var_os(CHILD).is_none() {
+            let output = std::process::Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", "render::pace::tests::reflex_follows_the_clock_from_startup_through_live_caps_and_films"])
+                .env(CHILD, "1").output().unwrap();
+            let log = String::from_utf8_lossy(&output.stdout);
+            assert!(output.status.success() && log.contains("1 passed"), "{log}");
+            return;
+        }
+        static CAP: AtomicU32 = AtomicU32::new(60);
+        let engine = Pace::new(|| Some(CAP.load(Relaxed)), |_| 0);
+        assert_eq!(interval_us(), 0);
+        engine.wait(FRAME, 0, 0);
+        assert_eq!(interval_us(), 16_666);
+        engine.set(33_333);
+        assert_eq!(interval_us(), 33_333);
+        CAP.store(120, Relaxed);
+        engine.wait(PICTURE, 0, 0);
+        assert_eq!(interval_us(), 33_333);
+        engine.set(0);
+        assert_eq!(interval_us(), 8_333);
+        CAP.store(40, Relaxed);
+        engine.wait(FRAME, 0, 0);
+        assert_eq!(interval_us(), 25_000);
+    }
+
+    #[test]
+    fn advisor_sees_the_effective_interval_even_at_default_and_during_films() {
+        let engine = Pace::new(|| None, |_| 0);
+        assert_eq!(engine.frame_cap(), Some(60));
+        engine.set(33_333);
+        assert_eq!(engine.frame_cap(), Some(30));
+        let capped = Pace::new(|| Some(60), |_| 0);
+        capped.set(33_333);
+        assert_eq!(capped.frame_cap(), Some(30));
+        capped.set(16_667);
+        assert_eq!(capped.frame_cap(), Some(60));
+    }
 
     #[test]
     fn a_frame_is_as_long_as_the_engine_and_the_player_want() {
@@ -218,7 +319,8 @@ mod tests {
         let mut ready = began;
         for n in 0..140 {
             ready = ready.max(Instant::now() - 8 * MS) + if n % 2 == 0 { 12 * MS } else { 20 * MS };
-            sleep(ready.saturating_duration_since(Instant::now()));
+            let start = Instant::now();
+            sleep_until(start, ready.saturating_duration_since(start));
             assert!(p.wait(PICTURE, u32::MAX, 0).0);
             shown.push(Instant::now());
         }

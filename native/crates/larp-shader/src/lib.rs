@@ -98,6 +98,10 @@ pub fn sources() -> &'static [&'static str] {
         include_str!("emit/interphigh.rs"),
         include_str!("emit/intersect.rs"),
         include_str!("emit/lower.rs"),
+        // Native prepares a whole pack at once. Edits to either shared raw
+        // reflection source must invalidate its preparation note as well.
+        include_str!("../../../../crates/larp-shader/src/emit/by_hash/rr_raw.rs"),
+        include_str!("../../../../crates/larp-shader/src/emit/lower/rr_raw.rs"),
         include_str!("emit/made.rs"),
         include_str!("emit/meshcounts.rs"),
         include_str!("emit/meshexact.rs"),

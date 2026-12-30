@@ -4,9 +4,9 @@
 //! The console program sends its counts from thread 0 in one allocation
 //! request (`s_sendmsg` 9, `m0 = vertices | primitives << 12`), inside a
 //! branch only thread 0 takes; DXIL wants one `setMeshOutputCounts` that
-//! dominates every output write, with the same values in every thread. The
-//! two count values are made in the block before that branch, which every
-//! lane runs ([`plan`]): the call goes at that block's exit.
+//! dominates every output write and return, with the same values in every
+//! thread. Both counts are made in the block before that branch, which
+//! every lane runs ([`plan`]): the call goes at that block's exit.
 //!
 //! Modes (unset, `1`, `on`: live exact counts by default; `0`, `off`: off):
 //! - `report`: the maxima stay live; thread 0 of each group adds its counts
@@ -219,7 +219,7 @@ pub(super) fn plan(p: &Program, export_blocks: &HashSet<usize>, alloc_req: u16) 
 
 /// The blocks reached from `from` without entering `avoid` (`from` itself
 /// counts unless it is `avoid`).
-fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
+pub(super) fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
     let mut seen = vec![false; p.blocks.len()];
     if from == avoid {
         return seen;
@@ -237,8 +237,8 @@ fn reached(p: &Program, from: usize, avoid: usize) -> Vec<bool> {
     seen
 }
 
-/// Whether host block `dom` dominates every block of `blocks` in the graph
-/// `succ` from `entry`.
+/// Whether host block `dom` dominates every output write and every exit
+/// reachable from `entry`. This includes returns added during lowering.
 pub(super) fn dominates_all(succ: &[Vec<usize>], entry: usize, dom: usize, blocks: &[usize]) -> bool {
     if dom == entry {
         return true;
@@ -247,6 +247,9 @@ pub(super) fn dominates_all(succ: &[Vec<usize>], entry: usize, dom: usize, block
     let mut stack = vec![entry];
     seen[entry] = true;
     while let Some(b) = stack.pop() {
+        if succ[b].is_empty() {
+            return false;
+        }
         for &s in &succ[b] {
             if s != dom && !seen[s] {
                 seen[s] = true;
@@ -260,8 +263,8 @@ pub(super) fn dominates_all(succ: &[Vec<usize>], entry: usize, dom: usize, block
 /// What verify compares between the live (maxima) lowering and the exact
 /// one of a program: the outputs' signatures and declared maxima, the
 /// count calls and output writes, the wave size; and, of the exact one,
-/// whether its count call dominates every output write in the host's own
-/// block graph.
+/// whether its count call dominates every output write and return in the
+/// host's own block graph.
 #[derive(Debug, Clone, Default, PartialEq)]
 pub(crate) struct Shape {
     pub count_calls: u32,
@@ -272,8 +275,7 @@ pub(crate) struct Shape {
     pub prims: Vec<SigElement>,
     pub max: (u32, u32),
     pub wave: Option<u32>,
-    /// Exact form: the call dominates every write (`true` for the maxima form, whose call is
-    /// in the entry block).
+    /// The call dominates every write and exit (always true for entry counts).
     pub dominated: bool,
 }
 
@@ -339,6 +341,16 @@ pub fn summary() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::{MeshExact, parse};
+
+    #[test]
+    fn counts_must_dominate_writes_and_reachable_returns() {
+        // Block 3 returns without writing. Block 4 is unreachable.
+        let mut succ = [vec![1, 3], vec![2], vec![], vec![], vec![]];
+        assert!(!super::dominates_all(&succ, 0, 1, &[2]));
+        succ[3].push(1);
+        assert!(super::dominates_all(&succ, 0, 1, &[2]));
+        assert!(!super::dominates_all(&succ, 0, 1, &[3]));
+    }
 
     #[test]
     fn the_switch_parses_with_live_default() {

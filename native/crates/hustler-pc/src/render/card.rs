@@ -1,3 +1,8 @@
+// VODKA Continued, 2026-12-27. Show both the effective limit and Windows budget in the overlays.
+// VODKA Continued, 2026-12-27. Apply the desktop startup restriction before device setup.
+// VODKA Continued, 2026-12-27. Native performance advisor (main f71bf6b6).
+// VODKA Continued, 2026-12-27. Log which DRED settings the native renderer requested.
+// VODKA Continued, 2026-12-27. Apply the launch cap to native local memory pressure and reporting.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
@@ -7,7 +12,7 @@
 //! before anything is made: a card that is not enough is named together with all it lacks.
 use std::collections::BTreeMap;
 use std::ffi::c_void;
-use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -22,11 +27,18 @@ use crate::d3d::err;
 
 include!("capabilities.rs");
 
+// VODKA Continued, 2026-12-28. Sample the renderer's local pools on the panels worker.
+pub(super) mod local;
+// VODKA Continued, 2026-12-29. Use the existing pressure reading for the launcher history.
+mod observed;
+pub(crate) use super::hooks::{copied_bytes, hud_pools};
+
 /// The card's device and the queue for graphics, once [`make`] has made them, and the bytes of memory it has.
 pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     amd: bool,
+    pub(super) nvidia: bool,
     pub(super) memory: u64,
     /// (Kept, so that the samplers keep their places.)
     _samplers: Vec<ID3D12RootSignature>,
@@ -38,30 +50,92 @@ pub(super) fn get() -> Option<&'static Card> {
     CARD.get()
 }
 
-/// What this process has of the card's own memory, and how much of it Windows gives it (beyond that, some of it is put away elsewhere).
+/// Local usage and the effective budget for pressure decisions and F9.
+/// Keep the actual card size and non-local memory independent of this cap.
 pub(super) fn memory_used() -> Option<[u64; 2]> {
-    memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)
+    let [used, system] = memory_of(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    Some([used, local_budget(system)])
 }
 
-/// Tests: as if Windows gave us no more of the card's memory than so much (`LARP_PRETEND_BUDGET_MB`), as on a smaller card.
+pub(super) fn shared_usage() -> Option<[u64; 2]> {
+    memory_of(DXGI_MEMORY_SEGMENT_GROUP_NON_LOCAL)
+}
+
+fn requested_bytes(value: &str) -> Option<u64> {
+    let mb = value.trim().parse::<u64>().ok()?;
+    if mb < 512 { return None; }
+    mb.checked_mul(1 << 20)
+}
+
+pub(super) fn local_budget(system: u64) -> u64 {
+    // The request is per launch. Windows can revise its budget at any time.
+    static CAP: OnceLock<Option<u64>> = OnceLock::new();
+    let cap = CAP.get_or_init(|| {
+        let bytes = requested_bytes(&std::env::var("LARP_CARD_BUDGET_MB").ok()?)?;
+        tracing::info!("PC renderer: local memory budget capped at {} MiB", bytes >> 20);
+        Some(bytes)
+    });
+    capped_budget(system, *cap)
+}
+
+fn capped_budget(system: u64, cap: Option<u64>) -> u64 {
+    cap.map_or(system, |bytes| bytes.min(system))
+}
+
+static VRAM_LIMIT_BYTES: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn set_vram_limit_mb(mb: Option<u64>) {
+    VRAM_LIMIT_BYTES.store(mb.unwrap_or_default().saturating_mul(1 << 20), Relaxed);
+    if get().is_some() {
+        IS_SHORT.store(memory_used().is_some_and(|[used, room]| low_memory(used, room)), Relaxed);
+    }
+}
+
+fn cap_budget(room: u64, pretend_bytes: u64, launcher_bytes: u64, limit_bytes: u64) -> u64 {
+    [pretend_bytes, launcher_bytes, limit_bytes].into_iter().filter(|&cap| cap != 0).fold(room, u64::min)
+}
+
+/// Startup overrides and the live limit can only reduce the local DXGI budget.
 pub(super) fn pretended(room: u64) -> u64 {
-    static MOST: OnceLock<u64> = OnceLock::new();
-    room.min(*MOST.get_or_init(|| {
-        std::env::var("LARP_PRETEND_BUDGET_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).filter(|&mb| mb > 0).map_or(u64::MAX, |mb| mb << 20)
-    }))
+    static CAPS: OnceLock<[u64; 2]> = OnceLock::new();
+    let [pretend, launcher] = *CAPS.get_or_init(|| {
+        ["LARP_PRETEND_BUDGET_MB", "LARP_CARD_BUDGET_MB"].map(|name| {
+            std::env::var(name).ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or_default().saturating_mul(1 << 20)
+        })
+    });
+    cap_budget(room, pretend, launcher, VRAM_LIMIT_BYTES.load(Relaxed))
 }
 
 /// So much of what Windows gives us is left free, or the card's memory is short.
 const SHORT: u64 = 768 << 20;
 static IS_SHORT: AtomicBool = AtomicBool::new(false);
 
+pub(super) fn low_memory(used: u64, budget: u64) -> bool {
+    budget.saturating_sub(used) < SHORT
+}
+
+#[cfg(test)]
+thread_local! {
+    pub(super) static PRETEND_SHORT: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    pub(super) static PRIORITIES: std::cell::RefCell<Vec<D3D12_RESIDENCY_PRIORITY>> = const { std::cell::RefCell::new(Vec::new()) };
+}
+
 /// A frame ended: whether the card's memory is short is looked at anew.
 pub(super) fn look() {
-    IS_SHORT.store(memory_used().is_some_and(|[used, room]| used + SHORT > room), Relaxed);
+    let revision = crate::settings::vram_revision();
+    let reading = hud_memory();
+    IS_SHORT.store(reading.is_some_and(|[used, room, _]| low_memory(used, room)), Relaxed);
+    if let Some(sample) = reading {
+        observed::frame(revision, sample);
+    }
 }
 
 /// Whether the card's memory is short: what is only kept for the next one who might want it goes back at once then.
 pub(super) fn short() -> bool {
+    #[cfg(test)]
+    if PRETEND_SHORT.get() {
+        return true;
+    }
     IS_SHORT.load(Relaxed)
 }
 
@@ -74,13 +148,48 @@ pub(super) fn is_done_with(since: Instant) -> bool {
     short() || since.elapsed() >= KEPT
 }
 
-/// This memory of the card's is to stay there when there is not enough for everybody. Windows puts away what counts least, and what it put away lies
-/// in ordinary memory then, which the card reads fifty times slower, long after there is room again. By itself it holds textures that are drawn to
-/// above all the rest; what a frame cannot do without comes to them or above them (`above`), and the textures of the files are the first to go.
+#[cfg(test)]
+static HEAP_PRIORITIES: Mutex<BTreeMap<usize, (D3D12_RESIDENCY_PRIORITY, u64)>> = Mutex::new(BTreeMap::new());
+
+#[cfg(test)]
+pub(super) fn clear_priorities() {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).clear();
+}
+
+#[cfg(test)]
+pub(super) fn heap_priority(heap: &ID3D12Heap) -> Option<(D3D12_RESIDENCY_PRIORITY, u64)> {
+    HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner).get(&(heap.as_raw() as usize)).copied()
+}
+
+/// When the card's memory is short, ask Windows to put away the textures of the files first. The textures drawn to and the heaps of the space come
+/// above ordinary textures, and the fields above them all. A placed texture counts with its heap.
+pub(super) fn priority(device: &ID3D12Device, memory: &ID3D12Pageable, how: D3D12_RESIDENCY_PRIORITY) {
+    let Ok(device) = device.cast::<ID3D12Device1>() else { return };
+    // SAFETY: a live heap or committed resource. Both lists live for the call. On failure the default priority stands.
+    let _set = unsafe { device.SetResidencyPriority(1, &Some(memory.clone()), &how) };
+    #[cfg(test)]
+    if _set.is_ok() {
+        PRIORITIES.with_borrow_mut(|all| all.push(how));
+        let mut by_heap = HEAP_PRIORITIES.lock().unwrap_or_else(PoisonError::into_inner);
+        let key = memory.as_raw() as usize;
+        let count = by_heap.get(&key).map_or(0, |&(_, n)| n) + 1;
+        by_heap.insert(key, (how, count));
+    }
+}
+
+/// Active card memory kept above ordinary file textures (`HIGH`), or above render targets too (`MAXIMUM` when `above` holds).
 pub(super) fn stays(device: &ID3D12Device, heap: &ID3D12Heap, above: bool) {
     let how = if above { D3D12_RESIDENCY_PRIORITY_MAXIMUM } else { D3D12_RESIDENCY_PRIORITY_HIGH };
-    // SAFETY: a live heap; both lists live for the call. (If it fails the heap counts as others do.)
-    let _ = unsafe { device.cast::<ID3D12Device1>().and_then(|d| d.SetResidencyPriority(1, &heap.cast().ok(), &how)) };
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, how);
+    }
+}
+
+/// An empty heap kept only in reserve yields to live textures and active heaps when local memory is short.
+pub(super) fn idle(device: &ID3D12Device, heap: &ID3D12Heap) {
+    if let Ok(pageable) = heap.cast::<ID3D12Pageable>() {
+        priority(device, &pageable, D3D12_RESIDENCY_PRIORITY_LOW);
+    }
 }
 
 /// The bytes in the card's memory, how many there is room for, and how many lie beside it: ordinary memory the card reads, slowly. Some are there on
@@ -97,6 +206,18 @@ pub(super) fn memory_line([used, room, beside]: [u64; 3]) -> String {
 
 /// What this process has of one kind of memory, and what Windows gives it.
 fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
+    let [used, budget] = queried_memory(kind)?;
+    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(budget) } else { budget };
+    Some([used, room])
+}
+
+/// One DXGI reading, with the live limit reported separately from Windows' own budget.
+pub(crate) fn hud_memory() -> Option<[u64; 3]> {
+    let [used, budget] = queried_memory(DXGI_MEMORY_SEGMENT_GROUP_LOCAL)?;
+    Some([used, local_budget(pretended(budget)), budget])
+}
+
+fn queried_memory(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     static ADAPTER: OnceLock<Option<IDXGIAdapter3>> = OnceLock::new();
     let device = &get()?.device;
     // SAFETY: plain creations and questions.
@@ -107,8 +228,7 @@ fn memory_of(kind: DXGI_MEMORY_SEGMENT_GROUP) -> Option<[u64; 2]> {
     let mut said = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
     // SAFETY: as above.
     unsafe { adapter.as_ref()?.QueryVideoMemoryInfo(0, kind, &mut said) }.ok()?;
-    let room = if kind == DXGI_MEMORY_SEGMENT_GROUP_LOCAL { pretended(said.Budget) } else { said.Budget };
-    Some([said.CurrentUsage, room])
+    Some([said.CurrentUsage, said.Budget])
 }
 
 /// The cards of this PC, the one Windows (or the player, in its settings) wants for a game first.
@@ -126,6 +246,26 @@ fn cards() -> Result<Vec<(IDXGIAdapter1, DXGI_ADAPTER_DESC1)>, String> {
 }
 
 const AMD: u32 = 0x1002;
+
+fn preferred_is_amd<T>(cards: &[(T, DXGI_ADAPTER_DESC1)], requested: Option<&str>) -> bool {
+    let pick = match requested.filter(|id| !id.is_empty()) {
+        Some(id) => cards.iter().find(|(_, desc)| adapter_id(desc.AdapterLuid) == id),
+        None => cards.first(),
+    };
+    pick.is_some_and(|(_, desc)| desc.VendorId == AMD)
+}
+
+fn preferred_amd_adapter() -> bool {
+    static PREFERRED: OnceLock<bool> = OnceLock::new();
+    *PREFERRED.get_or_init(|| {
+        let requested = std::env::var("VODKA_NATIVE_ADAPTER").ok();
+        cards().is_ok_and(|all| preferred_is_amd(&all, requested.as_deref()))
+    })
+}
+
+pub(super) fn has_amd() -> bool {
+    get().map_or_else(preferred_amd_adapter, |card| card.amd)
+}
 
 pub(super) fn is_amd() -> bool {
     get().is_some_and(|card| card.amd)
@@ -149,7 +289,9 @@ fn adapter_id(luid: LUID) -> String {
 
 /// Only the launcher-pinned GPU can be identified before D3D12 capability checks.
 fn pinned_amd<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option<(T, DXGI_ADAPTER_DESC1)> {
-    cards.into_iter().find(|(_, desc)| desc.VendorId == AMD && adapter_id(desc.AdapterLuid) == requested)
+    cards.into_iter().find(|(_, desc)| {
+        desc.VendorId == AMD && adapter_id(desc.AdapterLuid) == requested && native_startup_limit(desc.VendorId, &desc.Description).is_none()
+    })
 }
 
 pub(super) fn amd_before_device() -> Option<(Vec<u8>, LUID)> {
@@ -175,13 +317,16 @@ fn watched() {
         }
         if crash::watched() {
             let mut record: Option<ID3D12DeviceRemovedExtendedDataSettings> = None;
-            match D3D12GetDebugInterface(&mut record) {
-                Ok(()) => record.iter().for_each(|r| {
-                    if crash::on() {
+            match D3D12GetDebugInterface(&mut record).map(|()| record) {
+                Ok(Some(r)) => {
+                    let breadcrumbs = crash::breadcrumbs();
+                    if breadcrumbs {
                         r.SetAutoBreadcrumbsEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
                     }
                     r.SetPageFaultEnablement(D3D12_DRED_ENABLEMENT_FORCED_ON);
-                }),
+                    tracing::info!("PC renderer: DRED requested for {}", if breadcrumbs { "page faults and breadcrumbs" } else { "page faults" });
+                }
+                Ok(None) => tracing::warn!("PC renderer: DRED settings unavailable"),
                 Err(e) => tracing::warn!(error = %e, "PC renderer: there is no record of what the card does (LARP_D3D12_DRED)"),
             }
         }
@@ -251,6 +396,10 @@ pub(super) fn make() -> Result<(), String> {
             continue;
         }
         let name = String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned();
+        if let Some(why) = native_startup_limit(said.VendorId, &said.Description) {
+            refused.push(format!("{name}: {why}"));
+            continue;
+        }
         // This setting persists outside the installation. Never change it
         // during validation or ordinary native play.
         if said.VendorId == driver_profile::NVIDIA
@@ -295,7 +444,10 @@ pub(super) fn make() -> Result<(), String> {
         };
         let version: Vec<_> = (0..4).rev().map(|i| (driver >> (16 * i) & 0xffff).to_string()).collect();
         tracing::info!("PC renderer: the card: {name}, {} MiB, driver {}; {can:x?}", said.DedicatedVideoMemory >> 20, version.join("."));
-        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        if !super::only_collects() && super::only_compiles().is_none() && std::env::var_os("VODKA_NATIVE_VALIDATE").is_none() {
+            observed::adapter(name, said.VendorId, driver);
+        }
+        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })
@@ -306,6 +458,79 @@ mod tests {
     use super::*;
 
     #[test]
+    fn launch_budget_and_pressure_boundaries() {
+        assert_eq!(requested_bytes("511"), None);
+        assert_eq!(requested_bytes("512"), Some(512 << 20));
+        assert_eq!(requested_bytes("17592186044416"), None);
+        let cap = requested_bytes("6144");
+        assert_eq!(capped_budget(0, cap), 0);
+        assert_eq!(capped_budget(4 << 30, cap), 4 << 30);
+        assert_eq!(capped_budget(8 << 30, cap), 6 << 30);
+        assert_eq!(capped_budget(8 << 30, None), 8 << 30);
+        assert!(!low_memory(4 << 30, (4 << 30) + SHORT));
+        assert!(low_memory(4 << 30, (4 << 30) + SHORT - 1));
+        assert!(low_memory(u64::MAX, 0));
+    }
+
+    #[test]
+    fn preferred_adapter_ignores_secondary_integrated_radeon_behind_discrete_gpu() {
+        let desc = |vendor, low| DXGI_ADAPTER_DESC1 {
+            VendorId: vendor,
+            AdapterLuid: LUID { HighPart: 0, LowPart: low },
+            ..Default::default()
+        };
+        let hybrid = [(1, desc(0x10de, 1)), (2, desc(AMD, 2))];
+        assert!(!preferred_is_amd(&hybrid, None));
+        assert!(!preferred_is_amd(&hybrid, Some("0000000000000001")));
+        assert!(preferred_is_amd(&hybrid, Some("0000000000000002")));
+        assert!(preferred_is_amd(&[(1, desc(AMD, 1)), (2, desc(0x10de, 2))], None));
+    }
+
+    #[test]
+    fn smallest_nonzero_cap_wins_without_raising_the_hardware_budget() {
+        assert_eq!(cap_budget(9, 0, 0, 0), 9);
+        assert_eq!(cap_budget(9, 3, 5, 7), 3);
+        assert_eq!(cap_budget(9, 0, 5, 7), 5);
+        assert_eq!(cap_budget(9, 7, 5, 3), 3);
+        assert_eq!(cap_budget(2, 7, 5, 3), 2);
+        assert_eq!(cap_budget(0, 7, 5, 3), 0);
+    }
+
+    #[test]
+    fn live_limit_round_trips_in_bytes() {
+        let _guard = crate::d3d::tests::one_at_a_time();
+        for (mb, bytes) in [(Some(6500), 6500 << 20), (Some(u64::MAX), u64::MAX), (Some(0), 0), (None, 0)] {
+            set_vram_limit_mb(mb);
+            assert_eq!(VRAM_LIMIT_BYTES.load(Relaxed), bytes);
+        }
+    }
+
+    #[test]
+    fn real_local_budget_can_be_capped_and_restored() {
+        let _guard = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = crate::render::testgpu::Gpu::get() else { return };
+        // SAFETY: query the local segment of the test device's adapter.
+        let (name, room) = unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).unwrap();
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap();
+            (String::from_utf16_lossy(&adapter.GetDesc1().unwrap().Description), info.Budget)
+        };
+        let before = pretended(room);
+        set_vram_limit_mb(Some(6144));
+        let capped = pretended(room);
+        set_vram_limit_mb(None);
+        let restored = pretended(room);
+        eprintln!("{}: DXGI {room}, before {before}, capped {capped}, restored {restored}", name.trim_end_matches('\0'));
+        if std::env::var_os("LARP_PRETEND_BUDGET_MB").is_none() && std::env::var_os("LARP_CARD_BUDGET_MB").is_none() {
+            assert_eq!(before, room);
+        }
+        assert_eq!(capped, before.min(6_442_450_944));
+        assert_eq!(restored, before);
+    }
+
+    #[test]
     fn preparation_uses_only_the_pinned_amd_adapter() {
         let desc = |vendor, low| DXGI_ADAPTER_DESC1 {
             VendorId: vendor,
@@ -313,6 +538,11 @@ mod tests {
             ..Default::default()
         };
         let pick = |id| pinned_amd(vec![(1, desc(AMD, 1)), (2, desc(0x10de, 2)), (3, desc(AMD, 3))], id).map(|(n, _)| n);
+        let mut blocked = desc(AMD, 1);
+        for (c, unit) in blocked.Description.iter_mut().zip("RX 6800 XT".encode_utf16()) {
+            *c = unit;
+        }
+        assert!(pinned_amd(vec![(1, blocked), (3, desc(AMD, 3))], "fffffffe00000001").is_none());
         assert_eq!(pick("fffffffe00000003"), Some(3));
         assert_eq!(pick("fffffffe00000001"), Some(1));
         for id in ["fffffffe00000002", "fffffffe00000004", "0000000000000003", "3", ""] {

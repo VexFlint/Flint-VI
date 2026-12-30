@@ -11,9 +11,11 @@
 //! Lengths are in design units: pixels of a 1280 x 720 picture.
 
 pub mod canvas;
+pub mod generation;
 pub mod geometry;
 pub mod notice;
 pub mod pad;
+pub mod pathtracing;
 pub mod perf;
 pub mod settings;
 pub mod text;
@@ -23,6 +25,7 @@ pub mod widgets;
 pub use canvas::{Canvas, Picture};
 pub use geometry::{Point, Rect, Size};
 pub use notice::Notice;
+pub use pathtracing::PathTracingView;
 pub use perf::PerfView;
 pub use settings::SettingsView;
 pub use theme::{Rgb, Theme};

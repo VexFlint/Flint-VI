@@ -25,11 +25,42 @@ struct Twin {
 }
 
 /// A list of copies on its way, with what it reads and writes.
-struct Sent {
+struct Sent<C, R> {
     value: u64,
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
-    _of: Vec<ID3D12Resource>,
+    commands: C,
+    of: Vec<R>,
+}
+
+struct Batches<C, R> {
+    sent: VecDeque<Sent<C, R>>,
+    /// The completed prefix keeps its commands for reuse, but no longer owns any buffers.
+    ready: usize,
+}
+
+fn completed(value: u64) -> Result<u64, String> {
+    // Device removal is not evidence that any copy completed.
+    if value == u64::MAX {
+        return Err("device removed while copying mirrored uploads".into());
+    }
+    Ok(value)
+}
+
+impl<C, R> Batches<C, R> {
+    fn visit(&mut self, done: u64, fresh: bool) -> Result<Option<C>, String> {
+        let done = completed(done)?;
+        while let Some(batch) = self.sent.get_mut(self.ready) {
+            if batch.value > done {
+                break;
+            }
+            batch.of.clear();
+            self.ready += 1;
+        }
+        if fresh && self.ready != 0 {
+            self.ready -= 1;
+            return Ok(self.sent.pop_front().map(|batch| batch.commands));
+        }
+        Ok(None)
+    }
 }
 
 pub(super) struct Twins {
@@ -41,7 +72,7 @@ pub(super) struct Twins {
     /// Bytes written since the last lists: the first one's place and the one behind the last.
     fresh: Mutex<Vec<(usize, usize)>>,
     /// (One batch after the other, and the fence's values go up.)
-    sent: Mutex<VecDeque<Sent>>,
+    batches: Mutex<Batches<(ID3D12CommandAllocator, ID3D12GraphicsCommandList), ID3D12Resource>>,
     told: AtomicU64,
     copies: AtomicU64,
     bytes: AtomicU64,
@@ -70,6 +101,23 @@ fn joined(mut all: Vec<(usize, usize)>) -> Vec<(usize, usize)> {
     whole
 }
 
+/// A pending write may span adjacent heaps. Keep the bytes on either side of the retired heap.
+fn discard(fresh: &mut Vec<(usize, usize)>, cpu: usize, end: usize) {
+    for i in (0..fresh.len()).rev() {
+        let (from, to) = fresh[i];
+        if to <= cpu || end <= from {
+            continue;
+        }
+        fresh.swap_remove(i);
+        if from < cpu {
+            fresh.push((from, cpu));
+        }
+        if end < to {
+            fresh.push((end, to));
+        }
+    }
+}
+
 impl Twins {
     pub(super) fn new(device: &ID3D12Device) -> Result<Twins, String> {
         // SAFETY: plain creations.
@@ -85,7 +133,7 @@ impl Twins {
             fence,
             all: Mutex::default(),
             fresh: Mutex::default(),
-            sent: Mutex::default(),
+            batches: Mutex::new(Batches { sent: VecDeque::new(), ready: 0 }),
             told: none(),
             copies: none(),
             bytes: none(),
@@ -95,12 +143,23 @@ impl Twins {
 
     /// `cpu` is where the processor finds the byte `skip` of `own`, for as long as the twin is known here.
     pub(super) fn add(&self, cpu: usize, card: ID3D12Resource, own: ID3D12Resource, skip: usize, len: usize) {
-        lock(&self.all).insert(cpu, Twin { card, own, skip, len });
+        self.replace(cpu, Some(Twin { card, own, skip, len }));
     }
 
     /// The heap goes. (What is still copied for it keeps its memory until that is done.)
     pub(super) fn gone(&self, cpu: usize) {
-        lock(&self.all).remove(&cpu);
+        self.replace(cpu, None);
+    }
+
+    fn replace(&self, cpu: usize, twin: Option<Twin>) {
+        let mut all = lock(&self.all);
+        let old = match twin {
+            Some(twin) => all.insert(cpu, twin),
+            None => all.remove(&cpu),
+        };
+        let Some(old) = old else { return };
+        // Address reuse must not transfer the old heap's unsent writes to the new one.
+        discard(&mut lock(&self.fresh), cpu, cpu + old.len);
     }
 
     /// The processor wrote some bytes of a twin, all in one.
@@ -115,19 +174,19 @@ impl Twins {
         }
     }
 
-    /// Sends the copies of all that was written so far.
-    fn tell(&self) -> Result<(), String> {
-        let mut sent = lock(&self.sent);
-        let fresh = std::mem::take(&mut *lock(&self.fresh));
-        if fresh.is_empty() {
-            return Ok(());
-        }
+    /// Sends the copies of all that was written so far and returns the observed fence value.
+    fn tell(&self) -> Result<u64, String> {
+        let mut batches = lock(&self.batches);
+        let fresh = !lock(&self.fresh).is_empty();
         let done = self.done();
-        let old = sent.front().is_some_and(|s| s.value <= done).then(|| sent.pop_front()).flatten();
+        let old = batches.visit(done, fresh)?;
+        if !fresh {
+            return Ok(done);
+        }
         // SAFETY: plain creations; an old list and its allocator are begun anew only when the card is through with them.
         let (allocator, list) = unsafe {
             match old {
-                Some(Sent { allocator, list, .. }) => {
+                Some((allocator, list)) => {
                     allocator.Reset().map_err(err("the copies' memory"))?;
                     list.Reset(&allocator, None).map_err(err("the copies' list"))?;
                     (allocator, list)
@@ -143,7 +202,9 @@ impl Twins {
         };
         let (mut of, mut bytes, mut copies) = (Vec::<ID3D12Resource>::new(), 0, 0);
         {
+            // Take the writes and find their buffers under the same lock as replacement.
             let all = lock(&self.all);
+            let fresh = std::mem::take(&mut *lock(&self.fresh));
             for (mut from, to) in joined(fresh) {
                 // (Two twins may lie side by side for the processor.)
                 while from < to {
@@ -156,7 +217,10 @@ impl Twins {
                     let (at, n) = (from - base, to.min(base + twin.len) - from);
                     // SAFETY: inside both buffers, which `of` keeps until the card is through.
                     unsafe { list.CopyBufferRegion(&twin.card, at as u64, &twin.own, (twin.skip + at) as u64, n as u64) };
-                    if of.last().is_none_or(|last| last.as_raw() != twin.own.as_raw()) {
+                    // Adjacent destinations can share one upload buffer.
+                    if !matches!(of.as_slice(), [.., card, own]
+                        if card.as_raw() == twin.card.as_raw() && own.as_raw() == twin.own.as_raw())
+                    {
                         of.extend([twin.card.clone(), twin.own.clone()]);
                     }
                     (bytes, copies, from) = (bytes + n as u64, copies + 1, from + n);
@@ -170,13 +234,12 @@ impl Twins {
             self.queue.ExecuteCommandLists(&[Some(list.cast().map_err(err("the copies' list"))?)]);
             self.queue.Signal(&self.fence, value).map_err(err("the copies' signal"))?;
         }
-        sent.push_back(Sent { value, allocator, list, _of: of });
-        // (What the card is through with keeps no heap alive, but for its memory for lists.)
-        sent.iter_mut().take_while(|s| s.value <= done).for_each(|s| s._of.clear());
+        batches.sent.push_back(Sent { value, commands: (allocator, list), of });
         self.told.store(value, Release);
         self.copies.fetch_add(copies, Relaxed);
         self.bytes.fetch_add(bytes, Relaxed);
-        Ok(())
+        drop(batches);
+        completed(self.done())
     }
 
     fn done(&self) -> u64 {
@@ -186,9 +249,9 @@ impl Twins {
 
     /// Lists sent to `queue` from now on find everything that was written before.
     pub(super) fn before(&self, queue: &ID3D12CommandQueue) -> Result<(), String> {
-        self.tell()?;
+        let done = self.tell()?;
         let n = self.told.load(Acquire);
-        if self.done() >= n {
+        if done >= n {
             return Ok(());
         }
         self.waits.fetch_add(1, Relaxed);
@@ -203,6 +266,11 @@ impl Twins {
             // SAFETY: our fence; without an event the call returns when it has come so far.
             let _ = unsafe { self.fence.SetEventOnCompletion(n, Default::default()) };
         }
+    }
+
+    /// VODKA Continued, 2026-12-28. Count coalesced copies actually sent to the queue.
+    pub(super) fn copied_bytes(&self) -> u64 {
+        self.bytes.load(Relaxed)
     }
 
     pub(super) fn line(&self) -> String {
@@ -227,10 +295,186 @@ impl Drop for Twins {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::render::testgpu::{Gpu, committed};
+    use std::rc::Rc;
+    use windows::Win32::Graphics::Dxgi::{
+        CreateDXGIFactory2, DXGI_ADAPTER_FLAG_SOFTWARE, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4,
+    };
 
     #[test]
     fn only_what_was_written_is_copied_and_neighbours_go_together() {
         assert_eq!(joined(vec![(40, 50), (10, 20), (20, 30), (12, 15), (31, 35), (45, 60)]), [(10, 30), (31, 35), (40, 60)]);
         assert!(joined(Vec::new()).is_empty());
+    }
+
+    #[test]
+    fn idle_visits_keep_both_destinations_and_the_shared_upload_until_completion() {
+        let (left, right, upload) = (Rc::new(()), Rc::new(()), Rc::new(()));
+        let owners = [&left, &right, &upload].map(Rc::downgrade);
+        let batch = Sent { value: 7, commands: 1, of: vec![left, upload.clone(), right, upload] };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        for done in [0, 6, 6] {
+            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [1, 1, 2]);
+        }
+        for done in [7, 7, 8] {
+            assert_eq!(batches.visit(done, false).unwrap(), None);
+            assert_eq!(owners.each_ref().map(|owner| owner.strong_count()), [0, 0, 0]);
+        }
+        assert_eq!(batches.visit(8, true).unwrap(), Some(1));
+        assert_eq!(batches.visit(8, true).unwrap(), None);
+    }
+
+    #[test]
+    fn intervening_batch_keeps_its_own_references_after_prefix_retirement() {
+        let shared = Rc::new(());
+        let first = Sent { value: 1, commands: 10, of: vec![shared.clone()] };
+        let mut batches = Batches { sent: VecDeque::from([first]), ready: 0 };
+        assert_eq!(batches.visit(0, true).unwrap(), None);
+        batches.sent.push_back(Sent { value: 2, commands: 20, of: vec![shared.clone()] });
+        assert_eq!(batches.visit(1, false).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 2);
+        assert_eq!(batches.visit(1, true).unwrap(), Some(10));
+        batches.sent.push_back(Sent { value: 3, commands: 10, of: vec![shared.clone()] });
+        assert_eq!(batches.visit(1, true).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 3);
+        assert_eq!(batches.visit(3, false).unwrap(), None);
+        assert_eq!(Rc::strong_count(&shared), 1);
+        assert_eq!(batches.visit(3, true).unwrap(), Some(20));
+        assert_eq!(batches.visit(3, true).unwrap(), Some(10));
+    }
+
+    #[test]
+    fn device_removal_neither_retires_buffers_nor_reuses_commands() {
+        let batch = Sent { value: 1, commands: 10, of: vec![42] };
+        let mut batches = Batches { sent: VecDeque::from([batch]), ready: 0 };
+        for fresh in [false, true] {
+            assert!(batches.visit(u64::MAX, fresh).is_err());
+            assert_eq!(batches.sent[0].of, [42]);
+            assert_eq!(batches.ready, 0);
+        }
+    }
+
+    #[test]
+    fn pending_writes_exclude_only_the_retired_bytes() {
+        for left in 0..8 {
+            for right in left + 1..=8 {
+                let mut pending = vec![(0, 3), (2, 5), (6, 8), (1, 2)];
+                discard(&mut pending, left, right);
+                let bytes: Vec<_> = joined(pending).into_iter().flat_map(|(a, b)| a..b).collect();
+                let expected: Vec<_> = (0..8).filter(|&i| i != 5 && !(left..right).contains(&i)).collect();
+                assert_eq!(bytes, expected, "retiring {left}..{right}");
+            }
+        }
+    }
+
+    fn hardware() -> Gpu {
+        let gpu = Gpu::get().expect("a D3D12 device");
+        // SAFETY: query the adapter that owns this device.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory2(DXGI_CREATE_FACTORY_FLAGS(0)).expect("DXGI");
+            let adapter: IDXGIAdapter1 = factory.EnumAdapterByLuid(gpu.device.GetAdapterLuid()).expect("the adapter");
+            let desc = adapter.GetDesc1().expect("the adapter description");
+            assert_eq!(desc.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32, 0, "a hardware adapter is required");
+        }
+        gpu
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn retiring_a_twin_preserves_pending_writes_on_both_sides() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 48, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: the upload buffer stays mapped for the lifetime of the twins.
+        unsafe { own.Map(0, None, Some(&mut p)).unwrap() };
+        let at = p as usize;
+        for offset in [0, 16, 32] {
+            let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+            twins.add(at + offset, card, own.clone(), offset, 16);
+        }
+        // One continuous pending range and several overlapping writes to the middle heap.
+        for (offset, len) in [(8, 8), (16, 16), (32, 8), (12, 4), (16, 4), (24, 8), (32, 4), (20, 4)] {
+            twins.written(at + offset, len);
+        }
+        twins.gone(at + 16);
+        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 8, at + 16), (at + 32, at + 40)]);
+        let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        twins.add(at, card, own, 0, 16);
+        assert_eq!(joined(lock(&twins.fresh).clone()), [(at + 32, at + 40)]);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn submitted_copies_keep_both_destinations_after_retirement() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 32, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: both halves stay mapped until the copies finish.
+        unsafe {
+            own.Map(0, None, Some(&mut p)).unwrap();
+            p.cast::<u8>().write_bytes(0x53, 32);
+        }
+        let at = p as usize;
+        let cards = [0, 16].map(|offset| {
+            let card = committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+            twins.add(at + offset, card.clone(), own.clone(), offset, 16);
+            twins.written(at + offset, 16);
+            card
+        });
+        twins.before(&gpu.queue).unwrap();
+        twins.gone(at);
+        twins.gone(at + 16);
+        // Keep independent references through completion even on a failing build.
+        // Completion alone does not reclaim the references until the next visit.
+        twins.settle();
+        {
+            let batches = lock(&twins.batches);
+            let held = &batches.sent.back().unwrap().of;
+            for card in &cards {
+                assert!(held.iter().any(|r| r.as_raw() == card.as_raw()), "missing copy destination");
+            }
+        }
+        twins.before(&gpu.queue).unwrap();
+        assert!(lock(&twins.batches).sent.back().unwrap().of.is_empty());
+        assert_eq!(twins.told.load(Relaxed), 1);
+    }
+
+    #[test]
+    #[ignore = "requires D3D12 hardware"]
+    fn a_reused_address_does_not_upload_the_previous_twins_writes() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let gpu = hardware();
+        let twins = Twins::new(&gpu.device).unwrap();
+        let own = committed(&gpu.device, D3D12_HEAP_TYPE_UPLOAD, 32, D3D12_RESOURCE_FLAG_NONE);
+        let mut p = std::ptr::null_mut();
+        // SAFETY: all 32 bytes belong to the upload buffer and stay mapped through the copy.
+        unsafe {
+            own.Map(0, None, Some(&mut p)).unwrap();
+            p.cast::<u8>().write_bytes(0xA5, 32);
+        }
+        let at = p as usize;
+        let buffer = || committed(&gpu.device, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let (control, replacement) = (buffer(), buffer());
+        gpu.write_buffer(&replacement, 0, &[0x37; 16]);
+        twins.add(at, control.clone(), own.clone(), 0, 16);
+        twins.add(at + 16, buffer(), own.clone(), 16, 16);
+        twins.written(at, 16);
+        twins.written(at + 16, 16);
+        twins.gone(at + 16);
+        twins.add(at + 16, replacement.clone(), own, 16, 16);
+        // The new heap has its own data on the card. Only four bytes came from the processor.
+        twins.written(at + 20, 4);
+        twins.before(&gpu.queue).unwrap();
+        assert_eq!(gpu.read_buffer(&control, 0, 16), [0xA5; 16]);
+        let mut expected = [0x37; 16];
+        expected[4..8].fill(0xA5);
+        assert_eq!(gpu.read_buffer(&replacement, 0, 16), expected);
+        assert_eq!(twins.bytes.load(Relaxed), 20);
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 }

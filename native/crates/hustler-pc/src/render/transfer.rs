@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 //! Clears, copies and queries, as the engine's functions for them do them (`docs/PC_RENDER.md`, "Copies").
 //!
@@ -14,7 +15,7 @@ use super::super::files::FileTexture;
 use super::super::files;
 use super::super::layouts::{Layout, Range};
 use super::super::resources::{self, What};
-use super::super::textures::{Rows, Shape, Tex};
+use super::super::textures::{InPlace, Rows, Shape, Tex};
 use super::*;
 
 /// Memory the processor puts the bytes of its own copies into: pieces that go round.
@@ -35,11 +36,20 @@ pub(crate) struct Uploads {
     device: ID3D12Device,
     chunks: Mutex<Chunks>,
     frame: AtomicU64,
+    // VODKA Continued, 2026-12-28. Count the payload copied out of the
+    // game's memory. Pitch padding and unrelated GPU blits are excluded.
+    copied: AtomicU64,
+}
+
+impl Renderer {
+    pub(crate) fn staged_bytes(&self) -> u64 {
+        self.uploads.copied.load(Relaxed)
+    }
 }
 
 impl Uploads {
     pub(super) fn new(device: &ID3D12Device) -> Uploads {
-        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0) }
+        Uploads { device: device.clone(), chunks: Mutex::default(), frame: AtomicU64::new(0), copied: AtomicU64::new(0) }
     }
 
     /// Room for bytes of one list: the buffer and the place in it.
@@ -353,17 +363,25 @@ impl Recorder {
         Ok(())
     }
 
-    /// Rows of a texture of ours into the title's memory at `address`: the card's copy, once the memory is shown to it.
-    /// (`shown`: whether it is.)
-    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, shown: Result<bool, String>) -> Result<(), String> {
+    /// Copy to the title's memory. Only an in-place texture owns its destination across lists.
+    fn rows_to(&self, list: &ID3D12GraphicsCommandList7, t: &Tex, part: u32, rows: Rows, owner: Option<&InPlace>) -> Result<(), String> {
         let (r, Rows { address, bytes, footprint }) = (self.shared(), rows);
-        match shown {
-            Ok(true) => {}
-            Ok(false) => return Err("rows for the processor lie where the card has memory of its own".into()),
-            Err(why) => return Err(format!("rows for the processor: {why}")),
-        }
-        let (buffer, at) = r.space.place(address).ok_or("rows for the processor outside the space")?;
-        if at % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 || r.space.room(address) < bytes {
+        let shown = match owner {
+            Some(p) => p.show(&r.space),
+            None => r.space.show(address, bytes, Wants::Always("rows for the processor")),
+        };
+        let (buffer, at) = if shown.map_err(|why| format!("rows for the processor: {why}"))? {
+            r.space.place(address).filter(|_| r.space.room(address) >= bytes).ok_or("rows for the processor outside the space")?
+        } else {
+            let conflict = "rows for the processor lie where the card has memory of its own";
+            let p = owner.ok_or(conflict)?;
+            let target = r.space.retiring_rows(address, bytes).ok_or(conflict)?;
+            if p.given_up() {
+                return Ok(());
+            }
+            target
+        };
+        if at % u64::from(D3D12_TEXTURE_DATA_PLACEMENT_ALIGNMENT) != 0 {
             return Err(format!("rows for the processor at a place no copy goes to: {:#x}", at % 4096));
         }
         let to = Spot { resource: buffer.clone(), rows: Some(D3D12_PLACED_SUBRESOURCE_FOOTPRINT { Offset: at, Footprint: footprint }), part: 0 };
@@ -406,7 +424,7 @@ impl Recorder {
     pub(super) fn put_in_place(&self, list: &ID3D12GraphicsCommandList7, t: &Tex) {
         // (One given up since it was written: nobody reads it there.)
         let Some(p) = t.in_place.as_ref().filter(|p| !p.given_up()) else { return };
-        if let Err(why) = self.rows_to(list, t, 0, p.rows, p.show(&self.r.space)) {
+        if let Err(why) = self.rows_to(list, t, 0, p.rows, Some(p)) {
             self.r.why_of(why.split(':').next().unwrap_or(&why), || format!("{why}: {:?} at {:#x}", t.title, p.rows.address));
         }
     }
@@ -439,8 +457,7 @@ impl Recorder {
         let list = self.visit(&sides);
         let bytes = u64::from(pitch) * u64::from(rows);
         // (Whose memory that is, or until when, nobody says.)
-        let shown = self.shared().space.show(to, bytes, Wants::Always("rows for the processor"));
-        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, shown);
+        let done = self.rows_to(&list, t, level + slice * mips, Rows { address: to, bytes, footprint: at.Footprint }, None);
         self.leave(&sides);
         self.worked = true;
         done
@@ -507,6 +524,7 @@ impl Recorder {
             let r = self.shared();
             let (m, mut at) = r.uploads.take(len, 16)?;
             std::ptr::copy_nonoverlapping(get::<*const u8>(from + end::OBJECT), (m.cpu + at as usize) as *mut u8, len as usize);
+            r.uploads.copied.fetch_add(len, Relaxed);
             self.reach("an update", address, len);
             let list = self.list();
             self.tracker.emit(&list);
@@ -544,6 +562,7 @@ impl Recorder {
             for i in 0..u64::from(rows) * u64::from(layers) {
                 std::ptr::copy_nonoverlapping((source + (i * row) as usize) as *const u8, (m.cpu + (at + i * pitch) as usize) as *mut u8, row as usize);
             }
+            r.uploads.copied.fetch_add(row * u64::from(rows) * u64::from(layers), Relaxed);
             let rows = D3D12_PLACED_SUBRESOURCE_FOOTPRINT {
                 Offset: at,
                 Footprint: D3D12_SUBRESOURCE_FOOTPRINT {

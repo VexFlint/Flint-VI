@@ -54,7 +54,7 @@ echo Done. Start "2 Play.cmd" now.
 goto end
 :failed
 echo.
-echo It did not work. Please send a picture of this window.
+echo Preparation failed. Remove paths and personal details before sharing the error text.
 goto end
 :stop
 echo Nothing was done.

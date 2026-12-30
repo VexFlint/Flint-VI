@@ -8,7 +8,7 @@ use std::{
 #[cfg(any(test, windows))]
 use crate::config;
 use crate::{Reply, reply};
-use quick_xml::{Reader, events::Event};
+use quick_xml::{Reader, XmlVersion, events::Event};
 
 #[path = "../../../crates/larp-game/src/manifest.rs"]
 mod manifest;
@@ -75,7 +75,7 @@ fn manifest_version(path: &Path) -> Option<String> {
         match reader.read_event_into(&mut buffer).ok()? {
             Event::Start(tag) | Event::Empty(tag) if tag.name().as_ref() == "Identity" => {
                 let attr = tag.try_get_attribute("Version").ok()??;
-                let version = attr.value.as_ref();
+                let version = attr.normalized_value(XmlVersion::Explicit1_0).ok()?;
                 let mut parts = version.split('.');
                 for _ in 0..4 {
                     let part = parts.next()?;
@@ -83,7 +83,7 @@ fn manifest_version(path: &Path) -> Option<String> {
                         return None;
                     }
                 }
-                return parts.next().is_none().then(|| version.to_owned());
+                return parts.next().is_none().then(|| version.into_owned());
             }
             Event::Eof => return None,
             _ => buffer.clear(),
@@ -111,6 +111,30 @@ mod tests {
                 fs::remove_file(primary).unwrap();
             }
             fs::remove_file(fallback).unwrap();
+        }
+    }
+
+    #[test]
+    fn manifest_version_validates_decoded_components() {
+        let temp = tempfile::tempdir().unwrap();
+        let manifest = temp.path().join("MicrosoftGame.Config");
+        for (raw, expected) in [
+            ("1.0.2.1", Some("1.0.2.1")),
+            ("1.0.2.&#49;", Some("1.0.2.1")),
+            ("1.0.2.&#x31;", Some("1.0.2.1")),
+            ("1.0.&#x32;&#46;1", Some("1.0.2.1")),
+            ("1.0.2.&#49", None),
+            ("1.0.2.&#xZZ;", None),
+            ("1.0.2.&unknown;", None),
+            ("1.0.2.&#xFF11;", None),
+            ("1.0.2.65535", Some("1.0.2.65535")),
+            ("1.0.2.6553&#54;", None),
+            ("1.0.2", None),
+            ("1.0.2.1.0", None),
+            ("1.0..1", None),
+        ] {
+            fs::write(&manifest, format!(r#"<Game><Identity Version="{raw}"/></Game>"#)).unwrap();
+            assert_eq!(manifest_version(temp.path()).as_deref(), expected, "{raw}");
         }
     }
 
@@ -165,7 +189,7 @@ mod tests {
         assert_eq!(inspect(dir).unwrap(), None);
         fs::write(
             &manifest,
-            r#"<Game><!-- <Identity Version="1.2.3.4"/> --><Identity Version="2.3.4.5"/></Game>"#,
+            r#"<Game><!-- <Identity Version="1.2.3.4"/> --><Identity Version="2.3.4.&#53;"/></Game>"#,
         )
         .unwrap();
         assert_eq!(inspect(dir).unwrap().as_deref(), Some("2.3.4.5"));

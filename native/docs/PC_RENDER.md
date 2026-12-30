@@ -444,6 +444,17 @@ stuttered for half a minute. So, as other games of the PC do it, everything is c
   Six cannot be made: a pixel program without a plain form. Where the blobs are there and only Windows' half is missing (the program lies somewhere else
   now, or the folder was emptied), 111,426 took 2.9 minutes and 1.0 GB in Windows' folder.
 
+  **What no list has is foretold** (`kin.rs`). In a session of 16 minutes (12-27) the engine made 24 that no list had, and 17 of them held a draw up for 0.05 to
+  0.7 s, six in one frame: 2.7 s. All 24 were other forms of pipelines the lists do have: a material of the world drawn into its first target alone with
+  16 bits of depth (20), and one mixed by alpha mixed by a second output instead (4). So these forms of every such material are compiled before play, too: 4,845 for that list
+  (and the second kind with the quad mask besides). Of 231 this PC had met during play in all sessions so far, 117 were such forms. The first start with this
+  finds them missing and takes some minutes, once. `LARP_PC_PIPELINES_KIN=0` leaves them out.
+
+  **What is created during play is made at once** (`soon.rs`). The engine leaves draws out until its own thread has created the object, and that call takes no
+  time here; then the draws came, and each stood still for its own pipeline, one behind the other. Now a pipeline created while the engine does not load (64 in a second at
+  the most) goes to the threads that make them when it is created: before what is made ahead, up to six at a time, below the game's threads until a draw waits for it.
+  So several take as long as the longest. The log says for each that still held a draw up how long before the draw it was created. `LARP_PC_PIPELINES_SOON=0`: as before.
+
   Making only what is likely to be drawn with is no way out: of 368 pipelines that a drive through the city met for the first time, 120 stood among the
   first 16,000 of that order and 139 among the first 64,000.
 
@@ -568,7 +579,26 @@ What this brought: the frames of a still camera follow each other within 0.1 ms 
 `present.rs` knows when a frame ends, `screen.rs` shows it. When the engine calls its queue's present, on the thread that feeds the queues, one small list
 draws a triangle into the next buffer of the window: the engine's picture, its interface over it, the panels, and for a test scene a copy to read back.
 Then the window's present (`screen.rs`; the window itself is `system/window.rs`). The picture's
-buffers are ours, three of them. HDR is the player's setting and changes the buffers' format and the last step of the shader (`shaders/screen.hlsl`).
+buffers are ours, three of them. With `hdr = on` and Windows HDR active on the window's display, a ten-bit picture or PQ plane uses HDR10.
+The last draw brings the interface and panels to `hdr_paper_white` (150 nits by default). Both options respond to F10. The title may need
+a restart to begin sending PQ pictures. The environment can fix either option with `LARP_HDR` or `LARP_HDR_PAPER_WHITE` (80 to 500 nits).
+`LARP_HDR_MAX_NITS` overrides the display peak (200 to 10000 nits). On an SDR display or after a refusal, the shader converts remaining PQ pictures to SDR.
+
+With HDR requested, F10 shows the title's peak brightness (400 to 4000 nits), black level and picture brightness (both 0 to 100)
+alongside HUD brightness. Native reads `hdr_peak_brightness`, `hdr_black_level` and `hdr_brightness` from `[picture]`.
+These three controls update the title's settings immediately. In **Play native**, **Default** restores the active desktop
+profile's saved value for that field. Without a profile value, it restores the title's original value. For example,
+if desktop picture brightness is 75 and the title starts at 50, resetting the Native choice returns it to 75.
+While the window is sending SDR, the calibration rows report that HDR10 is inactive. On active HDR10 output,
+the peak brightness row shows the display peak used by the game. Switching HDR off reveals Gamma and preserves the saved values.
+
+Native follows Normal’s startup workaround for an intermittently dim HDR picture. After two continuous seconds
+of world rendering on active HDR10 output, it requests a one-frame black level change and restores the previous
+value through the title’s settings manager. This leaves `settings.ini` untouched. A player change takes priority.
+For a comparison run, choose **Renderer → Native** in the desktop launcher, add `LARP_HDR_REFRESH=0` under
+**Environment variables**, save the profile and use **Play**. Remove the override after testing. The separate
+**Play native (Series X)** action and standalone helper strip this variable.
+
 A present that fails costs its picture only: a list it left open is closed and used again, and buffers that could not be had in another size are asked for
 again with the next one.
 
@@ -648,10 +678,14 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `LARP_PC_RENDER_COMPILE=<threads>` | compiles every pipeline that is not kept yet, and ends; the title does not run |
 | `LARP_PC_RENDER_PREPARE=0` | the start does not look whether pipelines are missing, and compiles none before play |
 | `LARP_PC_RENDER_KEEP=0` | compiled pipelines are neither kept nor used from disk |
+| `LARP_PC_PIPELINES_KIN=0` | the forms the engine is known to make only during play are not compiled before it (`kin.rs`) |
+| `LARP_PC_PIPELINES_SOON=0` | a pipeline the engine creates during play is made when a draw wants it, not when it is created (`soon.rs`) |
+| `LARP_PC_PIPELINES_IN_CALL=1` | to try: the engine's call that creates one during play lasts until it is compiled, so the engine leaves its draws out meanwhile and nothing stands still. What it draws once and keeps might be missing |
 | `LARP_PC_RENDER_PIPELINES=<n>` | so many pipeline states stay at the most, whatever memory the PC has (few of them: a test of taking away and making again) |
 | `LARP_PC_RENDER_LEARN=0` | tells the driver every second that what it learnt about the programs is of no use any more, so that it compiles none again beside the game (`driver.rs`) |
-| `LARP_PC_SCALE=<0.2 to 1>` | how much of the output's width and height the title draws itself under its own upscaler (`scale.rs`). Its own is two thirds: 1706x960 for 2560x1440. 1 draws every pixel |
+| `LARP_PC_SCALE=<0.2 to 1>` | Fixes the game's TAAU scale for the session. Without it, F10 Render scale sets the ratio at picture reset unless ultrawide settings disable upscaling. Default 2/3 gives 1706×960 for 2560×1440. A scale of 1 draws every pixel. |
 | `LARP_VSYNC=<0 to 4>` | every present waits for so many refreshes of the screen (1: V-Sync; 0: none). `live_vsync` in the menu and in `settings.ini` says the same while the game runs, unless the switch is set |
+| `LARP_PC_RENDER_WINDOW_WAIT=0` | the lit windows of far buildings do not wait for the dispatch that chose them where the engine does not say so (they may flash) |
 | `LARP_NO_TEARING=1` | presents are left to the desktop, which shows them with the refresh |
 | `LARP_PERF_OVERLAY=simple`, `=full` | the figures (F9) are there from the start |
 | `LARP_ANISO=<0 to 16>`, `LARP_ANISO_ALL=1` | samples for surfaces seen at a slant (16); also for samplers that only mix two levels |
@@ -686,10 +720,117 @@ may make the same one at once; the first in stays), and each of the engine's sha
 | `driver_profile.rs` | NVIDIA's profile for the program: room for all of its shaders; how busy the card is |
 | `src/panels/` | what of ours lies over a picture |
 
+## Super resolution
+
+The Picture menu (F10) and `settings.ini` share `upscaler` and `upscaler_mode`. The default `auto` tries DLSS, FSR and XeSS in that order.
+An unavailable explicit choice falls back to the game's own upscaler, as do `off`, `taa` and `native`. In `upscaler_mode`, `native` instead
+requests full resolution. DLSS uses the exact output rectangle for DLAA. Other providers use the renderer's grid.
+Changing backend or size resets temporal history.
+
+As in Normal (larp-more-better b72e757d06 via skuzadev 8c0a147c), an explicit `taa = 0` stays saved.
+DLSS, FSR and XeSS need jitter, so Native temporarily uses the title's original positive TAA level or 1.
+Switching back to the game's upscaler restores 0 after the size reset, including fallback when a provider fails.
+A direct `larp.exe` run or a hosted launch (`--hosted`) can receive `LARP_ALLOW_TAA_OFF=1` to allow 0
+even with an external upscaler. This can affect temporal image quality. The standalone helper and the separate
+**Play native** button clear this variable before starting the renderer, so jitter protection stays on there.
+
+Reset **Upscaling mode** in F10 under **Graphics > Image quality** or set `upscaler_mode = auto` in `settings.ini`.
+Native then follows an explicit desktop profile choice, if present. Otherwise it uses Performance (half size per axis)
+on Series X and Quality (two thirds) on Series S, matching skuzadev's change in 8792e784.
+A valid `LARP_PC_DLSS_SCALE` from 0.33 to 1 replaces the console default. `LARP_UPSCALER_SCALE` overrides saved choices.
+
+For a Series S launch, **Native** in **Upscaling mode** requires DLSS with a verified render pool and back-buffer budget
+at 1280×720, 1280×800, 1664×936, 1680×1050, 1920×1080, 1920×1200 or 2560×1440. These follow skuzadev's limits in bc10254c.
+F10 hides that step when unavailable. If the engine reports a different size, a saved Native choice uses Quality
+until the approved size returns. On Series S, custom scales
+from 0.98 up to but excluding 1 also use Quality. Series X retains all modes.
+
+Use `shadermaker fetch <sdk folder> amd intel` for the pinned FidelityFX 2.4.0 and XeSS 3.0.2 files. Either package can be fetched alone.
+The native launcher stages installed packages automatically. A standalone renderer looks for the libraries in `fsr` and `xess` beside the executable,
+then beside the executable itself. `LARP_FSR_PATH` and `LARP_XESS_PATH` override the respective directories. The FidelityFX loader selects the
+supported FSR provider. XeSS checks support on the selected device. These SDKs record their own pipelines and do not change the render pack format.
+
+To test with installed SDKs, point the two path variables at their directories and run `cargo test -p hustler-pc gpu_readback -- --nocapture`
+from the native workspace. Missing SDKs skip their checks. Set `HUSTLER_D3D_DEBUG=1` with Windows Graphics Tools installed to require the debug queue.
+
+## Frame generation
+
+`frame_generation` in F10 or `settings.ini` asks for `off` (the default), `2x`, `3x`, `4x`, `5x` or `6x`. The default `frame_generator` tries
+`dlss` with active DLSS and Streamline, then `fsr`, then `xess`. `LARP_FRAME_GENERATION` and `LARP_FRAME_GENERATOR` override the file.
+FSR and XeSS can use any of the three upscalers. Without upscaler inputs the window shows only the real picture.
+LARP_FRAME_GENERATION accepts 2 through 6 as multipliers, just like 2x through 6x. Use 0 or off to disable generation. The older 1 alias still means 2x.
+
+For direct runtime launches and manual `--hosted` launches, `LARP_XESS_FG` accepts 2, 3 or 4 with an optional x.
+This requests XeSS for the entire run, even if the saved multiplier is Off. The two F10 rows still edit the
+profile. Remove the override and restart to use those edits. A blank value follows the profile. Any other
+nonblank value, including 0 or off, disables XeSS generation only. An explicit XeSS choice never falls
+back to another generator. The Windows desktop launcher clears this managed variable and Native reads
+the profile directly. Standalone helper launches isolate the environment.
+
+DLSS 5x and 6x need [a compatible RTX 50 driver and runtime](https://www.nvidia.com/en-us/geforce/news/dlss-4-5-dynamic-multi-frame-generation-6x-mode-released/).
+Streamline reports the number of frames it can add to each rendered frame. A 6x request needs five extra frames.
+A saved choice can exceed that limit. Check the accepted setting and actual output in F10. The MFG Unlocker,
+DLSS INT8 generation and custom helpers retain their previous 4x ceiling. XeSS stays at up to 4x and FSR at 2x.
+
+In F10, highlight either the multiplier or the generator. The selected value is the request unless an
+`LARP_XESS_FG` override is shown. The status line
+shows the provider on the last completed frame, its limit, the accepted setting and how many pictures it showed.
+The numbers include the original frame. For example, FSR can accept 2x and show 1x on the first frame.
+A missing driver count appears as `--`. A failed present clears the previous sample. If a switch is refused,
+the status still names the provider that presented the frame.
+
+DLSS-G requests Off when the window is minimized or empty, when the frame token is missing
+or when the inputs do not fit their textures. It checks the back buffer against the minimum
+reported by the driver. The next usable frame resets interpolation history. A refused Off
+keeps the last accepted count and retries while the interruption lasts. After a resize,
+an empty probe preserves the last known minimum. When the driver accepts resize Off,
+Native waits for a successful plain present before asking for On again.
+
+FidelityFX selects FSR 3.1 or 4. After the first picture it makes one in between (2x). AMD's own swap chain shows both on a thread of its own, so
+the next frame does not wait for them. It gets the window when FSR frame generation is first switched on and keeps it for the run, unless XeSS is
+chosen. Where Streamline has the window, AMD's cannot be made or `LARP_FSR_SWAP_CHAIN=0` is set, the renderer shows them itself: it then waits for
+half a frame in each present, which can cost real frames. Captures are taken from the real picture.
+
+On Radeon RX 9000 with a full-screen picture the driver spaces the two pictures. They are then handed over together, so a tool that times the calls
+of `Present` sees pairs. What the screen shows is even (`GetFrameStatistics` tells).
+
+XeSS uses XeLL and its own swap chain. It limits the count to what the card offers
+(2x on NVIDIA and AMD, up to 4x on Intel Arc). F9 and the log count pictures shown separately from frames drawn.
+
+To reserve the window for XeSS at startup, choose `xess` and a multiplier of at least 2x with both
+the XeSS frame generation and XeLL libraries installed. With generation Off or either library missing, Streamline can start.
+If Streamline owns the window, save the XeSS choice and multiplier and restart. An ordinary DXGI swap chain
+can switch to or from XeSS during play. If Intel declines the window, ordinary DXGI presents it. Switching generation off and on
+works in play. Upscaling alone needs none of the frame generation libraries.
+
+## DLSS Super Resolution presets
+
+Auto uses K for DLAA, Quality and Balanced. On Ada and Blackwell it uses M for Performance
+and L for Ultra Performance. Other cards, including RTX 20 and 30, stay on K.
+An explicit J, K, L or M applies across modes. The runtime accepts these letters or numbers
+10 through 13 in `LARP_DLSS_PRESET`. Zero lets NVIDIA choose. Other values leave Auto in control.
+Only J and K can use the game's exposure texture. The feature log shows the requested hint.
+Ray Reconstruction uses its own preset.
+
+## DLSS Ray Reconstruction
+
+Enable DLSS in the native launcher (or set `LARP_PC_DLSS=1`) and select DLSS as the upscaler. When the pinned `nvngx_dlssd.dll` is present in the installation's or `sdk`'s `dlss` folder, preparation and play stage it automatically alongside `nvngx_dlss.dll` (`LARP_DLSS_PATH` also works). The native NVIDIA fetch does not
+install the optional RR model. F10 exposes Ray Reconstruction when NGX reports support and the model is present.
+Use `ray_reconstruction = on` in settings.ini or `LARP_RR=1`. The default is off. The startup hint `ray_reconstruction_preset`
+(also `rr_preset`) accepts D, E, F, `auto` or `nvidia` in the file. Auto uses D to avoid the night lighting flicker reported in #380.
+Use `nvidia` to let NVIDIA choose the model. The hosted launcher's **NVIDIA default** sends `LARP_RR_PRESET=default`,
+which has the same effect. In the file, `default` still clears the override. Restart Native to change the hint.
+If you select F on a native NVIDIA driver older than 580.00, Native uses E for that session and keeps the saved choice.
+An unknown driver version leaves the requested preset unchanged.
+
+`render/rr.rs` tracks the six color views bound with depth. Override the layout with `LARP_RR_GBUFFER`, for example
+`pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss`. Only matching live textures at render size
+are eligible for four frames after capture. The helper shader converts the material guides and cleans HDR color in the upscaler's
+list. Missing guides or an unavailable feature fall back to Super Resolution. The first evaluation after each switch resets history.
+The build embeds the helper DXIL independently of the offline render pack.
+
 ## Not done yet
 
-* Ray reconstruction, and the upscalers and frame generation of AMD and Intel.
-* HDR on a screen that has it: only the shader is tested, and the engine is told that there is none.
 
 ## The first start
 
@@ -711,9 +852,22 @@ A list of 70,000 or more counts as whole without that file. Closed in the menu, 
 
 * **What it reads.** The console's programs lie in `shaders.rpf` (packed records) and a few in the executable. It takes every one: 25,905 in build
   1.0.2.1, more than a session draws with.
-* **What it makes.** `larp-shader` translates each once, with the settings of the card in this PC, and writes the code with its binding data
+* **What it makes.** `larp-shader` translates programs with the settings of the card in this PC and writes the code with its binding data
   (`crates/larp-gpu/src/packmake.rs`). A pixel program comes in two kinds, whole and for one pixel of each four. 201 have no stage a pack has or do not translate;
   none of them was ever seen drawn with.
+* **Raw reflections.** On NVIDIA, preparation also tries to make a second version of five compute programs. Each must use the same
+  bindings as its original. During validation with NVIDIA support enabled, Native checks all five pairs and asks the driver to create
+  the five pipeline states. Prepare a new Native pack to make those programs available.
+  In F10, select DLSS, enable Ray Reconstruction and turn on Raw reflections, then restart. The setting is off by default.
+  **Advanced → Reflections** (`reflection_quality`) changes on restart. If raw tracing starts, the game uses Ultra
+  for the rest of that run, even if the original filters return. Your saved level applies on a launch without raw tracing.
+  The active desktop profile supplies the initial choice. Native's saved `raw_reflections` choice takes precedence.
+  `LARP_RR_RAW=on` or `off` overrides both. If the pack, driver, game version or reset hook fails a startup check,
+  the game keeps filtering reflections. F10 shows why.
+  While active, Ray Reconstruction cleans the full-detail reflections. The guide passes match scene depth, camera jitter
+  and the graphics queue's frame counter. Generated pictures do not advance that counter. If the passes fail, Native requests
+  a reset and waits for the game's filters to run again. DLSS and Ray Reconstruction stay on until recovery is confirmed.
+  If F10 reports that recovery failed, turn off Raw reflections and restart.
 * **Rays.** The 64 programs that trace rays walk the console's structures themselves. The walks are known by the program's hash and replaced by ray queries
   (`larp-shader`, `emit/sites`: places and hashes, none of the game's code). Their structures stand among the raw buffers of the binding data.
 * **Joined halves.** Some mesh programs hand on more values than one may here. For those a half is made for each pixel program they are drawn with. The
@@ -723,5 +877,5 @@ A list of 70,000 or more counts as whole without that file. Closed in the menu, 
   time, and one that does it twice is left out and named in `render.pack.log`.
 * **Again.** The same game, card settings and version give the same pack; `render.pack.txt` says what it was made of.
 
-`shadermaker fetch <bin> direct3d|nvidia` gets the files of Microsoft and NVIDIA from fixed addresses and takes them only if their SHA-256 is the one written in
+`shadermaker fetch <bin> direct3d|nvidia|amd|intel` gets the runtime files from fixed addresses and takes them only if their SHA-256 is the one written in
 `src/fetch.rs`.

@@ -1,8 +1,122 @@
 use serde::{Deserialize, Serialize};
 use std::path::Path;
 
+#[cfg(not(windows))]
 pub(crate) use crate::platform::detect;
 pub(crate) use detect as for_diagnostics;
+
+#[cfg(windows)]
+pub(crate) fn detect() -> Hardware {
+    let mut hw = crate::platform::detect();
+    if hw.vendor_id == Some(0x1002)
+        && let Some(version) = detect_amd_driver(hw.gpu.as_deref())
+    {
+        hw.driver = Some(version);
+    }
+    hw
+}
+
+// AMD driver selection adapted from iTwiixZ / vodka-rdna (GPL-3.0-or-later).
+#[cfg(any(windows, test))]
+type DriverVersion = ((u32, u32, u32), String);
+
+#[cfg(any(windows, test))]
+fn newest(current: Option<DriverVersion>, candidate: DriverVersion) -> DriverVersion {
+    match current {
+        Some(previous) if previous.0 >= candidate.0 => previous,
+        _ => candidate,
+    }
+}
+
+#[cfg(any(windows, test))]
+fn select_amd_driver(
+    gpu_name: Option<&str>,
+    entries: impl IntoIterator<Item = (Option<String>, String)>,
+) -> Option<String> {
+    let mut matched = None;
+    let mut best_any = None;
+    for (desc, version) in entries {
+        let mut parts = version.split('.');
+        let mut next = || parts.next()?.parse::<u32>().ok();
+        let (Some(major), Some(minor), Some(patch)) = (next(), next(), next()) else {
+            continue;
+        };
+        let candidate = ((major, minor, patch), version);
+        if gpu_name
+            .zip(desc.as_deref())
+            .is_some_and(|(gpu, name)| gpu.eq_ignore_ascii_case(name))
+        {
+            matched = Some(newest(matched, candidate));
+        } else {
+            best_any = Some(newest(best_any, candidate));
+        }
+    }
+    matched.or(best_any).map(|(_, version)| version)
+}
+
+#[cfg(windows)]
+fn detect_amd_driver(gpu_name: Option<&str>) -> Option<String> {
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_LOCAL_MACHINE, KEY_READ, RRF_RT_REG_SZ, RegCloseKey, RegEnumKeyW, RegGetValueW,
+        RegOpenKeyExW,
+    };
+    use windows::core::{PCWSTR, w};
+
+    fn value(key: HKEY, subkey: PCWSTR, name: PCWSTR) -> Option<String> {
+        let mut data = [0u16; 256];
+        let mut size = std::mem::size_of_val(&data) as u32;
+        // SAFETY: Both names are null terminated and size is the buffer capacity in bytes.
+        unsafe {
+            RegGetValueW(
+                key,
+                subkey,
+                name,
+                RRF_RT_REG_SZ,
+                None,
+                Some(data.as_mut_ptr().cast()),
+                Some(&mut size),
+            )
+        }
+        .ok()
+        .ok()?;
+        Some(
+            String::from_utf16_lossy(&data[..size as usize / 2])
+                .trim_end_matches('\0')
+                .trim()
+                .to_owned(),
+        )
+    }
+
+    let class =
+        w!(r"SYSTEM\CurrentControlSet\Control\Class\{4d36e968-e325-11ce-bfc1-08002be10318}");
+    let mut key = HKEY::default();
+    // SAFETY: The class name is static and key is closed after enumeration.
+    if unsafe { RegOpenKeyExW(HKEY_LOCAL_MACHINE, class, None, KEY_READ, &mut key) }.is_ok() {
+        let mut entries = Vec::new();
+        let mut name = [0u16; 256];
+        for index in 0.. {
+            // SAFETY: The buffer holds a full registry key name and its terminator.
+            if unsafe { RegEnumKeyW(key, index, Some(&mut name)) }.is_err() {
+                break;
+            }
+            let subkey = PCWSTR(name.as_ptr());
+            if let Some(version) = value(key, subkey, w!("RadeonSoftwareVersion")) {
+                entries.push((value(key, subkey, w!("DriverDesc")), version));
+            }
+        }
+        // SAFETY: The successful open above owns this handle.
+        let _ = unsafe { RegCloseKey(key) };
+        if let Some(version) = select_amd_driver(gpu_name, entries) {
+            return Some(version);
+        }
+    }
+    let version = value(
+        HKEY_LOCAL_MACHINE,
+        w!(r"SOFTWARE\AMD\CN"),
+        w!("RadeonSoftwareVersion"),
+    )?;
+    select_amd_driver(None, [(None, version)])
+}
 
 #[derive(Clone, Deserialize, Serialize)]
 #[serde(rename_all = "camelCase")]
@@ -242,6 +356,40 @@ fn adapter_family(adapter: &str) -> &'static str {
 mod tests {
     use super::*;
 
+    #[test]
+    fn newest_matching_amd_driver_wins_in_either_registry_order() {
+        let mut entries = [
+            (Some("RX 7900 XT".into()), "26.8.1".into()),
+            (Some("rx 7900 xt".into()), "26.11.2".into()),
+            (Some("RX 9070 XT".into()), "27.1.1".into()),
+        ];
+        for _ in 0..2 {
+            assert_eq!(
+                select_amd_driver(Some("RX 7900 XT"), entries.clone()).as_deref(),
+                Some("26.11.2")
+            );
+            entries.reverse();
+        }
+    }
+
+    #[test]
+    fn newest_fallback_amd_driver_wins_in_either_registry_order() {
+        let mut entries = [
+            (Some("RX 6800".into()), "26.11.2".into()),
+            (None, "26.11.10".into()),
+            (Some("RX 7900 XT".into()), "invalid".into()),
+        ];
+        for _ in 0..2 {
+            for gpu in [None, Some("RX 7900 XT")] {
+                assert_eq!(
+                    select_amd_driver(gpu, entries.clone()).as_deref(),
+                    Some("26.11.10")
+                );
+            }
+            entries.reverse();
+        }
+    }
+
     /// The overlay has its own copy, because the launcher does not link the
     /// runtime. A new card added to one must be added to the other.
     #[test]
@@ -252,7 +400,7 @@ mod tests {
             body.lines().take_while(|line| *line != "}").collect()
         }
         let ours = body(include_str!("hardware.rs"), "adapter_family");
-        let overlay = body(include_str!("../../../crates/larp-gpu/src/overlay/advisor.rs"), "architecture");
+        let overlay = body(include_str!("../../../crates/larp-gpu/src/overlay/adapter.rs"), "architecture");
         assert!(ours.len() > 30);
         assert_eq!(ours, overlay);
     }

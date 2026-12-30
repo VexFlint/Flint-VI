@@ -1,8 +1,11 @@
+// VODKA Continued, 2026-12-29. Adapt skuzadev's menu selection (27988e9d) and
+// keyboard map navigation with zDiazG's direction check (a2442c89, eddcb41a).
+// VODKA Continued, 2026-12-27. Port twinsticks' touchpad controls via skuzadev (9cc2bd79).
 //! The mouse on the title's menus and map, ported from Darner's
 //! `gameinput.rs` (v2026.12.04.01): the system cursor shows and points.
 //!
 //! On a menu the item under the cursor is selected (`mouselook`'s screen
-//! hook), left click is A, right click B, the wheel the d-pad's up and
+//! hook), left click confirms after selection, right click is B, the wheel the d-pad's up and
 //! down, the side buttons the shoulders. On the map the cursor is the map's
 //! own: dragging with the left (or middle) button pans it 1:1, the wheel
 //! zooms about the cursor, a left click (no drag) is A (a waypoint), right
@@ -12,7 +15,8 @@
 //! it makes (`pad`), the title's map and menu threads take the cursor, drag
 //! and zoom (`mouselook`).
 
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, AtomicU64, Ordering};
+use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU32, Ordering};
 use std::sync::{Mutex, MutexGuard};
 use std::time::{Duration, Instant};
 
@@ -43,6 +47,10 @@ const MAP_CURSOR_ACTIVATE_SQ: i32 = 4;
 const PULSE: Duration = Duration::from_millis(80);
 /// A frame longer than that shows it anyway, if the click is no older than this.
 const LATE: Duration = Duration::from_millis(500);
+/// Give the screen a frame at 30 fps to select the item before pressing A.
+const CLICK_SETTLE: Duration = Duration::from_millis(35);
+/// Menus without a screen hook still receive the click.
+const CLICK_WAIT: Duration = Duration::from_millis(150);
 /// A wheel notch on a menu: pressed this long, then let go this long.
 const WHEEL_PULSE: Duration = Duration::from_millis(70);
 const WHEEL_GAP: Duration = Duration::from_millis(40);
@@ -59,8 +67,6 @@ pub struct DragStep {
 
 static CURSOR_X: AtomicU32 = AtomicU32::new(0x3f00_0000);
 static CURSOR_Y: AtomicU32 = AtomicU32::new(0x3f00_0000);
-static HOVER_SEQ: AtomicU64 = AtomicU64::new(0);
-static HOVER_TAKEN: AtomicU64 = AtomicU64::new(0);
 static MAP_CURSOR_ACTIVE: AtomicBool = AtomicBool::new(false);
 static ZOOM_WHEEL: AtomicI32 = AtomicI32::new(0);
 static DRAG: Mutex<Option<DragStep>> = Mutex::new(None);
@@ -74,10 +80,9 @@ pub fn cursor_norm() -> [f32; 2] {
     [f32::from_bits(CURSOR_X.load(Ordering::Relaxed)), f32::from_bits(CURSOR_Y.load(Ordering::Relaxed))]
 }
 
-/// The cursor, if it moved since a menu last took it.
-pub fn take_hover_if_moved() -> Option<[f32; 2]> {
-    let seq = HOVER_SEQ.load(Ordering::Acquire);
-    (HOVER_TAKEN.swap(seq, Ordering::AcqRel) != seq).then(cursor_norm)
+/// The position to select and whether it belongs to a pending click.
+pub fn take_hover_if_moved() -> Option<([f32; 2], bool)> {
+    lock(&UI).take_hover(Instant::now())
 }
 
 /// The map's cursor follows the mouse (it moved, clicked or scrolled on the map).
@@ -99,7 +104,53 @@ pub fn take_drag() -> Option<DragStep> {
     lock(&DRAG).take()
 }
 
+/// What fingers on a PlayStation pad's touchpad ask of the map since it last
+/// took it: the pan, as a drag about the middle of the screen, and the zoom,
+/// in the wheel's units (positive: in).
+#[derive(Default)]
+struct Touch {
+    context: u32,
+    pan: [f32; 2],
+    zoom: i32,
+}
+
+static TOUCH: Mutex<Touch> = Mutex::new(Touch { context: 0, pan: [0.0; 2], zoom: 0 });
+
+/// The touchpad on the open map: `pan` of its width and height, `zoom` in the
+/// wheel's units. The map's cursor is the pad's then, in the middle.
+pub(super) fn touch_map(context: u32, pan: [f32; 2], zoom: i32, pulls: bool) {
+    if (pan == [0.0; 2] && zoom == 0) || !pan.iter().all(|v| v.is_finite()) {
+        return;
+    }
+    on_pad_activity();
+    // A drag pulls the map along; the view goes with the finger the other way.
+    let way = if pulls { 1.0 } else { -1.0 };
+    let mut touch = lock(&TOUCH);
+    if touch.context != context {
+        *touch = Touch { context, ..Default::default() };
+    }
+    touch.pan[0] += pan[0] * way;
+    touch.pan[1] += pan[1] * way;
+    touch.zoom = touch.zoom.saturating_add(zoom);
+}
+
+/// The touchpad's drag and zoom since they were last taken.
+pub fn take_touch() -> (Option<DragStep>, i32) {
+    let Touch { context, pan, zoom } = std::mem::take(&mut *lock(&TOUCH));
+    if context != crate::touchpad::context() {
+        return (None, 0);
+    }
+    let step = (pan != [0.0; 2]).then(|| DragStep {
+        prev_norm: [0.5; 2],
+        cur_norm: [0.5 + pan[0], 0.5 + pan[1]],
+        dx_px: (pan[0] * 1920.0).round() as i32,
+        dy_px: (pan[1] * 1080.0).round() as i32,
+    });
+    (step, zoom)
+}
+
 fn clear_map_inputs() {
+    *lock(&TOUCH) = Touch::default();
     ZOOM_WHEEL.store(0, Ordering::Relaxed);
     *lock(&DRAG) = None;
 }
@@ -107,6 +158,14 @@ fn clear_map_inputs() {
 /// Discard any gesture interrupted by focus loss or a panel of ours.
 pub(super) fn cancel() {
     lock(&UI).sync(UiMode::None);
+}
+
+/// Only a new direction takes the map back. A button acts at the cursor.
+pub(super) fn on_keys(pad: PadState, previous: &mut u32) {
+    let directions = pad.directions();
+    if directions & !std::mem::replace(previous, directions) != 0 {
+        on_pad_activity();
+    }
 }
 
 /// Real host gamepad input arrived: yield the map cursor back to the controller
@@ -172,9 +231,19 @@ struct Pulse {
     shown: bool,
 }
 
+#[derive(Debug)]
+struct MenuClick {
+    position: [f32; 2],
+    pressed: Instant,
+    taken: Option<Instant>,
+}
+
 #[derive(Debug, Default)]
 struct Ui {
     mode: UiMode,
+    hover: Option<[f32; 2]>,
+    clicks: VecDeque<MenuClick>,
+    confirming: bool,
     last_xy: Option<(i32, i32)>,
     lmb: Held,
     mmb: Held,
@@ -191,6 +260,9 @@ struct Ui {
 
 static UI: Mutex<Ui> = Mutex::new(Ui {
     mode: UiMode::None,
+    hover: None,
+    clicks: VecDeque::new(),
+    confirming: false,
     last_xy: None,
     lmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
     mmb: Held { down: false, origin: (0, 0), last: (0, 0), origin_norm: [0.5; 2], last_norm: [0.5; 2], dragged: false },
@@ -205,6 +277,52 @@ static UI: Mutex<Ui> = Mutex::new(Ui {
 });
 
 impl Ui {
+    fn click(&mut self, position: [f32; 2], now: Instant) {
+        self.hover = None;
+        self.clicks.push_back(MenuClick { position, pressed: now, taken: None });
+        self.discard_late(now);
+    }
+
+    fn discard_late(&mut self, now: Instant) {
+        // Only the most recent click can still be held.
+        while self.clicks.len() > usize::from(self.lmb.down)
+            && self.clicks.front().is_some_and(|click| now.saturating_duration_since(click.pressed) >= LATE)
+        {
+            self.clicks.pop_front();
+        }
+    }
+
+    fn take_hover(&mut self, now: Instant) -> Option<([f32; 2], bool)> {
+        // The screen can run before the title reads this frame's A.
+        if self.confirming {
+            return None;
+        }
+        self.discard_late(now);
+        // Keep moves after the click for the next selection.
+        if let Some(click) = self.clicks.front_mut() {
+            if click.taken.is_some() {
+                return None;
+            }
+            click.taken = Some(now);
+            return Some((click.position, true));
+        }
+        self.hover.take().map(|pos| (pos, false))
+    }
+
+    fn confirm(&mut self, now: Instant) {
+        // Separate two clicks with a sampled release, even across a long frame.
+        if self.confirming {
+            return;
+        }
+        self.discard_late(now);
+        let Some(click) = self.clicks.front() else { return };
+        let waited = now.saturating_duration_since(click.pressed);
+        if click.taken.map_or(waited >= CLICK_WAIT, |at| now.saturating_duration_since(at) >= CLICK_SETTLE) {
+            self.clicks.pop_front();
+            self.pulses.push(Pulse { button: A, at: now, shown: false });
+        }
+    }
+
     fn poll_buttons(&mut self, buttons_held: u32) {
         let held = |vk: u32| buttons_held & (1 << vk) != 0;
         // A map click is emitted on button-up. The physical poll can see
@@ -298,7 +416,9 @@ fn norm_at(x: i32, y: i32, size: (i32, i32)) -> [f32; 2] {
 fn ignored_while_held_out(message: u32) -> bool {
     matches!(
         message,
-        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN | wm::WM_MOUSEWHEEL
+        wm::WM_LBUTTONDOWN | wm::WM_RBUTTONDOWN | wm::WM_MBUTTONDOWN | wm::WM_XBUTTONDOWN
+            | wm::WM_LBUTTONDBLCLK | wm::WM_RBUTTONDBLCLK | wm::WM_MBUTTONDBLCLK | wm::WM_XBUTTONDBLCLK
+            | wm::WM_MOUSEWHEEL
     )
 }
 
@@ -318,12 +438,15 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
     let size = client(hwnd);
     let norm = size.map_or_else(cursor_norm, |s| norm_at(at.0, at.1, s));
     let place = |norm: [f32; 2]| {
-        let moved = cursor_norm() != norm;
         CURSOR_X.store(norm[0].to_bits(), Ordering::Relaxed);
         CURSOR_Y.store(norm[1].to_bits(), Ordering::Relaxed);
-        if moved {
-            HOVER_SEQ.fetch_add(1, Ordering::AcqRel);
-        }
+    };
+    let message = match message {
+        wm::WM_LBUTTONDBLCLK => wm::WM_LBUTTONDOWN,
+        wm::WM_RBUTTONDBLCLK => wm::WM_RBUTTONDOWN,
+        wm::WM_MBUTTONDBLCLK => wm::WM_MBUTTONDOWN,
+        wm::WM_XBUTTONDBLCLK => wm::WM_XBUTTONDOWN,
+        other => other,
     };
     let map = mode == UiMode::Map;
     match message {
@@ -351,8 +474,9 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                         None => *drag = Some(DragStep { prev_norm: prev, cur_norm: norm, dx_px: dx, dy_px: dy }),
                     }
                 }
-            } else if size.is_some() {
+            } else if size.is_some() && norm != cursor_norm() {
                 place(norm);
+                ui.hover = Some(norm);
             }
         }
         wm::WM_LBUTTONDOWN => {
@@ -362,7 +486,7 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
                 ui.last_xy = Some(at);
                 set_map_cursor_active(true);
             } else {
-                ui.pulse(A);
+                ui.click(norm, Instant::now());
             }
         }
         wm::WM_LBUTTONUP => {
@@ -421,15 +545,21 @@ pub(super) fn window_message(mode: UiMode, hwnd: *mut std::ffi::c_void, message:
 pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
     let mut ui = lock(&UI);
     ui.sync(mode);
+    sample(&mut ui, buttons_held, Instant::now())
+}
+
+fn sample(ui: &mut Ui, buttons_held: u32, now: Instant) -> PadState {
+    let mode = ui.mode;
     if mode == UiMode::None {
         return PadState::default();
     }
     ui.poll_buttons(buttons_held);
-    let now = Instant::now();
+    ui.confirm(now);
     let mut buttons = ui.pulsed(now);
-    if mode == UiMode::Menu && ui.lmb.down {
+    if mode == UiMode::Menu && ui.lmb.down && ui.clicks.is_empty() {
         buttons |= A;
     }
+    ui.confirming = buttons & A != 0;
     if ui.rmb {
         buttons |= B;
     }
@@ -472,6 +602,163 @@ pub(super) fn pad(mode: UiMode, buttons_held: u32) -> PadState {
 mod tests {
     use super::*;
 
+    static CURSOR_TEST: Mutex<()> = Mutex::new(());
+
+    #[test]
+    fn a_menu_press_waits_for_selection() {
+        let _guard = lock(&CURSOR_TEST);
+        cancel();
+        assert!(window_message(UiMode::Menu, std::ptr::null_mut(), wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+        let at = lock(&UI).clicks.front().unwrap().pressed;
+        let a = |now| sample(&mut lock(&UI), 1 << 1, now).buttons & A;
+        assert_eq!(a(at), 0);
+        assert_eq!(take_hover_if_moved(), Some((cursor_norm(), true)));
+        let taken = lock(&UI).clicks.front().unwrap().taken.unwrap();
+        assert_eq!(a(taken + CLICK_SETTLE - Duration::from_millis(1)), 0);
+        assert_eq!(a(taken + CLICK_SETTLE), A);
+        assert_eq!(a(taken + CLICK_SETTLE + PULSE), A);
+        assert_eq!(sample(&mut lock(&UI), 0, taken + CLICK_SETTLE + PULSE).buttons & A, 0);
+        cancel();
+    }
+
+    #[test]
+    fn two_menu_clicks_have_two_confirmations_and_a_release() {
+        let _guard = lock(&CURSOR_TEST);
+        let press = |message, at| {
+            let window = std::ptr::null_mut();
+            assert!(window_message(UiMode::Menu, window, message, MK_LBUTTON, 0));
+            assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONUP, 0, 0));
+            lock(&UI).clicks.back_mut().unwrap().pressed = at;
+        };
+        let start = Instant::now();
+        let at = |ms| start + Duration::from_millis(ms);
+        let read = |ms| sample(&mut lock(&UI), 0, at(ms)).buttons & A;
+        for second in [wm::WM_LBUTTONDOWN, wm::WM_LBUTTONDBLCLK] {
+            cancel();
+            press(wm::WM_LBUTTONDOWN, at(0));
+            press(second, at(100));
+            assert_eq!([read(149), read(150), read(230), read(250)], [0, A, 0, A]);
+            cancel();
+            press(wm::WM_LBUTTONDOWN, at(0));
+            assert!(lock(&UI).take_hover(at(0)).is_some());
+            assert_eq!(read(35), A);
+            press(second, at(100));
+            assert!(lock(&UI).take_hover(at(100)).is_none());
+            assert_eq!(read(260), 0);
+            assert!(lock(&UI).take_hover(at(260)).is_some());
+            assert_eq!([read(294), read(295)], [0, A]);
+            cancel();
+            press(wm::WM_LBUTTONDOWN, at(0));
+            press(second, at(100));
+            cancel();
+            let _ = pad(UiMode::Menu, 0);
+            assert_eq!([read(150), read(230), read(250)], [0; 3]);
+        }
+        cancel();
+    }
+
+    #[test]
+    fn a_double_click_starts_another_press() {
+        let _guard = lock(&CURSOR_TEST);
+        cancel();
+        assert!(window_message(UiMode::Menu, std::ptr::null_mut(), wm::WM_LBUTTONDBLCLK, MK_LBUTTON, 0));
+        assert!(window_message(UiMode::Menu, std::ptr::null_mut(), wm::WM_LBUTTONUP, 0, 0));
+        let at = lock(&UI).clicks.front().unwrap().pressed;
+        let a = |now| sample(&mut lock(&UI), 0, now).buttons & A;
+        assert_eq!(a(at + CLICK_WAIT - Duration::from_millis(1)), 0);
+        assert_eq!(a(at + CLICK_WAIT), A);
+        assert_eq!(a(at + CLICK_WAIT + PULSE), 0);
+        cancel();
+    }
+
+    #[test]
+    fn menu_moves_cannot_redirect_the_click_or_leak_to_another_mode() {
+        let mut ui = Ui { mode: UiMode::Menu, ..Default::default() };
+        let at = Instant::now();
+        ui.click([0.2, 0.8], at);
+        ui.hover = Some([0.9, 0.1]);
+        assert_eq!(ui.take_hover(at), Some(([0.2, 0.8], true)));
+        assert_eq!(ui.take_hover(at), None);
+        assert_eq!(sample(&mut ui, 0, at + CLICK_SETTLE).buttons, A);
+        assert_eq!(ui.take_hover(at + CLICK_SETTLE), None);
+        let released = at + CLICK_SETTLE + PULSE;
+        assert_eq!(sample(&mut ui, 0, released).buttons, 0);
+        assert_eq!(ui.take_hover(released), Some(([0.9, 0.1], false)));
+        ui.click([0.9, 0.1], released);
+        assert_eq!(sample(&mut ui, 0, released).buttons, 0);
+        assert_eq!(sample(&mut ui, 0, released + LATE).buttons, 0);
+        assert!(ui.clicks.is_empty());
+    }
+
+    #[test]
+    fn leaving_the_menu_cancels_selection_and_map_clicks_still_wait_for_release() {
+        let _guard = lock(&CURSOR_TEST);
+        let window = std::ptr::null_mut();
+        for next in [UiMode::None, UiMode::Map] {
+            assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+            let _ = pad(next, 1 << 1);
+            assert!(lock(&UI).clicks.is_empty());
+            assert_eq!(take_hover_if_moved(), None);
+        }
+        assert!(window_message(UiMode::Map, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+        assert_eq!(pad(UiMode::Map, 1 << 1).buttons, 0);
+        assert!(window_message(UiMode::Map, window, wm::WM_LBUTTONUP, 0, 0));
+        assert_eq!(pad(UiMode::Map, 0).buttons, A);
+        cancel();
+    }
+
+    #[test]
+    fn losing_focus_before_the_next_frame_drops_the_menu_click() {
+        let this = concat!(module_path!(), "::losing_focus_before_the_next_frame_drops_the_menu_click");
+        let Some(_ini) = crate::mnk::tests::alone_with_bindings(this, false) else { return };
+        let window = std::ptr::null_mut();
+        for lost in [wm::WM_ACTIVATEAPP, wm::WM_KILLFOCUS] {
+            assert!(window_message(UiMode::Menu, window, wm::WM_LBUTTONDOWN, MK_LBUTTON, 0));
+            assert!(take_hover_if_moved().is_some());
+            let _ = crate::mnk::window_message(window, lost, 0, 0);
+            assert!(lock(&UI).clicks.is_empty());
+            assert_eq!(pad(UiMode::Menu, 1 << 1).buttons, 0);
+        }
+    }
+
+    #[test]
+    fn keyboard_recovers_map_cursor_only_on_a_new_direction() {
+        use crate::pad::{LEFT, RIGHT};
+        let _guard = lock(&CURSOR_TEST);
+        let mut previous = 0;
+        let actions = PadState { buttons: A | B | X, left_trigger: 1.0, ..PadState::REST };
+        let mouse = || {
+            for x in [100, 110] {
+                window_message(UiMode::Map, std::ptr::null_mut(), wm::WM_MOUSEMOVE, 0, x);
+            }
+            assert!(map_cursor_active());
+            ZOOM_WHEEL.store(120, Ordering::Relaxed);
+        };
+        cancel();
+        mouse();
+        on_keys(actions, &mut previous);
+        assert!(map_cursor_active());
+        assert_eq!(take_zoom_wheel(), 120);
+        for direction in [
+            PadState { buttons: DOWN, ..actions }, PadState { buttons: DOWN | UP, ..actions },
+            PadState { buttons: LEFT, ..actions }, PadState { buttons: RIGHT, ..actions },
+            PadState { left_x: -1.0, ..actions }, PadState { left_x: 1.0, ..actions },
+            PadState { left_y: -1.0, ..actions }, PadState { left_y: 1.0, ..actions },
+            PadState { right_x: -1.0, ..actions }, PadState { right_x: 1.0, ..actions },
+            PadState { right_y: -1.0, ..actions }, PadState { right_y: 1.0, ..actions },
+        ] {
+            on_keys(direction, &mut previous);
+            assert!(!map_cursor_active());
+            assert_eq!(take_zoom_wheel(), 0);
+            mouse();
+            on_keys(direction, &mut previous);
+            assert!(map_cursor_active());
+        }
+        on_keys(PadState::REST, &mut previous);
+        assert!(map_cursor_active());
+        cancel();
+    }
+
     #[test]
     fn a_poll_before_the_map_receives_button_up_must_not_lose_the_click() {
         let mut ui = Ui { mode: UiMode::Map, ..Default::default() };
@@ -513,7 +800,10 @@ mod tests {
 
     #[test]
     fn presses_and_the_wheel_are_a_panels_but_releases_are_not() {
-        for down in [wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_MBUTTONDOWN, wm::WM_XBUTTONDOWN, wm::WM_MOUSEWHEEL] {
+        for down in [
+            wm::WM_LBUTTONDOWN, wm::WM_RBUTTONDOWN, wm::WM_MBUTTONDOWN, wm::WM_XBUTTONDOWN,
+            wm::WM_LBUTTONDBLCLK, wm::WM_RBUTTONDBLCLK, wm::WM_MBUTTONDBLCLK, wm::WM_XBUTTONDBLCLK, wm::WM_MOUSEWHEEL,
+        ] {
             assert!(ignored_while_held_out(down));
         }
         for other in [wm::WM_LBUTTONUP, wm::WM_RBUTTONUP, wm::WM_MBUTTONUP, wm::WM_XBUTTONUP, wm::WM_MOUSEMOVE] {
@@ -538,6 +828,7 @@ mod tests {
 
     #[test]
     fn stationary_mouse_does_not_steal_map_cursor_and_pad_yields_it_back() {
+        let _guard = lock(&CURSOR_TEST);
         let mut ui = Ui::default();
         assert!(!ui.note_move_xy(500, 300));
         assert!(!ui.note_move_xy(500, 300));

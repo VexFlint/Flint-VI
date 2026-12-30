@@ -4,30 +4,28 @@ use std::ffi::{c_char, c_void};
 
 use windows::core::HRESULT;
 
-use super::tasks::{self, Block, Outcome, answered, outcome};
+use super::services::xuser;
+use super::tasks::Block;
 use super::{put, put_text, registration};
 
 /// The number their saves are filed under: never another one.
-pub(super) const ID: u64 = 0x0009_0000_0000_0001;
-const LOCAL_ID: u64 = 1;
-const NAME: &str = "Player";
+pub(super) const ID: u64 = xuser::XUID;
+const LOCAL_ID: u64 = xuser::LOCAL_ID;
+const NAME: &str = xuser::GAMERTAG;
 const ADULT: u32 = 3;
 
-const NOBODY: HRESULT = HRESULT(0x8924_5104_u32 as i32);
-const NO_TOKEN: HRESULT = HRESULT(0x8924_5111_u32 as i32);
+const NOBODY: HRESULT = HRESULT(xuser::USER_NOT_FOUND);
 
-static PLAYER: u8 = 0;
-
-/// Their handle: nothing is behind it.
+/// The direct and queried functions name the very same player.
 fn player() -> usize {
-    (&raw const PLAYER) as usize
+    xuser::user() as usize
 }
 
-pub(super) extern "system" fn add_async(_options: u32, block: *mut Block) -> HRESULT {
-    answered(block, Ok(Outcome::of(player())))
+pub(super) extern "system" fn add_async(options: u32, block: *mut Block) -> HRESULT {
+    HRESULT(xuser::add_async(&xuser::OBJECT, options, block))
 }
 pub(super) extern "system" fn added(block: *mut Block, out: *mut usize) -> HRESULT {
-    outcome(block).map_or_else(|e| e, |player: usize| put(out, player))
+    HRESULT(xuser::add_result(&xuser::OBJECT, block, out.cast()))
 }
 
 pub(super) extern "system" fn again(_: usize, out: *mut usize) -> HRESULT {
@@ -75,27 +73,30 @@ pub(super) extern "system" fn may(_: usize, _options: u32, _what: u32, out: *mut
     }
     put(out, true)
 }
-pub(super) extern "system" fn ask_leave_async(_: usize, _options: u32, _what: u32, block: *mut Block) -> HRESULT {
-    answered(block, Ok(Outcome::nothing()))
+pub(super) extern "system" fn ask_leave_async(player: usize, options: u32, privilege: u32, block: *mut Block) -> HRESULT {
+    HRESULT(xuser::resolve_privilege_async(&xuser::OBJECT, player as _, options, privilege, block))
+}
+pub(super) extern "system" fn leave(block: *mut Block) -> HRESULT {
+    HRESULT(xuser::resolve_privilege_result(&xuser::OBJECT, block))
 }
 
 /// What a service would know them by. (There is no service, so there is none.)
 #[expect(clippy::too_many_arguments, reason = "the game's own call")]
 pub(super) extern "system" fn token_async(
-    _: usize,
-    _options: u32,
-    _method: *const c_char,
-    _address: *const c_char,
-    _headers: usize,
-    _header: *const c_void,
-    _size: usize,
-    _body: *const c_void,
+    player: usize,
+    options: u32,
+    method: *const c_char,
+    address: *const c_char,
+    headers: usize,
+    header: *const c_void,
+    size: usize,
+    body: *const c_void,
     block: *mut Block,
 ) -> HRESULT {
-    answered(block, Err(NO_TOKEN))
+    HRESULT(xuser::token_async(&xuser::OBJECT, player as _, options, method, address, headers, header, size, body, block))
 }
-pub(super) extern "system" fn token(block: *mut Block, _size: usize, _out: *mut u8, _token: *mut usize, _used: *mut usize) -> HRESULT {
-    tasks::status(block, false)
+pub(super) extern "system" fn token(block: *mut Block, size: usize, out: *mut u8, token: *mut usize, used: *mut usize) -> HRESULT {
+    HRESULT(xuser::token_result(&xuser::OBJECT, block, size, out.cast(), token.cast(), used))
 }
 
 /// They never change: nobody is ever told.
@@ -132,7 +133,7 @@ mod tests {
         assert_eq!((name(handle, 2, 1, room.as_mut_ptr(), std::ptr::null_mut()), room[0]), (S_OK, 0));
         let nothing = std::ptr::null();
         assert_eq!(token_async(handle, 0, nothing, nothing, 0, std::ptr::null(), 0, std::ptr::null(), one), S_OK);
-        assert_eq!(token(one, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), NO_TOKEN);
+        assert_eq!(token(one, 0, std::ptr::null_mut(), std::ptr::null_mut(), std::ptr::null_mut()), HRESULT(xuser::FAILED_TO_GET_TOKEN));
         assert_eq!(id(handle, std::ptr::null_mut()), E_INVALIDARG);
         // SAFETY: the test's own block, which has its answer.
         drop(unsafe { Box::from_raw(one) });

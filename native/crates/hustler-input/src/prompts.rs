@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Share the prompt override with the settings panel.
 //! Which symbols the game's button prompts show: the caps of the keys, a PlayStation pad's, or the game's own.
 //!
 //! `LARP_PROMPTS` says it (`auto`, `keys`, `playstation`, `xbox`), else `Prompts` in `bindings.ini`. With `auto` they follow the device the
@@ -9,7 +10,7 @@ use larp_loader::LoadedImage;
 
 use crate::mnk::{self, PromptMode};
 use crate::pad::{LastInput, last_input};
-use crate::{BUILD, playstation, xinput};
+use crate::{BUILD, mapped};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum Choice {
@@ -22,23 +23,34 @@ enum Choice {
 
 /// What the switch `asked` for, or the setting without one it knows.
 fn choice(asked: Option<&str>, setting: impl FnOnce() -> PromptMode) -> Choice {
-    match asked.map(|asked| asked.trim().to_ascii_lowercase()).as_deref() {
-        Some("0" | "off" | "xbox" | "none") => Choice::Own,
-        Some("playstation" | "ps" | "dualsense") => Choice::Always(Style::PlayStation),
-        Some("keys" | "keycaps" | "keyboard" | "kb") => Choice::Always(Style::KeyCaps),
-        Some("auto") => Choice::Auto,
-        _ => match setting() {
-            PromptMode::Auto => Choice::Auto,
-            PromptMode::Keys => Choice::Always(Style::KeyCaps),
-            PromptMode::PlayStation => Choice::Always(Style::PlayStation),
-            PromptMode::Xbox => Choice::Own,
-        },
+    match asked.and_then(PromptMode::parse_env).unwrap_or_else(setting) {
+        PromptMode::Auto => Choice::Auto,
+        PromptMode::Keys => Choice::Always(Style::KeyCaps),
+        PromptMode::PlayStation => Choice::Always(Style::PlayStation),
+        PromptMode::Xbox => Choice::Own,
+    }
+}
+
+/// F10 uses Normal's pad symbols even when gameplay shows keyboard icons.
+pub fn pad_look_playstation() -> bool {
+    let mode = PromptMode::from_env().unwrap_or_else(mnk::prompt_mode);
+    let (sony, other) = mapped::connected();
+    pad_look(mode, last_input(), sony, other)
+}
+
+fn pad_look(mode: PromptMode, last: Option<LastInput>, sony: bool, other: bool) -> bool {
+    match mode {
+        PromptMode::PlayStation => true,
+        PromptMode::Xbox => false,
+        _ if matches!(last, Some(LastInput::Pad)) && other => false,
+        _ => sony || !other,
     }
 }
 
 /// The style of this moment. The game asks for it with every icon it draws, so nothing here may take long.
 fn style_now() -> Option<Style> {
-    style(last_input(), playstation::connected(), xinput::connected(), mnk::enabled())
+    let (sony, other) = mapped::connected();
+    style(last_input(), sony, other, mnk::enabled())
 }
 
 /// The style for the device used last; before any was, for what is there.
@@ -86,6 +98,21 @@ mod tests {
     use super::*;
 
     #[test]
+    fn menu_icons_follow_connected_pads_and_explicit_overrides() {
+        use LastInput::*;
+        for mode in [PromptMode::Auto, PromptMode::Keys] {
+            assert!(pad_look(mode, None, false, false));
+            assert!(pad_look(mode, Some(PlayStationPad), true, true));
+            assert!(!pad_look(mode, Some(Pad), true, true));
+            assert!(pad_look(mode, Some(Pad), true, false));
+            assert!(!pad_look(mode, Some(PlayStationPad), false, true));
+            assert!(pad_look(mode, Some(KeyboardMouse), true, true));
+        }
+        assert!(pad_look(PromptMode::PlayStation, Some(Pad), false, true));
+        assert!(!pad_look(PromptMode::Xbox, Some(PlayStationPad), true, false));
+    }
+
+    #[test]
     fn the_switch_comes_before_the_setting() {
         let choice = |asked, setting| choice(asked, || setting);
         for (asked, wanted) in [
@@ -113,9 +140,9 @@ mod tests {
         }
         assert_eq!(last_input(), None);
         // One that Windows would not list is there, and goes again.
-        playstation::is_connected(true);
+        crate::playstation::is_connected(true);
         assert_eq!(style_now(), Some(Style::PlayStation));
-        playstation::is_connected(false);
+        crate::playstation::is_connected(false);
         assert_ne!(style_now(), Some(Style::PlayStation));
     }
 

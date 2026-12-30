@@ -72,6 +72,37 @@ fn offline_writer_and_readers_agree_on_stages_and_joined_forms() {
 }
 
 #[test]
+fn optional_raw_program_keeps_the_original_compute_binding() {
+    use index::rr_raw::{FORM, OPAQUE, pair};
+
+    let bindings = Data::of(bindings::tests::COMPUTE).written();
+    let stock = pack::tests::code(&[3, 0]);
+    let raw = pack::tests::code(&[3, FORM]);
+    let tag = pair(OPAQUE, &bindings, &stock, &raw);
+    let mut writer = writer::Writer::new(2);
+    let mut payload = Vec::new();
+    for (form, face, code) in [(0, bindings.as_slice(), &stock), (FORM, tag.as_slice(), &raw)] {
+        let check = blake3::hash(code).as_bytes()[..8].try_into().unwrap();
+        writer.add((OPAQUE, 3, form), [0; 16], check, face.len() as u32, code.len() as u32);
+        payload.extend_from_slice(face);
+        payload.extend_from_slice(code);
+    }
+    writer.list.extend(payload);
+    let bytes = writer.list;
+    let entries = index::index(&bytes).unwrap();
+    assert_eq!(entries.len(), 2);
+    for (entry, form, face) in [(&entries[0], 0, bindings.as_slice()), (&entries[1], FORM, tag.as_slice())] {
+        assert_eq!(entry.key(), (OPAQUE, Stage::Compute, form));
+        assert_eq!(&bytes[entry.at..entry.at + entry.bindings], face);
+    }
+    let dir = pack::tests::folder("raw-pair");
+    let file = dir.join("render.pack");
+    std::fs::write(&file, bytes).unwrap();
+    super::check(&file, None).unwrap();
+    std::fs::remove_dir_all(dir).unwrap();
+}
+
+#[test]
 fn invalid_offsets_counts_keys_and_stages_are_rejected() {
     let dir = pack::tests::folder("bad-index");
     let file = dir.join("render.pack");

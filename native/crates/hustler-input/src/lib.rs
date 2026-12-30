@@ -1,24 +1,46 @@
+// VODKA Continued, 2026-12-29. Share skuzadev's map marker correction (27988e9d).
+// VODKA Continued, 2026-12-28. Make Sinkleberg's Reflex Frame Warp (#452) switchable in Native F10.
+// VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
+// VODKA Continued, 2026-12-28. Match ClemEsBot1's vehicles-only first-person view (abb7701c).
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense controls via skuzadev (9cc2bd79).
+// VODKA Continued, 2026-12-27. Port twinsticks' touchpad controls via skuzadev (9cc2bd79).
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense Edge controls via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Port twinsticks' controller remaps via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Adapt 60un's controller response via skuzadev (75aada96).
+// VODKA Continued, 2026-12-27. Port dsh38 and skuzadev's optional pilot controls (9aee8837, ec6b44f7).
 //! Controllers, keyboard and mouse of a PC, for the game's own engine.
 //!
 //! The engine read its pads and its keyboard through the console's library. Here the engine's functions that did so are ours ([`engine`]): they
 //! give it one pad, which all pads, keys and mouse are together, and the keyboard's keys, all read once as a frame begins ([`frame`]). Pads
-//! are read through XInput ([`xinput`]) or, Sony's, directly ([`playstation`]); keys and mouse become a pad by the player's `bindings.ini`
+//! are read through SDL3 or XInput ([`mapped`]) or directly ([`playstation`]); keys and mouse become a pad by the player's `bindings.ini`
 //! ([`mnk`]), and where the game can take them as they are it gets them so: the camera ([`mouselook`]), the menus and the map
 //! ([`menumouse`]), driving ([`vehicle`]), and actions that no pad has a button for ([`native_actions`]).
 //!
 //! No reading waits: whatever can take time (a pad that has gone, motors, looking for new pads) is a thread's of its own.
 
+mod aircraft;
+pub mod dualsense;
+pub mod edge;
 mod engine;
+// Share Normal's endpoint identity checks. The default audio output is
+// selected outside this crate, so only its DualSense output path is used.
+#[allow(dead_code)]
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/endpoint.rs"]
+mod endpoint;
 mod feedback;
 mod frame;
 mod haptics;
 mod joined;
 mod keys;
+#[path = "../../../../crates/larp-hle/src/mapmark.rs"]
+mod mapmark;
+mod mapped;
 mod menumouse;
 pub mod mnk;
 mod mouselook;
 mod native_actions;
 pub mod pad;
+pub mod remap;
 mod playstation;
 #[cfg(test)]
 mod program_tests;
@@ -26,17 +48,34 @@ mod prompts;
 mod ps5_trigger;
 mod rumble;
 mod script;
-mod touchpad;
+mod seat;
+// VODKA Continued, 2026-12-27. Share skuzadev's controller speaker mixer
+// and routing, including the USB ownership and headphone checks.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/de3a1dfa6d1deb649a5637aabf7b395628b3e4c7
+use dualsense as options;
+#[cfg(test)]
+use larp_game::normal as speaker_settings;
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/speaker.rs"]
+mod speaker;
+pub mod sticks;
+pub mod touchpad;
 mod vehicle;
+pub use vehicle::fastermp_takes_f8;
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/wheelpointer.rs"]
+mod wheelpointer;
 mod xinput;
 
 use std::panic::{AssertUnwindSafe, catch_unwind};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Once, OnceLock};
 
 use larp_loader::LoadedImage;
 
 use feedback::Feedback;
 // For a panel that shows and changes the settings in `bindings.ini`, as the rest of [`mnk`]'s public half is.
+pub use mapped::ask_devices_early;
+pub use mouselook::pad_screens_supported;
+pub use prompts::pad_look_playstation;
 pub use vehicle::{AutoCenterMode, auto_center_hook_active};
 
 /// The one build of the game that this is made for (BLAKE3).
@@ -53,9 +92,71 @@ pub struct Host {
     /// Pads, keys and mouse are kept from the game: a panel of ours has them. Nothing else may ever do that, no test either: whoever sits there can
     /// always take over. Asked once a frame and for every message.
     pub held_out: fn() -> bool,
+    /// View and Menu on one physical pad. Called on the rising edge only.
+    pub toggle_menu: fn(),
 }
 
 static HOST: OnceLock<Host> = OnceLock::new();
+
+/// Optional input tracking for Frame Warp. Callbacks can run on the input,
+/// window, or camera thread. They must return promptly without panicking or
+/// reentering input.
+pub struct WarpCallbacks {
+    /// Relative mouse counts, positive right and down.
+    pub raw_mouse: fn(i32, i32),
+    /// Marks the fresh mouse counts consumed. The two scales are radians per
+    /// count in the prediction axes (yaw right, pitch up), with zoom and
+    /// vertical inversion applied. A second camera sharing the same drain
+    /// does not advance the watermark.
+    pub consumed_look: fn(f32, f32),
+    /// Discards any tracked mouse counts that were not applied by the camera.
+    pub discard_mouse: fn(),
+    /// Whether the current input is unavailable for gameplay camera look.
+    pub look_locked: fn(bool),
+    /// Merged controller right stick, each axis in `-1.0..=1.0`, right and up
+    /// positive. Zero while gameplay camera input is unavailable.
+    pub pad_stick: fn(f32, f32),
+}
+
+static WARP_CALLBACKS: OnceLock<WarpCallbacks> = OnceLock::new();
+static WARP_TRACKING: AtomicBool = AtomicBool::new(true);
+
+/// Pause or resume input collection without replacing the registered callbacks.
+/// The renderer owns the prediction state and its reset across the transition.
+pub fn set_warp_tracking(on: bool) {
+    if on && !WARP_TRACKING.load(Ordering::Acquire)
+        && let Some(warp) = WARP_CALLBACKS.get()
+    {
+        // The first active frame must publish fresh locks and sticks.
+        mouselook::restart_warp(warp);
+    }
+    WARP_TRACKING.store(on, Ordering::Release);
+}
+
+/// Registers tracking before input installation. The first registration
+/// takes effect for the life of the process.
+pub fn install_warp_callbacks(callbacks: WarpCallbacks) {
+    WARP_CALLBACKS.get_or_init(|| {
+        (callbacks.look_locked)(true);
+        callbacks
+    });
+}
+
+fn warp_callbacks() -> Option<&'static WarpCallbacks> {
+    WARP_TRACKING.load(Ordering::Acquire).then(|| WARP_CALLBACKS.get()).flatten()
+}
+
+fn lock<T: ?Sized>(mutex: &std::sync::Mutex<T>) -> std::sync::MutexGuard<'_, T> {
+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
+}
+
+fn playstation_aside() -> bool {
+    match pad::last_input() {
+        Some(pad::LastInput::KeyboardMouse) => true,
+        Some(pad::LastInput::Pad) => mapped::connected().1,
+        _ => false,
+    }
+}
 
 fn held_out() -> bool {
     HOST.get().is_some_and(|host| (host.held_out)())
@@ -72,7 +173,7 @@ fn progress() -> (u64, bool) {
 ///
 /// # Safety
 /// `base` is where the program of this build is mapped, and nothing of it runs yet.
-pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
+pub unsafe fn install(build: &str, base: usize, host: Host) -> Result<(), String> {
     let image = host.image.clone();
     if image.base() != base {
         return Err(format!("the program is mapped at {:#x}, not at {base:#x}", image.base()));
@@ -82,14 +183,15 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     // The engine's functions being ours now, this is the first time.
     let _ = HOST.set(host);
     frame::begin(script::load());
-    xinput::start();
+    mapped::start();
     rumble::start();
     // SAFETY: the caller's promise; each compares the program's code before it changes any.
     unsafe {
         prompts::install(&image);
         playstation::install_hook(base, image.info().size_of_image as usize);
-        haptics::install(base);
+        haptics::install(base, image.info().size_of_image as usize);
         mouselook::install_asked(base);
+        mapmark::install_for(build, base);
         vehicle::install(base);
         native_actions::install(base);
     }
@@ -106,6 +208,10 @@ fn survived<T>(once: &'static Once, what: &str, work: impl FnOnce() -> T) -> Opt
 pub fn window_message(window: isize, message: u32, wparam: usize, lparam: isize) -> Option<isize> {
     static ONCE: Once = Once::new();
     survived(&ONCE, "a message of the window's was not understood", || {
+        use windows_sys::Win32::UI::WindowsAndMessaging::{WM_ACTIVATEAPP, WM_KILLFOCUS};
+        if message == WM_KILLFOCUS || (message == WM_ACTIVATEAPP && wparam == 0) {
+            frame::suspend_warp();
+        }
         keys::window_message(message, wparam, lparam);
         mnk::window_message(window as _, message, wparam, lparam)
     })?
@@ -115,6 +221,39 @@ pub fn window_message(window: isize, message: u32, wparam: usize, lparam: isize)
 /// reads the pads.
 pub fn pads_now() -> pad::PadState {
     frame::pads_now()
+}
+
+/// The most recent foreground reading. Background neutral samples must
+/// never release a held button for F10's edge detector.
+pub fn menu_pad() -> Option<pad::PadState> {
+    frame::focused_pad()
+}
+
+fn vehicle_camera(seat: vehicle::Seat) -> bool {
+    !matches!(seat, vehicle::Seat::None | vehicle::Seat::DronePilot)
+}
+
+#[test]
+fn vehicles_only_view_excludes_drone_and_on_foot() {
+    use vehicle::Seat::*;
+    for seat in [None, DronePilot] {
+        assert!(!vehicle_camera(seat));
+    }
+    for seat in [Driver, BoatDriver, AircraftPilot, Passenger] {
+        assert!(vehicle_camera(seat));
+    }
+}
+
+/// Called on the camera thread for the vehicles-only view. The controller
+/// route also works without keyboard hooks and never requires Frame Warp.
+pub fn vehicle_view() -> bool {
+    vehicle_camera(vehicle::controller_seat())
+}
+
+/// The local player's vehicle state at the last gameplay input sample, safe
+/// to read from the render thread when Frame Warp tracking is registered.
+pub fn in_vehicle() -> bool {
+    WARP_TRACKING.load(Ordering::Acquire) && frame::in_vehicle()
 }
 
 /// How long ago the player last did something in the game's window with a pad, a key or the mouse, in a panel of ours too; `None`: nothing yet. What a script of inputs or a scene presses is nobody's hand.
@@ -143,8 +282,10 @@ extern "system" fn no_library(library: *mut usize) -> i32 {
 /// way out of the program, while its threads still run; more than once does no harm. A pad that does not answer is waited for a quarter of a
 /// second.
 pub fn shut_down() {
+    frame::suspend_warp();
     haptics::stop();
     rumble::stop();
+    mapped::stop();
     playstation::stop_rumble();
 }
 

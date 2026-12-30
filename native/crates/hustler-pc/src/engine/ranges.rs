@@ -7,6 +7,13 @@ use std::sync::atomic::{AtomicUsize, Ordering::Acquire};
 
 use larp_game::hooks::Hooks;
 
+use super::{before, change, known};
+
+#[path = "poolfix.rs"]
+mod poolfix;
+#[path = "poolfull.rs"]
+mod poolfull;
+
 type Ensure = unsafe extern "system" fn(usize, u32, usize) -> usize;
 type Lock = unsafe extern "system" fn(usize);
 
@@ -58,8 +65,11 @@ pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), S
     // SAFETY: by contract.
     unsafe {
         super::before(base, &r.slot_ensure, ensure as *const () as usize, &ENSURE, WHAT)?;
-        super::change(base, r.is_free_node_head.rva, r.is_free_node_head.old, r.is_free_node_head.new, WHAT)
+        super::change(base, r.is_free_node_head.rva, r.is_free_node_head.old, r.is_free_node_head.new, WHAT)?;
+        poolfix::install(base, hooks)?;
+        poolfull::install(base, hooks)?;
     }
+    Ok(())
 }
 
 #[cfg(test)]

@@ -32,7 +32,11 @@ impl FrameEnd {
 
     /// Whether this frame is one to say something after.
     pub(super) fn says(&self) -> bool {
-        (self.frames.fetch_add(1, Relaxed) + 1).is_multiple_of(self.every)
+        let due = (self.frames.fetch_add(1, Relaxed) + 1).is_multiple_of(self.every);
+        if due {
+            crate::system::waits::report(self.every);
+        }
+        due
     }
 
     pub(super) fn line(&self) -> String {

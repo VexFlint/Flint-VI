@@ -31,7 +31,7 @@ pub(super) enum SdkFailure {
     Xdxr,
 }
 
-const DAMAGED_ARCHIVE: &str = "One of the game's .rpf archives contains damaged data. Look for \"request failed\" in launcher.log, replace the archive named there with an intact copy and check the storage drive.";
+pub(super) const DAMAGED_ARCHIVE: &str = "One of the game's .rpf archives contains damaged data. Look for \"request failed\" in launcher.log, replace the archive named there with an intact copy and check the storage drive.";
 
 /// The seconds a wait for the graphics card had stood when the fault came, by
 /// the loader's report of that fault.
@@ -87,79 +87,152 @@ pub(super) fn trapped_import(line: &str) -> Option<&str> {
 /// The archive hint when the drive went away: the files are not at fault.
 pub(super) const DRIVE_LOST: &str = "Windows lost the drive with the game files while the game was running. Restart the PC, then check the drive's connection, temperature and firmware.";
 
-// #927 and #1346 share a breakpoint. Only a terminal request from this
-// child can establish what the decoder received. A retry may succeed.
+// #927 and #1346 share a breakpoint. Keep the two-request check for
+// ambiguous failures, but a terminal truncated stream can stop the title
+// on the first request (#288).
+#[derive(Clone, Copy, PartialEq)]
+enum ArchiveError {
+    DriveLost,
+    Zeros,
+    Packs,
+    Decode,
+    Damaged,
+}
+
 pub(super) struct ArchiveFailure {
     pub(super) at: Instant,
-    pub(super) line: u64,
-    pub(super) offset: u64,
-    pub(super) file: String,
-    pub(super) zeros: bool,
-    /// Windows no longer had the drive the archive is on.
-    pub(super) drive_lost: bool,
-    /// The whole record was read, but it is not a valid zlib stream.
-    pub(super) corrupt: bool,
+    line: u64,
+    offset: u64,
+    file: String,
+    error: ArchiveError,
+}
+
+const ARCHIVE_WINDOW: Duration = Duration::from_secs(60);
+
+fn archive_path(file: &str) -> bool {
+    (file.ends_with(".rpf") || file.ends_with(".ttpf"))
+        && file.split('/').all(|part| {
+            !matches!(part, "" | "." | "..")
+                && part
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
+        })
+}
+
+// Only decoder verdicts on the bytes. A skipped retry, resource failure,
+// missing dictionary or a failed reread does not establish corruption.
+fn decode_error(cause: &str) -> bool {
+    cause.starts_with("invalid ")
+        || cause.starts_with("incorrect ")
+        || matches!(
+            cause,
+            "unknown compression method"
+                | "unknown header flags set"
+                | "header crc mismatch"
+                | "too many length or distance symbols"
+                | "data error"
+                | "incomplete stream or insufficient output space"
+                | "output exceeds destination"
+                | "zlib stream did not end"
+        )
 }
 
 impl ArchiveFailure {
-    fn parse(reason: &str, line: u64) -> Option<Self> {
-        let (cause, fields) = reason
-            .strip_prefix("zlib (")?
-            .split_once(") options=0x1 archive=\"")?;
-        let (file, fields) = fields
-            .strip_suffix(" hr=0x8007000d")?
-            .split_once("\" offset=")?;
-        let (offset, fields) = fields.split_once(' ')?;
-        let packs = file == "packs.rpf";
-        let whole = (file.ends_with(".rpf") || file.ends_with(".ttpf"))
-            && file
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || b"._-".contains(&b))
-            && fields
-                .strip_prefix("source_size=")
-                .and_then(|s| s.split_once(" read="))
-                .is_some_and(|(size, s)| {
-                    size.parse::<u32>().is_ok_and(|n| n != 0)
-                        && s.split_once(' ').is_some_and(|(read, _)| read == size)
-                });
-        let zeros = whole && cause == "archive record was all zeros on both reads";
-        // The decoder's own verdicts on the bytes. Failed or skipped retries
-        // and size mismatches say nothing about the file.
-        let corrupt = whole
-            && (cause.starts_with("invalid ")
-                || cause.starts_with("incorrect ")
-                || cause == "unknown compression method");
-        if !packs && !zeros && !corrupt {
+    fn request(reason: &str, line: u64, retry: Option<&ArchiveRetry>) -> Option<Self> {
+        let (reason, hr) = reason.rsplit_once(" hr=")?;
+        let (cause, fields) = reason.split_once(" options=0x")?;
+        let (options, fields) = fields.split_once(" archive=\"")?;
+        let (file, fields) = fields.split_once("\" offset=")?;
+        let (offset, fields) = fields.split_once(" source_size=")?;
+        let offset = offset.parse::<u64>().ok()?;
+        // File sources only (zlib and the BCPack mask).
+        if u64::from_str_radix(options, 16).ok()? & !0x1f != 0 {
+            return None;
+        }
+        let failure = |error| Self {
+            at: Instant::now(),
+            line,
+            offset,
+            file: file.to_owned(),
+            error,
+        };
+        // ERROR_NO_SUCH_DEVICE and ERROR_DEVICE_NOT_CONNECTED. Other
+        // read errors can come from a drive that is still there.
+        if cause == "reading the source" && matches!(hr, "0x800701b1" | "0x8007048f") {
+            return Some(failure(ArchiveError::DriveLost));
+        }
+        if !archive_path(file) {
+            return None;
+        }
+        let (size, fields) = fields.split_once(" read=")?;
+        let (read, _) = fields.split_once(" destination_size=")?;
+        let size = size.parse::<u32>().ok()?;
+        let read = read.parse::<u32>().ok()?;
+        if matches!(cause, "source range past eof" | "reading the source")
+            && hr == "0x80070026"
+            && read < size
+            && offset.checked_add(u64::from(size)).is_some()
+        {
+            return Some(failure(ArchiveError::Damaged));
+        }
+        let cause = cause.strip_prefix("zlib (")?.strip_suffix(')')?;
+        if options != "1" || hr != "0x8007000d" || size == 0 || read != size {
+            return None;
+        }
+        let error = if cause == "archive record was all zeros on both reads" {
+            ArchiveError::Zeros
+        } else if matches!(
+            cause,
+            "incomplete stream or insufficient output space" | "zlib stream did not end"
+        ) || retry.is_some_and(|r| r.confirms(file, offset, size, cause))
+        {
+            ArchiveError::Damaged
+        } else if file == "packs.rpf" {
+            ArchiveError::Packs
+        } else if !decode_error(cause) || cause == "output exceeds destination" {
+            // A size mismatch alone can also be a bad request.
+            return None;
+        } else {
+            ArchiveError::Decode
+        };
+        Some(failure(error))
+    }
+}
+
+/// A failed retry is corroboration only. It must be followed by a terminal
+/// failure of the same record, since a replay can still succeed.
+struct ArchiveRetry {
+    at: Instant,
+    file: String,
+    offset: u64,
+    size: u32,
+    cause: String,
+}
+
+impl ArchiveRetry {
+    fn failed(file: &str, offset: u64, fields: &str) -> Option<Self> {
+        let (size, fields) = fields.strip_prefix("requested=")?.split_once(" read=")?;
+        let (read, fields) = fields.split_once(' ')?;
+        let (_, cause) = fields.split_once(" changed=false recovered=false reason=\"")?;
+        let cause = cause.strip_suffix('"')?;
+        if size != read || !archive_path(file) || !decode_error(cause) {
             return None;
         }
         Some(Self {
             at: Instant::now(),
-            line,
-            offset: offset.parse().ok()?,
             file: file.to_owned(),
-            zeros,
-            drive_lost: false,
-            corrupt,
+            offset,
+            size: size.parse().ok()?,
+            cause: cause.to_owned(),
         })
     }
 
-    /// ERROR_NO_SUCH_DEVICE and ERROR_DEVICE_NOT_CONNECTED. Other read errors
-    /// can come from a drive that is still there.
-    fn lost_drive(reason: &str, line: u64) -> Option<Self> {
-        let fields = reason.strip_prefix("reading the source options=0x")?;
-        let fields = fields
-            .strip_suffix(" hr=0x800701b1")
-            .or_else(|| fields.strip_suffix(" hr=0x8007048f"))?;
-        let (file, rest) = fields.split_once(" archive=\"")?.1.split_once("\" offset=")?;
-        Some(Self {
-            at: Instant::now(),
-            line,
-            offset: rest.split_once(' ')?.0.parse().ok()?,
-            file: file.to_owned(),
-            zeros: false,
-            drive_lost: true,
-            corrupt: false,
-        })
+    fn confirms(&self, file: &str, offset: u64, size: u32, cause: &str) -> bool {
+        self.at.elapsed() <= Duration::from_secs(2)
+            && self.file == file
+            && self.offset == offset
+            && self.size == size
+            && self.cause == cause
     }
 }
 
@@ -319,6 +392,8 @@ pub(super) struct Diagnostics {
     pub(super) image_error: Option<crash::ImageError>,
     /// File names of the native mods the runtime loaded, in lower case.
     pub(super) mods: Vec<String>,
+    /// A USB or Bluetooth device did not answer when the runtime looked for controllers.
+    pub(super) device_stuck: bool,
     /// The runtime printed that it does not know the selected executable.
     pub(super) unknown_build: bool,
     pub(super) shader_pack_error: Option<String>,
@@ -326,6 +401,7 @@ pub(super) struct Diagnostics {
     pub(super) sdk: Option<SdkFailure>,
     pub(super) preparation: Preparation,
     pub(super) archive_failures: [Option<ArchiveFailure>; 2],
+    archive_retry: Option<ArchiveRetry>,
     pub(super) stderr_lines: u64,
     pub(super) archive_fault: Option<(Instant, &'static str)>,
     /// The waits for the graphics card, by their numbers, that the log last
@@ -391,6 +467,10 @@ impl Diagnostics {
         }
         self.observe_panic(line, lower);
         self.window_closed |= kind == Kind::Play && lower.contains("title: suspending (window closed)");
+        // The second is what 1.1.3 and earlier said.
+        self.device_stuck |= kind == Kind::Play
+            && lower.contains("host pads:")
+            && (lower.contains("does not answer directinput") || lower.contains("sdl's gamepads did not start within"));
         let trimmed = lower.trim();
         if let Some(file) = loaded_mod(trimmed) {
             self.mods.push(file.to_owned());
@@ -399,7 +479,7 @@ impl Diagnostics {
         let gpu_failure = trimmed.starts_with("larp: host gpu failure:");
         let continuation = std::mem::replace(&mut self.pending_removal, gpu_failure);
         // Keep the exception the title's crash reporter followed, not its
-        // own breakpoint. The archive pair is still consumed once.
+        // own breakpoint. Archive evidence is still consumed once.
         let follows_fault = crash_reporter_breakpoint(trimmed)
             && self.fault.first().is_some_and(|header| {
                 header.starts_with("unhandled exception ") && !crash_reporter_breakpoint(header)
@@ -422,38 +502,11 @@ impl Diagnostics {
             // the matching throw in this child can tie a later fault to the SDK.
             self.sdk = (self.sdk == Some(SdkFailure::Host) && sdk_throw(trimmed))
                 .then_some(SdkFailure::Thrown);
-            // Consume the pair once, even on a different fault. Allow for the
-            // first-chance stack (up to 40 frames plus registers and TLS).
-            let pair = std::mem::take(&mut self.archive_failures);
-            self.archive_fault = match pair {
-                [Some(a), Some(b)]
-                    if a.at.elapsed() <= Duration::from_secs(2)
-                        && self.stderr_lines - a.line < 64
-                        && archive_breakpoint(trimmed) =>
-                {
-                    if a.drive_lost && b.drive_lost {
-                        Some((
-                            Instant::now(),
-                            DRIVE_LOST,
-                        ))
-                    } else if a.zeros && b.zeros {
-                        Some((
-                            Instant::now(),
-                            "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive.",
-                        ))
-                    } else if a.file == "packs.rpf" && b.file == "packs.rpf" && !a.drive_lost && !b.drive_lost {
-                        Some((
-                            Instant::now(),
-                            "The game could not read packs.rpf. Verify your game files and try again.",
-                        ))
-                    } else if a.corrupt && b.corrupt && a.file == b.file {
-                        Some((Instant::now(), DAMAGED_ARCHIVE))
-                    } else {
-                        None
-                    }
-                }
-                _ => None,
-            };
+            // The reporter can stop on another thread before the game
+            // reports its own fault. Only the latter consumes the evidence.
+            if !crash_reporter_breakpoint(trimmed) {
+                self.archive_fault = self.take_archive_fault(trimmed);
+            }
             self.fault.clear();
             self.fault_at = Some(Instant::now());
             self.stack = FaultStack {
@@ -524,11 +577,16 @@ impl Diagnostics {
                 stamp.ends_with('z') && stamp.starts_with(|c: char| c.is_ascii_digit())
             })
             .map_or(trimmed, |(_, rest)| rest.trim_start());
-        if self.fault.is_empty() {
+        if self.fault.is_empty()
+            || self
+                .fault
+                .first()
+                .is_some_and(|h| crash_reporter_breakpoint(h))
+        {
             self.observe_storage(trace);
-            if low_memory_refused(trace) {
-                self.low_memory = Some(Instant::now());
-            }
+        }
+        if self.fault.is_empty() && low_memory_refused(trace) {
+            self.low_memory = Some(Instant::now());
         }
         self.observe_card_wait(trace);
         // Older runtimes wrap a failed offline host in this generic error.
@@ -606,52 +664,104 @@ impl Diagnostics {
 
     fn observe_storage(&mut self, trace: &str) {
         self.stderr_lines += 1;
-        // Only fail_with_read reports a terminal zlib failure. A retry can
-        // succeed, and the request's free-form name is not the file identity.
         if let Some(reason) =
             trace.strip_prefix("warn larp_hle::modules::dstorage: dstorage: request failed: ")
         {
-            if let Some(failure) = ArchiveFailure::parse(reason, self.stderr_lines)
-                .or_else(|| ArchiveFailure::lost_drive(reason, self.stderr_lines))
+            if let Some(failure) =
+                ArchiveFailure::request(reason, self.stderr_lines, self.archive_retry.as_ref())
             {
+                self.archive_retry
+                    .take_if(|r| r.file == failure.file && r.offset == failure.offset);
                 self.archive_failures = [self.archive_failures[1].take(), Some(failure)];
             } else {
-                self.archive_failures = [None, None];
+                // An unclassified terminal request breaks a run of ambiguous
+                // failures. It doesn't undo an independently confirmed one.
+                self.retain_failures(|p| p.error == ArchiveError::Damaged);
             }
         } else if let Some(fields) = trace.strip_prefix(
             "warn larp_hle::modules::dstorage::inflate_cache: dstorage: retried archive read \
              with zlib-rs archive=\"",
-        ) {
-            // Multiple streaming requests can be in flight for the same archive.
-            if fields.ends_with(" recovered=true")
-                && let Some((file, rest)) = fields.split_once("\" offset=")
-            {
-                let offset = rest
-                    .split_once(' ')
-                    .and_then(|(n, _)| n.parse::<u64>().ok());
-                if self
-                    .archive_failures
-                    .iter()
-                    .flatten()
-                    .any(|p| p.file == file && offset.is_none_or(|n| p.offset == n))
-                {
-                    self.archive_failures = [None, None];
-                }
+        ) && let Some((file, rest)) = fields.split_once("\" offset=")
+            && let Some((offset, fields)) = rest.split_once(' ')
+            && let Ok(offset) = offset.parse::<u64>()
+        {
+            // Other records can be in flight, even at the same offset
+            // in an archive with the same basename.
+            if fields.ends_with(" recovered=true") {
+                self.archive_retry
+                    .take_if(|r| r.file == file && r.offset == offset);
+                self.retain_failures(|p| p.file != file || p.offset != offset);
+            } else {
+                self.archive_retry = ArchiveRetry::failed(file, offset, fields);
             }
         }
     }
 
+    fn retain_failures(&mut self, keep: impl Fn(&ArchiveFailure) -> bool) {
+        for entry in &mut self.archive_failures {
+            *entry = entry.take().filter(&keep);
+        }
+        if self.archive_failures[1].is_none() {
+            self.archive_failures.swap(0, 1);
+        }
+    }
+
+    fn take_archive_fault(&mut self, header: &str) -> Option<(Instant, &'static str)> {
+        use ArchiveError::*;
+        let [first, last] = std::mem::take(&mut self.archive_failures);
+        if !archive_breakpoint(header) {
+            return None;
+        }
+        // Allow for the first-chance stack (up to 40 frames plus registers
+        // and TLS). The crash reporter can stall on either side of the fault.
+        let recent = |f: &ArchiveFailure, window| {
+            f.at.elapsed() <= window && self.stderr_lines - f.line < 64
+        };
+        let last = last?;
+        let hint = match first.filter(|f| recent(f, Duration::from_secs(2))) {
+            Some(a) if a.error == DriveLost && last.error == DriveLost => DRIVE_LOST,
+            Some(a) if a.error == Zeros && last.error == Zeros => {
+                "The game read only zeros from a compressed archive entry twice. Verify your game files and check the storage drive."
+            }
+            Some(a)
+                if a.file == "packs.rpf"
+                    && last.file == "packs.rpf"
+                    && a.error != DriveLost
+                    && last.error != DriveLost =>
+            {
+                "The game could not read packs.rpf. Verify your game files and try again."
+            }
+            Some(a)
+                if matches!(a.error, Decode | Damaged)
+                    && last.error == Decode
+                    && a.file == last.file =>
+            {
+                DAMAGED_ARCHIVE
+            }
+            _ if last.error == Damaged && recent(&last, ARCHIVE_WINDOW) => DAMAGED_ARCHIVE,
+            _ => return None,
+        };
+        Some((Instant::now(), hint))
+    }
+
     pub(super) fn archive_hint(&self, kind: Kind, code: Option<i32>) -> Option<&'static str> {
-        // The title can spend several seconds writing its crash report.
+        let (at, hint) = self.archive_fault?;
+        let window = if hint == DAMAGED_ARCHIVE
+            || self.fault.iter().any(|h| crash_reporter_breakpoint(h))
+        {
+            ARCHIVE_WINDOW
+        } else {
+            Duration::from_secs(15)
+        };
         if kind != Kind::Play
             || !exited_with(code, 0x8000_0003, crate::platform::WRAPPED)
-            || self.archive_fault?.0.elapsed() > Duration::from_secs(15)
+            || at.elapsed() > window
         {
             return None;
         }
         let lower = self.fault.join("\n").to_ascii_lowercase();
         (!commit_failure(&lower) && !lower.contains("llvm error: out of memory"))
-            .then_some(self.archive_fault?.1)
+            .then_some(hint)
     }
 
     /// The game stopped itself because its 32-bit memory was refused: the

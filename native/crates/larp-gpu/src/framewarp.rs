@@ -8,7 +8,7 @@ use std::collections::VecDeque;
 use std::ffi::c_void;
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicI64, AtomicU8, AtomicU32, AtomicU64, Ordering};
-use std::sync::{Mutex, OnceLock};
+use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Instant;
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -1272,107 +1272,156 @@ impl Drop for NgxLatewarpState {
 // 4. GPU Timestamp Timer & Frame Warp Engine
 // ============================================================================
 
+const TIMER_SLOTS: usize = 4;
+const SLOT_BYTES: usize = 64;
+const MARKER_OFFSET: usize = size_of::<[u64; 2]>();
+
+#[derive(Default)]
+struct TimerSlots([Arc<()>; TIMER_SLOTS]);
+
+impl TimerSlots {
+    fn reserve<R: TickReader>(&mut self, freq: u64, reader: impl FnOnce(usize) -> R) -> Option<TimedWarp<R>> {
+        let index = self.0.iter_mut().position(|slot| Arc::get_mut(slot).is_some())?;
+        Some(TimedWarp {
+            reader: reader(index * SLOT_BYTES),
+            freq,
+            first: 2 * index as u32,
+            accepted: false,
+            _hold: self.0[index].clone(),
+        })
+    }
+}
+
+trait TickReader {
+    fn executed(&self) -> bool;
+    fn ticks(&self) -> [u64; 2];
+    fn publish(&self, us: u32);
+}
+
+struct TimedWarp<R: TickReader> {
+    reader: R,
+    freq: u64,
+    first: u32,
+    accepted: bool,
+    _hold: Arc<()>,
+}
+
+impl<R: TickReader> Drop for TimedWarp<R> {
+    fn drop(&mut self) {
+        // Both callers retain WarpWork through the list fence or discard
+        // the recording without submitting it. Only the former wrote the
+        // marker. Keep the slot exclusive through the last CPU read.
+        if self.accepted && self.reader.executed()
+            && let Some(us) = sample_us(self.reader.ticks(), self.freq)
+        {
+            self.reader.publish(us);
+        }
+    }
+}
+
+fn sample_us([start, end]: [u64; 2], freq: u64) -> Option<u32> {
+    if freq == 0 || start == 0 || end <= start || end == u64::MAX {
+        return None;
+    }
+    let us = ((end - start) as f64 * 1_000_000.0 / freq as f64).round() as u32;
+    (1..=50_000).contains(&us).then_some(us)
+}
+
+struct Readback {
+    device: ID3D12Device,
+    _buffer: ID3D12Resource,
+    ptr: *const u8,
+}
+
+// SAFETY: the resource keeps the mapping alive and the lease excludes
+// all other CPU access to this slot, including on the retirement thread.
+unsafe impl Send for Readback {}
+
+impl TickReader for Readback {
+    fn executed(&self) -> bool {
+        // SAFETY: the list retired or never ran. Device removal can also
+        // wake fence waiters, so check it before accessing the mapping.
+        unsafe {
+            self.device.GetDeviceRemovedReason().is_ok()
+                && self.ptr.add(MARKER_OFFSET).cast::<u64>().read_volatile() == 1
+        }
+    }
+
+    fn ticks(&self) -> [u64; 2] {
+        // SAFETY: a completed resolve wrote two aligned words in this slot.
+        unsafe { self.ptr.cast::<[u64; 2]>().read_volatile() }
+    }
+
+    fn publish(&self, us: u32) {
+        LAST_GPU_US.store(us, Ordering::Relaxed);
+    }
+}
+
 struct GpuTimer {
     heap: ID3D12QueryHeap,
     readback: ID3D12Resource,
-    ptr: *const u64,
+    marker: ID3D12Resource,
     freq: u64,
-    has_sample: bool,
+    slots: TimerSlots,
+    mapped: *mut u8,
 }
 
-// SAFETY: accessed strictly under `ENGINE` mutex.
+// SAFETY: reservations are serialized under ENGINE. Retiring lists only
+// access their own disjoint ranges of the persistent mapping.
 unsafe impl Send for GpuTimer {}
 
 impl GpuTimer {
     fn new(host: &Host) -> Option<Self> {
-        let freq = host.graphics_timestamp_frequency()?;
+        let freq = host.graphics_timestamp_frequency().filter(|&freq| freq != 0)?;
         let qdesc = D3D12_QUERY_HEAP_DESC {
             Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP,
-            Count: 2,
+            Count: 2 * TIMER_SLOTS as u32,
             NodeMask: 0,
         };
         let mut heap: Option<ID3D12QueryHeap> = None;
-        // SAFETY: valid device & query heap desc.
+        // SAFETY: one query pair per slot.
         unsafe { host.device.CreateQueryHeap(&qdesc, &mut heap) }.ok()?;
         let heap = heap?;
-        let rheap = D3D12_HEAP_PROPERTIES {
-            Type: D3D12_HEAP_TYPE_READBACK,
-            ..Default::default()
-        };
-        let rdesc = D3D12_RESOURCE_DESC {
-            Dimension: D3D12_RESOURCE_DIMENSION_BUFFER,
-            Width: 256,
-            Height: 1,
-            DepthOrArraySize: 1,
-            MipLevels: 1,
-            Format: DXGI_FORMAT_UNKNOWN,
-            SampleDesc: DXGI_SAMPLE_DESC {
-                Count: 1,
-                Quality: 0,
-            },
-            Layout: D3D12_TEXTURE_LAYOUT_ROW_MAJOR,
-            ..Default::default()
-        };
-        let mut readback: Option<ID3D12Resource> = None;
-        // SAFETY: plain readback buffer creation & persistent map.
-        unsafe {
-            host.device.CreateCommittedResource(
-                &rheap,
-                D3D12_HEAP_FLAG_NONE,
-                &rdesc,
-                D3D12_RESOURCE_STATE_COPY_DEST,
-                None,
-                &mut readback,
-            )
+        let pool = crate::hostmem::Pool::Diagnostics;
+        let readback = host.read_back_buffer(pool, (TIMER_SLOTS * SLOT_BYTES) as u64)?;
+        let (marker, ptr) = host.upload_buffer(pool, 8)?;
+        if ptr.is_null() {
+            return None;
         }
-        .ok()?;
-        let readback = readback?;
-        let mut ptr: *mut c_void = std::ptr::null_mut();
-        let range = D3D12_RANGE { Begin: 0, End: 16 };
-        // SAFETY: persistent readback mapping.
-        unsafe { readback.Map(0, Some(&range), Some(&mut ptr)) }.ok()?;
-        Some(Self {
-            heap,
-            readback,
-            ptr: ptr.cast::<u64>(),
-            freq,
-            has_sample: false,
+        // SAFETY: initialize the mapped upload word once, before any copies.
+        unsafe { ptr.cast::<u64>().write_unaligned(1) };
+        let range = D3D12_RANGE { Begin: 0, End: TIMER_SLOTS * SLOT_BYTES };
+        let mut mapped = std::ptr::null_mut();
+        // SAFETY: keep the entire readback buffer mapped for its lifetime.
+        unsafe { readback.Map(0, Some(&range), Some(&mut mapped)) }.ok()?;
+        if mapped.is_null() {
+            return None;
+        }
+        Some(Self { heap, readback, marker, freq, slots: TimerSlots::default(), mapped: mapped.cast() })
+    }
+
+    fn reserve(&mut self, device: &ID3D12Device) -> Option<TimedWarp<Readback>> {
+        self.slots.reserve(self.freq, |offset| {
+            // SAFETY: the previous owner retired. Invalidate its marker before
+            // recording so a failed Close cannot publish the previous pair.
+            let ptr = unsafe { self.mapped.add(offset) };
+            unsafe { ptr.add(MARKER_OFFSET).cast::<u64>().write_volatile(0) };
+            Readback { device: device.clone(), _buffer: self.readback.clone(), ptr }
         })
     }
 
-    fn read_last_us(&self) -> Option<u32> {
-        if !self.has_sample || self.freq == 0 {
-            return None;
-        }
-        // SAFETY: mapped readback buffer holds 2 u64 timestamps.
-        let (t0, t1) = unsafe { (*self.ptr, *self.ptr.add(1)) };
-        if t1 > t0 {
-            let us = ((t1 - t0) as f64 * 1_000_000.0 / self.freq as f64).round() as u32;
-            (us <= 50_000).then_some(us)
-        } else {
-            None
-        }
+    unsafe fn begin(&self, list: &ID3D12GraphicsCommandList, sample: &TimedWarp<Readback>) {
+        unsafe { list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, sample.first) };
     }
 
-    unsafe fn begin(&self, list: &ID3D12GraphicsCommandList) {
+    unsafe fn end(&self, list: &ID3D12GraphicsCommandList, sample: &mut TimedWarp<Readback>) {
+        let offset = u64::from(sample.first / 2) * SLOT_BYTES as u64;
         unsafe {
-            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, sample.first + 1);
+            list.ResolveQueryData(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, sample.first, 2, &self.readback, offset);
+            list.CopyBufferRegion(&self.readback, offset + MARKER_OFFSET as u64, &self.marker, 0, 8);
         }
-    }
-
-    unsafe fn end(&mut self, list: &ID3D12GraphicsCommandList) {
-        unsafe {
-            list.EndQuery(&self.heap, D3D12_QUERY_TYPE_TIMESTAMP, 1);
-            list.ResolveQueryData(
-                &self.heap,
-                D3D12_QUERY_TYPE_TIMESTAMP,
-                0,
-                2,
-                &self.readback,
-                0,
-            );
-        }
-        self.has_sample = true;
+        sample.accepted = true;
     }
 }
 
@@ -1391,6 +1440,7 @@ pub(crate) struct WarpFrameInputs {
 pub(crate) struct WarpWork {
     pub(crate) output: Option<ID3D12Resource>,
     margin: Option<margin::Hold>,
+    timing: Option<TimedWarp<Readback>>,
 }
 
 struct FrameWarpEngine {
@@ -1586,15 +1636,12 @@ pub(crate) fn record_warp(
     work.output = Some(output.clone());
 
     eng.frame_counter = eng.frame_counter.wrapping_add(1);
-    if eng.timer.is_none() {
-        eng.timer = GpuTimer::new(host);
+    if eng.frame_counter % 8 == 1 {
+        if eng.timer.is_none() {
+            eng.timer = GpuTimer::new(host);
+        }
+        work.timing = eng.timer.as_mut().and_then(|timer| timer.reserve(&host.device));
     }
-    if let Some(ref timer) = eng.timer
-        && let Some(us) = timer.read_last_us()
-    {
-        LAST_GPU_US.store(us, Ordering::Relaxed);
-    }
-    let time_this = eng.frame_counter % 8 == 1 && eng.timer.is_some();
 
     let hudless_tex = &shown.texture;
     let (read, unread) = crate::barriers::bracket(shown, crate::barriers::ACCESS_SHADER_RESOURCE);
@@ -1607,8 +1654,8 @@ pub(crate) fn record_warp(
             D3D12_RESOURCE_STATE_UNORDERED_ACCESS,
         )]);
 
-        if time_this && let Some(ref timer) = eng.timer {
-            timer.begin(list);
+        if let (Some(timer), Some(sample)) = (&eng.timer, &work.timing) {
+            timer.begin(list, sample);
         }
     }
 
@@ -1639,8 +1686,8 @@ pub(crate) fn record_warp(
 
     // SAFETY: restore the output to its resting copy state on either result.
     unsafe {
-        if time_this && let Some(ref mut timer) = eng.timer {
-            timer.end(list);
+        if ok && let (Some(timer), Some(sample)) = (&eng.timer, &mut work.timing) {
+            timer.end(list, sample);
         }
         list.ResourceBarrier(&[transition(
             &output,
@@ -1681,6 +1728,114 @@ mod camera_tests;
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::cell::{Cell, RefCell};
+
+    #[derive(Default)]
+    struct FakeReadback {
+        offset: Cell<usize>,
+        executed: Cell<bool>,
+        pair: [u64; 2],
+        reads: Cell<usize>,
+        published: RefCell<Vec<u32>>,
+    }
+
+    impl TickReader for &FakeReadback {
+        fn executed(&self) -> bool {
+            self.executed.get()
+        }
+
+        fn ticks(&self) -> [u64; 2] {
+            self.reads.set(self.reads.get() + 1);
+            self.pair
+        }
+
+        fn publish(&self, us: u32) {
+            self.published.borrow_mut().push(us);
+        }
+    }
+
+    impl FakeReadback {
+        fn record(&self, slots: &mut TimerSlots, accepted: bool) -> Option<TimedWarp<&Self>> {
+            let mut sample = slots.reserve(1_000_000, |offset| {
+                self.offset.set(offset);
+                self.executed.set(false);
+                self
+            })?;
+            sample.accepted = accepted;
+            Some(sample)
+        }
+    }
+
+    #[test]
+    fn timing_waits_for_work_retirement_and_publishes_once() {
+        let mut slots = TimerSlots::default();
+        let a = FakeReadback { pair: [100, 125], ..Default::default() };
+        let b = FakeReadback { pair: [200, 225], ..Default::default() };
+        let pending_a = a.record(&mut slots, true).unwrap();
+        let pending_b = b.record(&mut slots, true).unwrap();
+        assert_ne!(pending_a.first, pending_b.first);
+        assert_ne!(a.offset.get(), b.offset.get());
+        assert_eq!(a.reads.get(), 0);
+        assert!(a.published.borrow().is_empty());
+
+        // The marker alone does not retire the list. The caller releases
+        // its hold only once the submission fence passes.
+        a.executed.set(true);
+        assert_eq!(a.reads.get(), 0);
+        drop(pending_a);
+        assert_eq!(a.reads.get(), 1);
+        assert_eq!(*a.published.borrow(), [25]);
+        assert_eq!(b.reads.get(), 0);
+        drop(pending_b);
+        assert_eq!(a.reads.get(), 1);
+        assert_eq!(*a.published.borrow(), [25]);
+    }
+
+    #[test]
+    fn exhausted_timer_skips_until_a_slot_retires() {
+        let mut slots = TimerSlots::default();
+        let readers: [FakeReadback; TIMER_SLOTS] = Default::default();
+        let mut pending = readers.iter().map(|r| r.record(&mut slots, true).unwrap()).collect::<Vec<_>>();
+        let next = FakeReadback::default();
+        assert!(next.record(&mut slots, true).is_none());
+        let retired = pending.remove(1);
+        let first = retired.first;
+        readers[1].executed.set(true);
+        drop(retired);
+        let reused = next.record(&mut slots, true).unwrap();
+        assert_eq!(reused.first, first);
+        assert_eq!(next.offset.get(), readers[1].offset.get());
+        assert!(pending.iter().all(|s| s.reader.reads.get() == 0));
+    }
+
+    #[test]
+    fn rejected_and_abandoned_warps_never_read_old_ticks() {
+        let mut slots = TimerSlots::default();
+        let reader = FakeReadback { pair: [10, 35], ..Default::default() };
+        let rejected = reader.record(&mut slots, false).unwrap();
+        reader.executed.set(true);
+        drop(rejected);
+        let abandoned = reader.record(&mut slots, true).unwrap();
+        drop(abandoned);
+        assert_eq!(reader.reads.get(), 0);
+        assert!(reader.published.borrow().is_empty());
+    }
+
+    #[test]
+    fn invalid_retired_ticks_do_not_publish() {
+        let mut slots = TimerSlots::default();
+        for pair in [[0, 10], [5, 5], [7, 6], [1, 50_002], [u64::MAX - 1, u64::MAX]] {
+            let reader = FakeReadback { pair, ..Default::default() };
+            let sample = reader.record(&mut slots, true).unwrap();
+            reader.executed.set(true);
+            drop(sample);
+            assert_eq!(reader.reads.get(), 1);
+            assert!(reader.published.borrow().is_empty());
+        }
+        assert_eq!(sample_us([1, 2], 0), None);
+        assert_eq!(sample_us([1, 2], 10_000_000), None);
+        assert_eq!(sample_us([1, 50_001], 1_000_000), Some(50_000));
+    }
 
     #[test]
     fn experimental_paths_preserve_default_and_reject_failed_fields() {

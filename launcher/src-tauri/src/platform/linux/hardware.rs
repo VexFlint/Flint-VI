@@ -307,23 +307,129 @@ fn output_within(cmd: &mut std::process::Command, limit: std::time::Duration) ->
         .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
 }
 
+fn probe_adapters(root: &Path, query: impl FnOnce() -> Option<String>) -> (Hardware, Inventory) {
+    let scan = |rows: &str| {
+        let mut hardware = empty_hardware();
+        let inventory = describe(&mut hardware, root, rows);
+        (hardware, inventory)
+    };
+    let first = scan("");
+    // Cards can appear or disappear while the query runs. Keep each scan intact.
+    if first.1.has_nvidia && let Some(rows) = query() {
+        return scan(&rows);
+    }
+    first
+}
+
+#[cfg(test)]
+mod rescans {
+    use super::*;
+
+    const ROWS: &str = "00000000:01:00.0, Alpha, 2048\n00000000:02:00.0, Beta, 4096";
+
+    fn add_card(root: &Path, index: usize) {
+        let device = root.join(format!("sys/class/drm/card{index}/device"));
+        fs::create_dir_all(device.join("driver/module")).unwrap();
+        fs::write(
+            device.join("uevent"),
+            format!("DRIVER=test\nPCI_ID=10DE:1234\nPCI_SLOT_NAME=0000:0{}:00.0\n", index + 1),
+        )
+        .unwrap();
+        fs::write(device.join("driver/module/version"), "1.2.3\n").unwrap();
+        fs::write(device.join("mem_info_vram_total"), "1073741824").unwrap();
+    }
+
+    fn assert_unselected(hw: &Hardware) {
+        assert_eq!(hw.arch, "unknown");
+        assert_eq!(hw.vendor_id, None);
+        assert_eq!(hw.vram_bytes, None);
+        assert_eq!(hw.driver_version, None);
+        assert!(hw.additional_adapters.is_empty());
+    }
+
+    #[test]
+    fn second_discrete_card_clears_selection() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        add_card(root, 0);
+        let (hw, inventory) = probe_adapters(root, || {
+            add_card(root, 1);
+            Some(ROWS.into())
+        });
+        assert_eq!(inventory.count, 2);
+        assert_eq!(hw.gpu.as_deref(), Some("card0 Alpha, card1 Beta"));
+        assert_eq!(
+            hw.driver.as_deref(),
+            Some("card0 kernel test 1.2.3, card1 kernel test 1.2.3")
+        );
+        assert_unselected(&hw);
+    }
+
+    #[test]
+    fn removing_all_cards_clears_the_snapshot() {
+        for count in [1, 2] {
+            let temp = tempfile::tempdir().unwrap();
+            let root = temp.path();
+            for index in 0..count {
+                add_card(root, index);
+            }
+            let (hw, inventory) = probe_adapters(root, || {
+                for index in 0..count {
+                    fs::remove_dir_all(root.join(format!("sys/class/drm/card{index}"))).unwrap();
+                }
+                Some(ROWS.into())
+            });
+            assert_eq!(inventory.count, 0);
+            assert!(!inventory.has_nvidia);
+            assert!(inventory.buses.is_empty());
+            assert_eq!(hw.gpu, None);
+            assert_eq!(hw.driver, None);
+            assert_unselected(&hw);
+        }
+    }
+
+    #[test]
+    fn single_card_uses_query_memory_and_module_version() {
+        let temp = tempfile::tempdir().unwrap();
+        add_card(temp.path(), 0);
+        let (hw, inventory) = probe_adapters(temp.path(), || Some(ROWS.into()));
+        assert_eq!(inventory.count, 1);
+        assert_eq!(hw.gpu.as_deref(), Some("Alpha"));
+        assert_eq!(hw.vendor_id, Some(0x10de));
+        assert_eq!(hw.vram_bytes, Some(2048 * 1024 * 1024));
+        assert_eq!(hw.driver_version.as_deref(), Some("1.2.3"));
+        assert_eq!(hw.driver.as_deref(), Some("card0 kernel test 1.2.3"));
+    }
+
+    #[test]
+    fn failed_query_keeps_the_first_snapshot() {
+        let temp = tempfile::tempdir().unwrap();
+        let root = temp.path();
+        add_card(root, 0);
+        let (hw, inventory) = probe_adapters(root, || {
+            add_card(root, 1);
+            None
+        });
+        assert_eq!(inventory.count, 1);
+        assert_eq!(hw.gpu.as_deref(), Some("card0 PCI 10DE:1234"));
+        assert_eq!(hw.vendor_id, Some(0x10de));
+        assert_eq!(hw.vram_bytes, Some(1073741824));
+        assert_eq!(hw.driver_version.as_deref(), Some("1.2.3"));
+    }
+}
+
 #[cfg(target_os = "linux")]
 fn probe() -> (Hardware, Inventory) {
-    let mut hardware = empty_hardware();
-    hardware.ram_bytes = fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(total_ram);
-    let root = Path::new("/");
-    let mut inventory = describe(&mut hardware, root, "");
-    if inventory.has_nvidia {
+    let (mut hardware, inventory) = probe_adapters(Path::new("/"), || {
         let mut cmd = std::process::Command::new("/usr/bin/nvidia-smi");
         cmd.args([
             "--query-gpu=pci.bus_id,name,memory.total",
             "--format=csv,noheader,nounits",
         ])
         .stderr(std::process::Stdio::null());
-        if let Some(rows) = output_within(&mut cmd, NVIDIA_SMI_WAIT) {
-            inventory = describe(&mut hardware, root, &rows);
-        }
-    }
+        output_within(&mut cmd, NVIDIA_SMI_WAIT)
+    });
+    hardware.ram_bytes = fs::read_to_string("/proc/meminfo").ok().as_deref().and_then(total_ram);
     if let Ok(kernel) = fs::read_to_string("/proc/sys/kernel/osrelease") {
         hardware
             .os

@@ -11,6 +11,7 @@ use crate::{
     runtimes, settings, updater,
 };
 use redact::Redactor;
+pub(crate) use redact::without_user;
 use serde::Serialize;
 use std::{
     collections::VecDeque,
@@ -156,6 +157,8 @@ struct Attempt {
 #[derive(Clone, Default)]
 pub(crate) struct History {
     lines: [VecDeque<(u32, String)>; 3],
+    // Attempt, NGX result and length of the current run in the Game tail.
+    dlssg_run: Option<(u32, u32, u64)>,
     crash: Option<(u32, Crash)>,
     attempts: u32,
     latest: Option<Attempt>,
@@ -244,13 +247,30 @@ impl History {
                 self.evidence.record(attempt, &event.line.text);
                 self.frames.record(attempt, &event.line.text);
             }
+            let line = event.line;
+            let mut entry = format!("[{}] {}", line.source, shortened(&line.text));
             let lines = &mut self.lines[event.category as usize];
+            // A single burst can fill the entire report in a fraction of a
+            // second. Keep the first and latest timestamps and the total.
+            if event.category == Category::Game {
+                self.dlssg_run = dlssg_failure(line).map(|code| {
+                    let count = match self.dlssg_run {
+                        Some((n, previous, count)) if n == attempt && previous == code => {
+                            count.saturating_add(1)
+                        }
+                        _ => 1,
+                    };
+                    if count > 2 {
+                        lines.pop_back();
+                        let _ = write!(entry, " [{count} occurrences]");
+                    }
+                    (attempt, code, count)
+                });
+            }
             if lines.len() == MAX_LINES {
                 lines.pop_front();
             }
-            let line = event.line;
-            let text = shortened(&line.text);
-            lines.push_back((attempt, format!("[{}] {text}", line.source)));
+            lines.push_back((attempt, entry));
         }
     }
 
@@ -300,6 +320,15 @@ impl History {
             }
         }
     }
+}
+
+fn dlssg_failure(line: &Line) -> Option<u32> {
+    if line.source != "stderr" || line.text.len() > MAX_LINE_BYTES {
+        return None;
+    }
+    let (_, message) = line.text.split_once("ERROR larp_gpu::streamline: Streamline: ")?;
+    let (_, code) = message.split_once("[sl.dlss_g] NGX evaluate feature failed 0x")?;
+    u32::from_str_radix(code.trim_end(), 16).ok()
 }
 
 /// A line as it is kept. A long one is cut between two of its parts, never

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Native performance advisor (main f71bf6b6).
 //! A setting of NVIDIA's driver for this program: more room for programs on the card.
 //!
 //! The driver keeps settings by program ("profiles", which its control panel shows too). One of them has no name in NVIDIA's own list, [`SETTING`]:
@@ -82,7 +83,7 @@ fn text(from: &str) -> Option<Text> {
 }
 
 /// Why it did not work, with the driver's answer if it gave one.
-struct Refused(String, i32);
+pub(super) struct Refused(pub(super) String, i32);
 
 impl<T: Into<String>> From<T> for Refused {
     fn from(why: T) -> Refused {
@@ -91,10 +92,10 @@ impl<T: Into<String>> From<T> for Refused {
 }
 
 /// The driver's functions, by their numbers.
-struct Driver(unsafe extern "C" fn(u32) -> *const c_void);
+pub(super) struct Driver(unsafe extern "C" fn(u32) -> *const c_void);
 
 impl Driver {
-    fn load() -> Result<Driver, Refused> {
+    pub(super) fn load() -> Result<Driver, Refused> {
         // SAFETY: the driver's library from Windows' folder, for good; its one export has this signature.
         unsafe {
             let library = LoadLibraryExW(w!("nvapi64.dll"), None, LOAD_LIBRARY_SEARCH_SYSTEM32).map_err(|e| format!("nvapi64.dll: {e}"))?;
@@ -110,7 +111,7 @@ impl Driver {
     ///
     /// # Safety
     /// `F` is the type of a pointer to it.
-    unsafe fn get<F: Copy>(&self, id: u32) -> Result<F, Refused> {
+    pub(super) unsafe fn get<F: Copy>(&self, id: u32) -> Result<F, Refused> {
         const { assert!(size_of::<F>() == size_of::<*const c_void>()) };
         // SAFETY: the driver's question for its own functions, and the caller's word for the type.
         unsafe {
@@ -122,6 +123,18 @@ impl Driver {
 
 fn good(answer: i32, what: &str) -> Result<(), Refused> {
     if answer == 0 { Ok(()) } else { Err(Refused(format!("{what}: {answer}"), answer)) }
+}
+
+/// NvAPI_SYS_GetDriverAndBranchVersion, in hundredths. No profile changes.
+pub(super) fn version() -> Option<u32> {
+    let driver = Driver::load().ok()?;
+    let mut number = 0;
+    let mut branch = [0u8; 64];
+    // SAFETY: the NVAPI query takes an NvU32 and an NvAPI_ShortString output.
+    unsafe {
+        let get: unsafe extern "C" fn(*mut u32, *mut u8) -> i32 = driver.get(0x2926_aaad).ok()?;
+        (get(&mut number, branch.as_mut_ptr()) == 0 && number != 0).then_some(number)
+    }
 }
 
 /// How busy the card was in the last moments, in percent: with everything that draws, not only the game.
@@ -143,7 +156,7 @@ pub(super) fn busy() -> Option<f32> {
             let cards: unsafe extern "C" fn(*mut [Handle; 64], *mut u32) -> i32 = driver.get(0xe5ac_921f)?;
             let (mut all, mut n) = ([std::ptr::null_mut(); 64], 0);
             good(cards(&mut all, &mut n), "NvAPI_EnumPhysicalGPUs")?;
-            if n == 0 { Err("no card of NVIDIA's".into()) } else { Ok((driver.get::<Ask>(0x60de_d2ed)?, all[0] as usize)) }
+            if n != 1 { Err("no unique NVIDIA adapter".into()) } else { Ok((driver.get::<Ask>(0x60de_d2ed)?, all[0] as usize)) }
         }
     };
     let &(ask, of) = CARD.get_or_init(|| card().ok()).as_ref()?;

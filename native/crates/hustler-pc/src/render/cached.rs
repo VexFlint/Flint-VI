@@ -39,6 +39,23 @@ const LARGE: usize = 64 << 10;
 /// One stretch in [`Cached::sent`]; the bytes lie below.
 const ONE: u64 = 1 << 40;
 
+// VODKA Continued, 2026-12-28. The low 40 bits can wrap in a long session
+// without log output. Count the delta at each HUD sample or log reset.
+#[derive(Default)]
+struct Transferred {
+    previous: u64,
+    total: u64,
+}
+
+impl Transferred {
+    fn sample(&mut self, sent: u64, reset: bool) -> u64 {
+        let bytes = sent % ONE;
+        self.total = self.total.wrapping_add(bytes.wrapping_sub(self.previous) % ONE);
+        self.previous = if reset { 0 } else { bytes };
+        self.total
+    }
+}
+
 pub(crate) struct Cached {
     /// Where the processor has it, and where it finds the card's copy.
     own: usize,
@@ -49,6 +66,10 @@ pub(crate) struct Cached {
     /// Since the last line: how many stretches ([`ONE`] each) and bytes, in one word, for threads say so thousands of times a frame; and the
     /// bytes and the nanoseconds of the large ones.
     sent: AtomicU64,
+    // VODKA Continued, 2026-12-28. A log line resets the packed counter.
+    // Synchronize the line and HUD snapshots only, never the hot write path.
+    reported_bytes: Mutex<Transferred>,
+    retry_bytes: AtomicU64,
     large: AtomicU64,
     ns: AtomicU64,
     /// Of each block how often somebody was done with a piece of it; and how many blocks were copied again since the last line.
@@ -94,7 +115,10 @@ impl Cached {
         debug_assert_eq!(own % LINE, card % LINE);
         let none = || AtomicU64::new(0);
         let pieces = (0..len.div_ceil(BLOCK)).map(|_| AtomicU32::new(0)).collect();
-        Cached { own, card, len, twins: None, sent: none(), large: none(), ns: none(), pieces, again: none(), watch: checked().then(|| Watch::new(len)) }
+        Cached {
+            own, card, len, twins: None, sent: none(), large: none(), ns: none(), pieces, again: none(),
+            reported_bytes: Mutex::default(), retry_bytes: none(), watch: checked().then(|| Watch::new(len)),
+        }
     }
 
     /// The same where only the card sees its copy, which `mapper` knows as the twin of these bytes.
@@ -139,9 +163,12 @@ impl Cached {
         while from < off + n {
             let (block, to) = (&self.pieces[from / BLOCK], ((from / BLOCK + 1) * BLOCK).min(off + n));
             // (An end, should somebody never stop: then he is the last one to copy.)
-            for _ in 0..1000 {
+            for attempt in 0..1000 {
                 let before = block.load(Acquire);
                 copy(from, to - from);
+                if attempt > 0 {
+                    self.retry_bytes.fetch_add((to - from) as u64, Relaxed);
+                }
                 // What was copied is there before it is looked: a load does not wait for the stores in front of it.
                 // SAFETY: every x86-64 processor has it.
                 unsafe { std::arch::x86_64::_mm_mfence() };
@@ -268,9 +295,25 @@ impl Cached {
         self.len
     }
 
+    /// A write wholly or partly mirrored here must not also be charged as a direct write.
+    pub(super) fn mirrored(&self, at: usize, bytes: usize) -> usize {
+        self.inside(at, bytes).map_or(0, |(_, len)| len)
+    }
+
+    pub(super) fn copied_bytes(&self) -> u64 {
+        let mut reported = self.reported_bytes.lock().unwrap_or_else(|e| e.into_inner());
+        reported.sample(self.sent.load(Relaxed), false).wrapping_add(self.retry_bytes.load(Relaxed))
+    }
+
     /// For the log.
     pub(crate) fn line(&self) -> String {
-        let [sent, large, ns, again] = [&self.sent, &self.large, &self.ns, &self.again].map(|c| c.swap(0, Relaxed));
+        let sent = {
+            let mut total = self.reported_bytes.lock().unwrap_or_else(|e| e.into_inner());
+            let sent = self.sent.swap(0, Relaxed);
+            total.sample(sent, true);
+            sent
+        };
+        let [large, ns, again] = [&self.large, &self.ns, &self.again].map(|c| c.swap(0, Relaxed));
         format!(
             "{} stretches the engine was done with since the last line ({} MiB) copied there, the large ones ({} MiB) in {:.1} ms, {again} blocks of them \
              again because somebody was at work there",
@@ -322,6 +365,40 @@ mod tests {
     struct Memory([u8; 1 << 14]);
 
     #[test]
+    fn samples_follow_packed_bytes_through_wrap_and_log_reset() {
+        let mut t = Transferred::default();
+        assert_eq!(t.sample(3 * ONE - 5, false), ONE - 5);
+        assert_eq!(t.sample(5 * ONE + 3, false), ONE + 3);
+        assert_eq!(t.sample(6 * ONE + 4, true), ONE + 4);
+        assert_eq!(t.sample(0, true), ONE + 4);
+        assert_eq!(t.sample(ONE + 7, false), ONE + 11);
+    }
+
+    #[test]
+    fn concurrent_log_snapshots_do_not_lose_hud_bytes() {
+        let (own, mut card) = (Memory([0; 1 << 14]), Memory([0; 1 << 14]));
+        // SAFETY: both arrays remain alive until all workers have finished.
+        let c = unsafe { Cached::new(own.0.as_ptr() as usize, card.0.as_mut_ptr() as usize, own.0.len()) };
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    for _ in 0..4096 { c.said(64, None); }
+                });
+            }
+            scope.spawn(|| {
+                for _ in 0..64 { let _ = c.line(); }
+            });
+            let mut previous = 0;
+            for _ in 0..1024 {
+                let total = c.copied_bytes();
+                assert!(total >= previous);
+                previous = total;
+            }
+        });
+        assert_eq!(c.copied_bytes(), 4 * 4096 * 64);
+    }
+
+    #[test]
     fn exactly_what_the_engine_names_is_copied() {
         let (mut own, mut card) = (Box::new(Memory([0; 1 << 14])), Box::new(Memory([0; 1 << 14])));
         own.0.iter_mut().enumerate().for_each(|(i, b)| *b = (i * 7 % 251 + 1) as u8);
@@ -347,12 +424,18 @@ mod tests {
             must[inside.clone()].copy_from_slice(&own.0[inside]);
             assert!(card.0[..] == must[..], "{off}+{n}");
         }
+        let total = c.copied_bytes();
+        assert_eq!(total, 5 + 10 + 128 + 3333 + 16 + 36);
+        assert_eq!(c.mirrored(at, 80), 16);
+        assert_eq!(c.mirrored(at, LINE), 0);
         let line = c.line();
         assert!(line.starts_with("6 stretches the engine was done with since the last line (0 MiB)"), "{line}");
         assert!(c.line().starts_with("0 stretches"));
+        assert_eq!(c.copied_bytes(), total);
         // Everything said: nothing is missing. A byte written and not said: its page is.
         // SAFETY: as above.
         unsafe { c.written_back(from, len) };
+        assert_eq!(c.copied_bytes(), total + len as u64);
         c.look();
         assert_eq!((c.forgotten(), c.unsaid_of(from, len)), (vec![], vec![]));
         for i in [5000, 5007, 5200] {
@@ -398,6 +481,8 @@ mod tests {
             std::ptr::copy_nonoverlapping(read.as_ptr(), (to + off) as *mut u8, n);
         });
         assert_eq!(*blocks.lock().unwrap(), [0, 0, 0, 1, 2, 3]);
+        // Four 4-byte writes, the whole range, and exactly two retried blocks.
+        assert_eq!(c.copied_bytes(), (LEN + 16 + 2 * BLOCK) as u64);
         assert_eq!(words(to).take(4).collect::<Vec<_>>(), [0, 0, 7, 9]);
         assert!(words(from).eq(words(to)), "old bytes over new ones");
         let line = c.line();

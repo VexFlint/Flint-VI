@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 //! Views of the textures a recorder draws into.
 //!
 //! The engine's target and depth views are descriptors of its own heaps; a recorder has two small heaps of ours and makes a view the first
@@ -68,7 +69,8 @@ unsafe fn read(record: u64, depth: bool) -> Option<Shows> {
 
 /// A target view of ours. (It does not keep its texture alive: every recorder has hundreds of these, for longer than the engine has the textures.)
 pub(crate) struct Target {
-    shows: Shows,
+    pub(super) shows: Shows,
+    pub(super) format: u32,
     /// The number of its texture.
     of: u32,
     pub(crate) at: D3D12_CPU_DESCRIPTOR_HANDLE,
@@ -169,7 +171,7 @@ impl Targets {
             } else {
                 vec![(Range::of_part(&part, part.plane), Layout::Target)]
             };
-            known.insert(handle, Target { shows, of: tex.id, at, bound });
+            known.insert(handle, Target { shows, format: words[0], of: tex.id, at, bound });
         }
         Ok((tex, &known[&handle]))
     }

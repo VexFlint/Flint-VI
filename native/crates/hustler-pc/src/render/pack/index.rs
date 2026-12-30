@@ -3,6 +3,10 @@ use std::sync::{Arc, OnceLock};
 
 use super::{Bindings, Stage};
 
+// packtool also compiles this reader, without the Windows renderer.
+#[path = "../../../../larp-gpu/src/packmake/raw_format.rs"]
+pub(super) mod rr_raw;
+
 pub(super) const TAG: &[u8; 8] = b"HUSTLER2";
 pub(super) const HEAD: usize = 16;
 pub(super) const ENTRY: usize = 56;
@@ -46,20 +50,34 @@ pub(super) fn index(file: &[u8]) -> Result<Vec<Entry>, String> {
         let (hash, stage, form) = (u64_at(e), file[e + 8], file[e + 9]);
         let (code, at, bindings) = (u32_at(e + 12) as usize, u64_at(e + 16), u32_at(e + 48) as usize);
         let end = at.checked_add((bindings + code) as u64);
-        if at < data as u64 || end.is_none_or(|end| end > file.len() as u64) {
+        let outside = at < data as u64 || end.is_none_or(|end| end > file.len() as u64);
+        // Never retain an invalid optional entry. The resulting incomplete
+        // group cannot be selected, even if the usual programs are intact.
+        if form == rr_raw::FORM && (outside || STAGES.get(usize::from(stage)) != Some(&Stage::Compute) || !rr_raw::PROGRAMS.contains(&hash)) {
+            continue;
+        }
+        if outside {
             return Err(format!("program {hash:016x} lies outside the file"));
         }
         let Some(&stage) = STAGES.get(usize::from(stage)) else {
             return Err(format!("program {hash:016x} of stage number {stage}"));
         };
-        if form == USUAL || form == JOINED {
+        if form == USUAL || form == JOINED || form == rr_raw::FORM {
             out.push(Entry { hash, stage, form, at: at as usize, bindings, code, read: OnceLock::new() });
         }
     }
     // (Written in this order; what a search depends on is not taken on trust.)
     out.sort_by_key(Entry::key);
-    match out.windows(2).find(|p| p[0].key().cmp(&p[1].key()) == Ordering::Equal) {
-        Some(twice) => Err(format!("program {:016x} stands in it twice", twice[0].hash)),
-        None => Ok(out),
+    let mut duplicate_raw = false;
+    for pair in out.windows(2).filter(|p| p[0].key().cmp(&p[1].key()) == Ordering::Equal) {
+        if pair[0].form != rr_raw::FORM {
+            return Err(format!("program {:016x} stands in it twice", pair[0].hash));
+        }
+        duplicate_raw = true;
     }
+    if duplicate_raw {
+        // An ambiguous optional group must not invalidate the stock programs.
+        out.retain(|p| p.form != rr_raw::FORM);
+    }
+    Ok(out)
 }

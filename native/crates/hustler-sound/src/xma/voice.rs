@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Apply Normal's optional XMA decode lead to Native voices.
 //! Our voices: a decoder each, the one or two waves it has before it, and the samples it has decoded ahead.
 //!
 //! The engine has one decoder object per playing sound and queues waves in it, two at most; the object has a voice of ours from its first wave until
@@ -22,10 +23,20 @@ use crate::{Sound, lock};
 pub const VOICES: usize = 384;
 /// The samples decoded ahead: four frames, for the engine has some eighty milliseconds of its own behind them.
 const ROOM: usize = 4 * FRAME;
+const MAX_RATE: u32 = 48_000;
+
+// A worker decodes one whole frame at a time. At zero lead it must
+// still supply the next frame to the mixer. Never allocate on that path.
+fn room(lead_ms: Option<u32>, rate: u32) -> usize {
+    match lead_ms {
+        None => ROOM,
+        Some(ms) => ((rate.min(MAX_RATE) * ms.min(500) / 1000) as usize).max(1) + FRAME - 1,
+    }
+}
 
 /// The samples from the thread that decodes to the one that mixes.
 struct Ahead {
-    samples: UnsafeCell<[i16; ROOM]>,
+    samples: Box<[UnsafeCell<i16>]>,
     /// All that were ever written and taken; what is between them is there.
     written: AtomicUsize,
     taken: AtomicUsize,
@@ -45,12 +56,13 @@ impl Ahead {
     /// For who holds `decoding`; there is room for them.
     fn write(&self, samples: &[i16]) {
         let written = self.written.load(Relaxed);
-        debug_assert!(self.len() + samples.len() <= ROOM);
-        let at = written % ROOM;
-        let first = samples.len().min(ROOM - at);
+        let capacity = self.samples.len();
+        debug_assert!(self.len() + samples.len() <= capacity);
+        let at = written % capacity;
+        let first = samples.len().min(capacity - at);
         // SAFETY: both parts are inside the array, and nobody reads them before the count says that they are there.
         unsafe {
-            let all = self.samples.get().cast::<i16>();
+            let all = UnsafeCell::raw_get(self.samples.as_ptr());
             all.add(at).copy_from_nonoverlapping(samples.as_ptr(), first);
             all.copy_from_nonoverlapping(samples.as_ptr().add(first), samples.len() - first);
         }
@@ -60,12 +72,13 @@ impl Ahead {
     /// For the engine's thread: `count` samples, no more than there are, in one or two parts.
     fn take(&self, count: usize, mut give: impl FnMut(&[i16])) {
         let taken = self.taken.load(Relaxed);
-        let at = taken % ROOM;
-        let first = count.min(ROOM - at);
+        let capacity = self.samples.len();
+        let at = taken % capacity;
+        let first = count.min(capacity - at);
         for (at, count) in [(at, first), (0, count - first)] {
             if count > 0 {
                 // SAFETY: inside the array, and nobody writes there before the count says that they were taken.
-                give(unsafe { std::slice::from_raw_parts(self.samples.get().cast::<i16>().add(at), count) });
+                give(unsafe { std::slice::from_raw_parts(UnsafeCell::raw_get(self.samples.as_ptr()).add(at), count) });
             }
         }
         self.taken.store(taken + count, Release);
@@ -99,6 +112,8 @@ unsafe impl Send for Decoding {}
 
 pub struct Voice {
     ahead: Ahead,
+    // The active rate sets the fill target. The ring itself never moves or changes size.
+    limit: AtomicUsize,
     decoding: Mutex<Decoding>,
     /// Something is left to decode. Changed by who holds `decoding`.
     left: AtomicBool,
@@ -111,9 +126,14 @@ pub struct Voice {
 }
 
 impl Voice {
-    fn new() -> Voice {
+    fn new(capacity: usize) -> Voice {
         Voice {
-            ahead: Ahead { samples: UnsafeCell::new([0; ROOM]), written: AtomicUsize::new(0), taken: AtomicUsize::new(0) },
+            ahead: Ahead {
+                samples: (0..capacity).map(|_| UnsafeCell::new(0)).collect(),
+                written: AtomicUsize::new(0),
+                taken: AtomicUsize::new(0),
+            },
+            limit: AtomicUsize::new(capacity),
             decoding: Mutex::default(),
             left: AtomicBool::new(false),
             ordered: AtomicBool::new(false),
@@ -124,18 +144,24 @@ impl Voice {
 
     /// There is something to decode and room for it.
     fn wants(&self) -> bool {
-        self.left.load(Acquire) && self.ahead.len() + FRAME <= ROOM
+        self.left.load(Acquire) && self.ahead.len() + FRAME <= self.limit.load(Relaxed)
     }
 }
 
 pub struct Voices {
     all: Vec<Voice>,
+    lead_ms: Option<u32>,
     free: Mutex<Vec<usize>>,
 }
 
 impl Voices {
-    pub fn new() -> Voices {
-        Voices { all: (0..VOICES).map(|_| Voice::new()).collect(), free: Mutex::new((0..VOICES).rev().collect()) }
+    pub fn new(lead_ms: Option<u32>) -> Voices {
+        let capacity = room(lead_ms, MAX_RATE);
+        Voices {
+            all: (0..VOICES).map(|_| Voice::new(capacity)).collect(),
+            lead_ms,
+            free: Mutex::new((0..VOICES).rev().collect()),
+        }
     }
 
     /// The voice of a wave's number, and the bit of its place there.
@@ -172,6 +198,7 @@ impl Sound {
         if decoding.rate != rate {
             (decoding.rate, decoding.decoder) = (rate, None);
         }
+        voice.limit.store(room(self.voices.lead_ms, rate), Relaxed);
         voice.places.fetch_or(1 << place, Relaxed);
         if !wave.over() {
             decoding.waves.push_back(Queued { wave, data });
@@ -188,10 +215,11 @@ impl Sound {
     fn order_voice(&self, at: usize) {
         let voice = &self.voices.all[at];
         if voice.wants() {
-            let low = voice.ahead.len() < ROOM / 2;
+            // A lone Later order can wait until the next sound. Refill a requested lead on the first deficit.
+            let due = self.voices.lead_ms.is_some() || voice.ahead.len() < ROOM / 2;
             if !voice.ordered.swap(true, AcqRel) {
-                self.crew.send(Job::Voice(at), if low { Haste::Soon } else { Haste::Later });
-            } else if low {
+                self.crew.send(Job::Voice(at), if due { Haste::Soon } else { Haste::Later });
+            } else if due {
                 self.crew.hurry();
             }
         }
@@ -345,6 +373,79 @@ mod tests {
     fn work(sound: &Sound) {
         while let Some(job) = sound.crew.take() {
             sound.work(job);
+        }
+    }
+
+    #[test]
+    fn decode_lead_tracks_the_rate_and_keeps_one_frame_when_off() {
+        assert_eq!(room(None, 24_000), ROOM);
+        assert_eq!(room(Some(0), 48_000), FRAME);
+        assert_eq!(room(Some(150), 24_000), 3600 + FRAME - 1);
+        assert_eq!(room(Some(150), 48_000), 7200 + FRAME - 1);
+        assert_eq!(room(Some(u32::MAX), u32::MAX), 24_000 + FRAME - 1);
+    }
+
+    #[test]
+    fn an_explicit_lead_refills_after_one_frame_even_when_every_worker_is_asleep() {
+        let tuning = crate::Tuning { lead_ms: Some(150), decoder_priority_off: true, ..Default::default() };
+        let sound = Box::leak(Box::new(Sound::with_tuning(None, tuning)));
+        let data = stream(40, 19);
+        let number = queue(sound, None, 0, &data, Wave::new(0, 40 * 512, None));
+        let ahead = &sound.voices.all[number as usize / 2].ahead;
+        work(sound);
+        let full = ahead.len();
+        assert_eq!(full, 15 * FRAME);
+        sound.begin();
+        let idle = crate::crew::soon(|| sound.crew.idle());
+        let taken = sound.take_from_voice(number, FRAME, |_| {});
+        let refilled = crate::crew::soon(|| ahead.len() == full);
+        sound.stop_voice(number);
+        assert!(idle && taken == FRAME && refilled, "the first deficit must wake a worker");
+    }
+
+    #[test]
+    fn reused_voice_changes_its_target_without_retaining_the_old_audio() {
+        let sound = Sound::with_tuning(None, crate::Tuning { lead_ms: Some(150), ..Default::default() });
+        let data = stream(40, 15);
+        let mut prior = None;
+        for rate in [48_000, 24_000, 32_000, 44_100, 48_000] {
+            // SAFETY: data stays in scope until stop_voice returns.
+            let number = unsafe {
+                sound.queue_in_voice(None, 0, Wave::new(0, 40 * 512, None), &data[..], rate, rate)
+            }.unwrap();
+            if let Some(prev) = prior {
+                assert_eq!(number, prev);
+            }
+            let voice = &sound.voices.all[number as usize / 2];
+            assert_eq!(voice.ahead.len(), 0);
+            work(&sound);
+            let target = rate as usize * 150 / 1000;
+            assert!((target..target + FRAME).contains(&voice.ahead.len()));
+            sound.stop_voice(number);
+            prior = Some(number);
+        }
+    }
+
+    #[test]
+    fn requested_lead_wraps_and_preserves_every_sample() {
+        let data = stream(80, 17);
+        let whole = linear(&data);
+        for ms in [0, 60, 150, 500] {
+            let sound = Sound::with_tuning(None, crate::Tuning { lead_ms: Some(ms), ..Default::default() });
+            let number = queue(&sound, None, 0, &data, Wave::new(101, (80 * FRAME) as u32, None));
+            let voice = &sound.voices.all[number as usize / 2];
+            work(&sound);
+            let target = (48 * ms as usize).max(1);
+            assert!((target..target + FRAME).contains(&voice.ahead.len()));
+            let mut heard = Vec::new();
+            while heard.len() < whole.len() - 101 {
+                let block = take(&sound, number, 733);
+                assert!(!block.is_empty());
+                heard.extend(block);
+                work(&sound);
+            }
+            assert!(heard == whole[101..]);
+            sound.wave_over(number);
         }
     }
 

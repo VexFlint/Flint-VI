@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Keep the optional startup cache probe separate from preparation.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
@@ -13,7 +14,9 @@
 //!
 //! The driver's own is of no use to us: without it everything goes as fast. It opens it at the first pipeline it has to compile, and reads it whole. With
 //! the one of all of the game's pipelines the game stood still for two seconds, and had 3.6 GB less memory from then on. So whoever has had them compiled
-//! deletes it ([`forget`]), and what there is of it the driver has to open while the game starts, for a program nobody needs ([`wake`]).
+//! deletes it ([`forget`]). At startup [`warm`] decides whether to make a program nobody needs ([`wake`]) to open the cache early.
+pub(super) mod warm;
+
 use std::collections::BTreeSet;
 use std::ffi::c_void;
 use std::io::Read;

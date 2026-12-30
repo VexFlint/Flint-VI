@@ -62,8 +62,29 @@ fn load(path: &Path, recover: bool) -> Result<Option<Record>> {
     if !recover {
         return Ok(None);
     }
-    fs::rename(path, path.with_extension("json.bad"))?;
+    quarantine(path, &bytes)?;
     Ok(Some(Record::empty()))
+}
+
+fn quarantine(path: &Path, bytes: &[u8]) -> Result<()> {
+    let mut staged = settings::stage_write(path, bytes)?;
+
+    // Publish the synced bytes without racing a separate existence check.
+    let mut backup = path.with_extension("json.bad");
+    let mut suffix = 0u64;
+    loop {
+        match staged.persist_noclobber(&backup) {
+            Ok(_) => break,
+            Err(error) if error.error.kind() == ErrorKind::AlreadyExists => {
+                staged = error.file;
+                suffix += 1;
+                backup = path.with_extension(format!("json.bad.{suffix}"));
+            }
+            Err(error) => return Err(error.error.into()),
+        }
+    }
+    fs::remove_file(path)?;
+    Ok(())
 }
 
 #[tauri::command]
@@ -214,9 +235,32 @@ mod tests {
         }
         assert!(load(&path, false).unwrap().is_none());
         assert_eq!(fs::read(&path).unwrap(), b"{");
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
         let session = Session::start(temp.path(), Kind::Play, false, Instant::now()).unwrap();
         assert_eq!(session.initial, 0);
         assert_eq!(fs::read(temp.path().join("playtime.json.bad")).unwrap(), b"{");
+    }
+
+    #[test]
+    fn play_then_reset_preserves_both_malformed_records() {
+        let temp = tempfile::tempdir().unwrap();
+        let base = temp.path();
+        let path = base.join(FILE);
+        let first = b"{\xff\x00";
+        let second = br#"{"version":1,"totalSeconds":"#;
+
+        fs::write(&path, first).unwrap();
+        let session = Session::start(base, Kind::Play, false, Instant::now()).unwrap();
+        assert_eq!(session.initial, 0);
+        assert!(!path.exists());
+        drop(session);
+
+        fs::write(&path, second).unwrap();
+        reset(&path).unwrap();
+        assert_eq!(fs::read(base.join("playtime.json.bad")).unwrap(), first);
+        assert_eq!(fs::read(base.join("playtime.json.bad.1")).unwrap(), second);
+        let saved: Record = serde_json::from_slice(&fs::read(path).unwrap()).unwrap();
+        assert_eq!((saved.version, saved.total_seconds, saved.last_session_seconds), (VERSION, 0, 0));
     }
 
     #[test]
@@ -229,6 +273,7 @@ mod tests {
         assert!(Session::start(temp.path(), Kind::Play, false, Instant::now()).is_none());
         assert!(reset(&path).is_err());
         assert_eq!(fs::read(path).unwrap(), data);
+        assert_eq!(fs::read_dir(temp.path()).unwrap().count(), 1);
     }
 
     #[test]

@@ -2414,7 +2414,7 @@ mod tests {
         );
 
         // Validate all 16 sidecar files for the 4 promoted replacements in `shaders/replace/`.
-        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../shaders/replace");
+        let replace_dir = std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../../shaders/replace");
         for hash in ["2dc364df5d3278b8", "34fb51b8a0312e82", "940c2635dc1312f4", "f0c91b4d2578f5bf"] {
             let cbvs = super::read_cbvs(&replace_dir.join(format!("{hash}.compute.cbvs")))
                 .unwrap_or_else(|e| panic!("{hash}.cbvs: {e}"));

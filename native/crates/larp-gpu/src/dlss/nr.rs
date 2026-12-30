@@ -84,7 +84,7 @@ const PROXY_FORMAT: DXGI_FORMAT = DXGI_FORMAT_R8G8B8A8_UNORM;
 /// below the picture's).
 const MAX_RATIO: f32 = 2.0;
 
-/// Evaluations NGX refuses in a row before neural rendering is given up.
+/// Consecutive recording or evaluation failures before neural rendering is given up.
 const GIVE_UP_AFTER: u32 = 8;
 
 // Only settings.ini drives these choices. No shader preparation inputs,
@@ -695,10 +695,65 @@ impl Drop for Held {
 }
 
 /// A list of ours and its allocator, and our fence's value behind its last run.
-struct OwnList {
-    allocator: ID3D12CommandAllocator,
-    list: ID3D12GraphicsCommandList,
+struct OwnList<A = ID3D12CommandAllocator, L = ID3D12GraphicsCommandList> {
+    allocator: A,
+    list: L,
     sent: u64,
+}
+
+fn run_list<A, L, E: std::fmt::Display>(
+    lists: &mut Vec<OwnList<A, L>>,
+    sent: &mut u64,
+    finished: u64,
+    make: impl FnOnce() -> Result<OwnList<A, L>, E>,
+    record: impl FnOnce(&OwnList<A, L>) -> Result<(), E>,
+    submit: impl FnOnce(&L, u64),
+) -> bool {
+    let index = match lists.iter().position(|l| l.sent <= finished) {
+        Some(i) => i,
+        None => match make() {
+            Ok(list) => {
+                lists.push(list);
+                lists.len() - 1
+            }
+            Err(error) => {
+                tracing::warn!(%error, "DLSS neural rendering: no host list");
+                return false;
+            }
+        },
+    };
+    let own = &mut lists[index];
+    if let Err(error) = record(own) {
+        // Close can permanently invalidate the list. Its last use completed
+        // and nothing was submitted, so discard the pair on any recording error.
+        lists.remove(index);
+        tracing::warn!(%error, "DLSS neural rendering: a list of ours did not record");
+        return false;
+    }
+    submit(&own.list, *sent + 1);
+    *sent += 1;
+    own.sent = *sent;
+    true
+}
+
+#[derive(Debug, PartialEq, Eq)]
+enum Evaluation {
+    Enhanced,
+    Retry,
+    Disable,
+}
+
+fn evaluation(ran: bool, result: Option<u32>, failures: &mut u32) -> Evaluation {
+    if ran && result.is_some_and(succeeded) {
+        *failures = 0;
+        return Evaluation::Enhanced;
+    }
+    *failures += 1;
+    if result == Some(runtime::OUT_OF_DATE) || *failures >= GIVE_UP_AFTER {
+        Evaluation::Disable
+    } else {
+        Evaluation::Retry
+    }
 }
 
 /// Everything neural rendering has on the host, under one lock.
@@ -809,65 +864,45 @@ impl State {
     /// False if there was no list or it did not run.
     fn run(&mut self, host: &Host, record: impl FnOnce(&ID3D12GraphicsCommandList)) -> bool {
         let finished = self.reap();
-        let index = match self.lists.iter().position(|l| l.sent <= finished) {
-            Some(i) => i,
-            None => {
-                // SAFETY: plain object creation.
-                let made = unsafe {
-                    (|| -> windows::core::Result<OwnList> {
-                        let allocator: ID3D12CommandAllocator = host
-                            .device
-                            .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
-                        let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
-                            0,
-                            D3D12_COMMAND_LIST_TYPE_DIRECT,
-                            &allocator,
-                            None,
-                        )?;
-                        list.Close()?;
-                        Ok(OwnList {
-                            allocator,
-                            list,
-                            sent: 0,
-                        })
-                    })()
-                };
-                match made {
-                    Ok(list) => {
-                        self.lists.push(list);
-                        self.lists.len() - 1
-                    }
-                    Err(e) => {
-                        tracing::warn!(error = %e, "DLSS neural rendering: no host list");
-                        return false;
-                    }
-                }
-            }
-        };
-        let own = &mut self.lists[index];
-        // SAFETY: the list's last run has finished and `record` records into an open list.
-        let recorded = unsafe {
-            (|| -> windows::core::Result<()> {
+        run_list(
+            &mut self.lists,
+            &mut self.sent,
+            finished,
+            // SAFETY: plain object creation.
+            || unsafe {
+                let allocator: ID3D12CommandAllocator = host
+                    .device
+                    .CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT)?;
+                let list: ID3D12GraphicsCommandList = host.device.CreateCommandList(
+                    0,
+                    D3D12_COMMAND_LIST_TYPE_DIRECT,
+                    &allocator,
+                    None,
+                )?;
+                list.Close()?;
+                Ok(OwnList {
+                    allocator,
+                    list,
+                    sent: 0,
+                })
+            },
+            // SAFETY: the last run finished and record receives an open list.
+            |own| unsafe {
                 own.allocator.Reset()?;
                 own.list.Reset(&own.allocator, None)?;
                 record(&own.list);
                 own.list.Close()
-            })()
-        };
-        if let Err(error) = recorded {
-            tracing::warn!(%error, "DLSS neural rendering: a list of ours did not record");
-            return false;
-        }
-        // The queue may have accepted the list before signalling failed:
-        // what it names cannot be let go without the fence.
-        if let Err(error) = host.run_own_over_picture(&own.list, &self.fence, self.sent + 1) {
-            crate::host::fail(format_args!(
-                "DLSS neural rendering: a submitted list could not be tracked ({error})"
-            ));
-        }
-        self.sent += 1;
-        own.sent = self.sent;
-        true
+            },
+            |list, value| {
+                // The queue may have accepted the list before signalling failed:
+                // what it names cannot be let go without the fence.
+                if let Err(error) = host.run_own_over_picture(list, &self.fence, value) {
+                    crate::host::fail(format_args!(
+                        "DLSS neural rendering: a submitted list could not be tracked ({error})"
+                    ));
+                }
+            },
+        )
     }
 }
 
@@ -1390,11 +1425,10 @@ fn evaluate(
         t.submitted(s.sent, inputs.serial);
     }
     s.timer = timer;
-    match result {
-        Some(code) if ran && succeeded(code) => {
+    match evaluation(ran, result, &mut s.failures) {
+        Evaluation::Enhanced => {
             *enhanced = Some(textures.resolved.clone());
             EVALUATED.fetch_add(1, Relaxed);
-            s.failures = 0;
             s.gap = false;
             if let Some(feature) = s.feature.as_mut() {
                 feature.fresh = false;
@@ -1409,9 +1443,10 @@ fn evaluate(
                 );
             }
         }
-        refused => {
+        outcome => {
+            // A successful evaluation can still be followed by a failed Close.
+            let refused = result.filter(|&code| !succeeded(code));
             FAILED.fetch_add(1, Relaxed);
-            s.failures += 1;
             s.gap = true;
             if let Some(code) = refused.filter(|_| s.failures == 1) {
                 tracing::warn!(
@@ -1419,9 +1454,9 @@ fn evaluate(
                     "DLSS neural rendering: NGX refused an evaluation; the frame is shown as it is"
                 );
             }
-            if refused == Some(runtime::OUT_OF_DATE) {
+            if result == Some(runtime::OUT_OF_DATE) {
                 give_up(runtime::UPDATE.into());
-            } else if s.failures >= GIVE_UP_AFTER {
+            } else if outcome == Evaluation::Disable {
                 give_up(match refused {
                     Some(code) => {
                         format!("NGX refused {GIVE_UP_AFTER} evaluations in a row (last {code:#x})")
@@ -1457,6 +1492,137 @@ fn frame_region(frame: &Frame, vectors: bool) -> [u32; 2] {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn pair(id: u64, sent: u64) -> OwnList<u64, u64> {
+        OwnList {
+            allocator: id,
+            list: id,
+            sent,
+        }
+    }
+
+    #[test]
+    fn failed_close_keeps_in_flight_peer_and_recovers_with_fresh_pair() {
+        let mut lists = vec![pair(1, 4), pair(2, 5)];
+        let mut sent = 5;
+        let mut failures = 0;
+        let mut result = None;
+        let ran = run_list(
+            &mut lists,
+            &mut sent,
+            4,
+            || panic!("completed pair available"),
+            |own| {
+                assert_eq!(own.list, 1);
+                result = Some(1); // Evaluation succeeded before Close failed.
+                Err("Close")
+            },
+            |_, _| panic!("submitted a failed recording"),
+        );
+        assert!(!ran);
+        assert_eq!(evaluation(ran, result, &mut failures), Evaluation::Retry);
+        assert_eq!((sent, failures, lists.len()), (5, 1, 1));
+        let peer = &lists[0];
+        assert_eq!((peer.allocator, peer.list, peer.sent), (2, 2, 5));
+
+        let mut signals = Vec::new();
+        let ran = run_list(
+            &mut lists,
+            &mut sent,
+            4,
+            || Ok::<_, &str>(pair(3, 0)),
+            |own| {
+                assert_eq!((own.allocator, own.list), (3, 3));
+                Ok(())
+            },
+            |list, value| signals.push((*list, value)),
+        );
+        assert_eq!(signals, [(3, 6)]);
+        assert_eq!(
+            evaluation(ran, Some(1), &mut failures),
+            Evaluation::Enhanced
+        );
+        assert_eq!((sent, failures, lists.len()), (6, 0, 2));
+        assert_eq!((lists[0].sent, lists[1].sent), (5, 6));
+    }
+
+    #[test]
+    fn reset_errors_retire_only_the_selected_pair() {
+        for error in ["allocator reset", "list reset"] {
+            let mut lists = vec![pair(1, 7), pair(2, 6)];
+            let mut sent = 7;
+            assert!(!run_list(
+                &mut lists,
+                &mut sent,
+                6,
+                || panic!("completed pair available"),
+                |own| {
+                    assert_eq!((own.allocator, own.list), (2, 2));
+                    Err(error)
+                },
+                |_, _| panic!("submitted after {error} failed"),
+            ));
+            assert_eq!((sent, lists.len()), (7, 1));
+            let peer = &lists[0];
+            assert_eq!((peer.allocator, peer.list, peer.sent), (1, 1, 7));
+        }
+    }
+
+    #[test]
+    fn next_completed_pair_runs_without_allocating() {
+        let mut lists = vec![pair(1, 1), pair(2, 2), pair(3, 3)];
+        let mut sent = 3;
+        let mut signals = Vec::new();
+        for id in [1, 2] {
+            let ran = run_list(
+                &mut lists,
+                &mut sent,
+                3,
+                || panic!("completed pair available"),
+                |own| {
+                    assert_eq!(own.list, id);
+                    if id == 1 { Err("Close") } else { Ok(()) }
+                },
+                |list, value| signals.push((*list, value)),
+            );
+            assert_eq!(ran, id == 2);
+        }
+        assert_eq!(signals, [(2, 4)]);
+        assert_eq!((sent, lists.len()), (4, 2));
+        assert_eq!((lists[0].sent, lists[1].sent), (4, 3));
+    }
+
+    #[test]
+    fn eight_distinct_failed_recordings_disable_evaluation() {
+        let mut lists = Vec::new();
+        let mut sent = 0;
+        let mut failures = 0;
+        for id in 1..=8 {
+            let ran = run_list(
+                &mut lists,
+                &mut sent,
+                0,
+                || Ok(pair(id, 0)),
+                |own| {
+                    assert_eq!(own.list, id);
+                    Err("Close")
+                },
+                |_, _| panic!("submitted a failed recording"),
+            );
+            assert!(lists.is_empty());
+            assert_eq!(sent, 0);
+            let outcome = evaluation(ran, Some(1), &mut failures);
+            assert_eq!(u64::from(failures), id);
+            assert_eq!(
+                outcome,
+                if id == 8 {
+                    Evaluation::Disable
+                } else {
+                    Evaluation::Retry
+                }
+            );
+        }
+    }
 
     #[test]
     fn repeated_presents_cannot_evaluate_the_same_guides() {

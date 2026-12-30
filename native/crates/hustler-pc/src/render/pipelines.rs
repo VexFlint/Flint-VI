@@ -1,3 +1,10 @@
+// VODKA Continued, 2026-12-28. Notify the adaptive cache worker of uncached builds, pressure and long waits.
+// VODKA Continued, 2026-12-28. Adapt skuzadev's background worker limits and feedback (3b8f25be, 47fa12ac).
+// VODKA Continued, 2026-12-28. Sample successful cache loads and new builds for skuzadev's progress card (9ae1b881).
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's smooth lamp shadows (83340ca1, e4df26cc) to Native.
+// VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
+// VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Use the build compiler and shader source in the native tests.
 //! The engine's pipelines as pipelines of the card.
@@ -40,6 +47,25 @@ use windows::core::{Interface, PCSTR};
 use windows_sys::Win32::System::SystemInformation::{GlobalMemoryStatusEx, MEMORYSTATUSEX};
 use windows_sys::Win32::System::WindowsProgramming::QueryThreadCycleTime;
 
+mod admission;
+use super::driver::warm::adaptive;
+use admission::{Admission, POLL};
+pub(crate) use admission::{Pressure, headroom, pressure};
+
+pub(crate) fn reclaiming() -> bool {
+    adaptive::reclaiming()
+}
+
+mod rr_raw;
+pub(super) use rr_raw::RawReflections;
+pub(crate) use rr_raw::validate_raw;
+#[cfg(test)]
+pub(super) use rr_raw::check_states;
+
+// VODKA Continued, 2026-12-27. Use the lamp filter only with its own validated plan.
+#[path = "pack/smooth.rs"]
+mod smooth;
+pub(crate) use smooth::shadow_warning;
 use super::bindings::Bindings;
 use super::compiled::{self, Compiled, NAMELESS, Name};
 use super::desc::{Graphics, Input, Pipeline, Stage, TOPOLOGY_QUADS, TOPOLOGY_RECTANGLES};
@@ -99,8 +125,10 @@ pub struct Made {
     /// For [`Self::wait`]: whether there is the one or the other. Whoever takes the state away holds this meanwhile.
     done: Mutex<bool>,
     told: Condvar,
-    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
+    /// How urgently it was asked for: [`NOT_ASKED`], [`AHEAD`], [`SOON`] or [`NOW`]; [`BEGUN`] from the time on that a thread makes it.
     asked: AtomicU8,
+    /// When it was asked for as [`SOON`].
+    soon: OnceLock<Instant>,
     /// The thread that makes it behind the game's own threads, while it does ([`Self::hurry`]). 0: none. Written with [`Self::done`] held.
     behind: AtomicU32,
     /// What its state is made of. None: there will be none.
@@ -124,14 +152,16 @@ struct State {
 
 const NOT_ASKED: u8 = 0;
 const AHEAD: u8 = 1;
-const NOW: u8 = 2;
-const BEGUN: u8 = 3;
+/// The engine has just created it, and is about to draw with it.
+const SOON: u8 = 2;
+const NOW: u8 = 3;
+const BEGUN: u8 = 4;
 
 /// So many states stay at the most, but for those wanted lately. (In the game the driver has 0.3 MB for each. A long trip through all of the map's
 /// kinds of places draws with some 4,500, one place with 1,500.)
 pub(crate) const KEPT: usize = 4096;
 /// Whoever waits for a pipeline this long sees it.
-const LONG: Duration = Duration::from_millis(20);
+pub(super) const LONG: Duration = Duration::from_millis(20);
 /// How many of those are told of.
 const TOLD: u64 = 64;
 
@@ -170,9 +200,15 @@ impl Made {
         Some(&self.there()?.state)
     }
 
+    // Adapted from TrustNo1/Darner b34f30b1 (GPL-3.0-or-later).
     fn there(&self) -> Option<&State> {
         // SAFETY: a box of [`Self::finish`]'s, or null. Who takes it away lets nobody have it who may still use it ([`Pipelines::turn`]).
-        unsafe { self.state.load(Ordering::SeqCst).as_ref() }
+        let now = || unsafe { self.state.load(Ordering::SeqCst).as_ref() };
+        // A draw can see null while take checks for recent use. Wait for it to restore or retire the state.
+        now().or_else(|| {
+            let _whole = lock(&self.done);
+            now()
+        })
     }
 
     /// Sets the pipeline state in `list`. False: there is none (yet).
@@ -209,15 +245,44 @@ impl Made {
         }
     }
 
+    /// When it was asked for, if that was because the engine had created it during play ([`Pipelines::soon`]).
+    pub(super) fn asked_soon(&self) -> Option<Instant> {
+        self.soon.get().copied()
+    }
+
     /// Why there is no pipeline state and never will be.
     pub fn failed(&self) -> Option<&str> {
         self.failed.get().map(String::as_str)
     }
 
+    fn request(&self, urgency: u8, asked: &AtomicU64, failed: &AtomicU64) -> bool {
+        let whole = lock(&self.done);
+        let before = self.asked.fetch_max(urgency, Ordering::AcqRel);
+        if before < SOON && urgency == SOON {
+            let _ = self.soon.set(Instant::now());
+        }
+        if before == BEGUN && urgency == NOW {
+            self.hurry(&whole);
+        }
+        // Account for an initial refusal before a draw can promote this
+        // request and a worker can report a later failure of its own.
+        if before == NOT_ASKED && before < urgency {
+            asked.fetch_add(1, Ordering::AcqRel);
+            if self.failed().is_some() {
+                failed.fetch_add(1, Ordering::AcqRel);
+            }
+        }
+        before < urgency
+    }
+
     /// [`Self::state`], after waiting for it up to `most`. None when it failed or takes longer.
     pub fn wait(&self, most: Duration) -> Option<&ID3D12PipelineState> {
         let done = lock(&self.done);
-        drop(self.told.wait_timeout_while(done, most, |done| !*done));
+        let waited = self.told.wait_timeout_while(done, most, |done| !*done);
+        if most >= Duration::from_secs(1) && waited.as_ref().is_ok_and(|(_, wait)| wait.timed_out()) {
+            adaptive::long_wait();
+        }
+        drop(waited);
         self.state()
     }
 
@@ -240,8 +305,8 @@ impl Made {
     /// for ahead of its time first: the thread that makes things ahead may be the one to come to it.)
     fn begin(&self) -> Option<bool> {
         let _whole = lock(&self.done);
-        let before = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | NOW).then_some(BEGUN)).ok()?;
-        if before == AHEAD {
+        let before = self.asked.fetch_update(Ordering::AcqRel, Ordering::Acquire, |a| matches!(a, AHEAD | SOON | NOW).then_some(BEGUN)).ok()?;
+        if before != NOW {
             // SAFETY: this thread's own number.
             self.behind.store(unsafe { GetCurrentThreadId() }, Ordering::Relaxed);
         }
@@ -285,12 +350,12 @@ impl Made {
     /// Takes the state away, unless a draw wanted it after turn `until`. It can be asked for again then.
     fn take(&self, until: u32) -> Option<Box<State>> {
         meanwhile(0);
-        // (A draw that finds none meanwhile comes to this lock too, in [`Shared::ask`].)
         let mut done = lock(&self.done);
         let state = self.state.swap(std::ptr::null_mut(), Ordering::SeqCst);
         if state.is_null() {
             return None;
         }
+        meanwhile(2);
         if self.last.load(Ordering::SeqCst) > until {
             self.state.store(state, Ordering::SeqCst);
             return None;
@@ -320,6 +385,7 @@ impl Made {
             done: Mutex::new(false),
             told: Condvar::new(),
             asked: AtomicU8::new(NOT_ASKED),
+            soon: OnceLock::new(),
             behind: AtomicU32::new(0),
             recipe,
             name,
@@ -365,14 +431,60 @@ pub struct Pipelines {
     most: usize,
 }
 
+/// Work seen since the panel worker last sampled the live queue.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub(crate) struct ShaderWork {
+    pub loading: bool,
+    pub building: bool,
+    pub pressure: Option<Pressure>,
+}
+
+#[derive(Default)]
+struct Activity(AtomicU8);
+
+impl Activity {
+    const LOAD: u8 = 1;
+    const BUILD: u8 = 2;
+
+    fn record(&self, from_disk: bool) {
+        let bit = if from_disk { Self::LOAD } else { Self::BUILD };
+        if self.0.load(Ordering::Relaxed) & bit == 0 {
+            self.0.fetch_or(bit, Ordering::Release);
+        }
+    }
+
+    fn take(&self) -> ShaderWork {
+        let bits = self.0.swap(0, Ordering::Acquire);
+        ShaderWork { loading: bits & Self::LOAD != 0, building: bits & Self::BUILD != 0, pressure: None }
+    }
+
+    fn sample(&self, mut progress: impl FnMut() -> (u64, u64)) -> (u64, u64, ShaderWork) {
+        let mut counts = progress();
+        let work = self.take();
+        // A new batch can start after the empty read. Check again before
+        // treating its first successful load as part of the drained batch.
+        if counts.1 == 0 && work != ShaderWork::default() {
+            counts = progress();
+        }
+        (counts.0, counts.1, work)
+    }
+}
+
 struct Shared {
     device: ID3D12Device2,
     pack: Arc<Pack>,
+    // These five are prepared together only on request. Keep them separate
+    // from stock lookups and alive until the renderer releases its device.
+    raw_reflections: OnceLock<Result<RawReflections, String>>,
+    // Present only after the driver accepted the replacement. Hand off the first
+    // PSO once. Subsequent requests, including eviction, use the usual cache.
+    smooth: Option<Mutex<Option<(ID3D12PipelineState, bool)>>>,
     compiled: Option<Compiled>,
     /// Set where pipelines are only finished for later ([`Pipelines::finishing`]).
     finished: OnceLock<Finished>,
     /// The most threads that make things ahead at a time: a draw that waits finds another.
     most_ahead: usize,
+    warning: AtomicU32,
     formats: Formats,
     /// By [`key`].
     all: Mutex<HashMap<Vec<u8>, Arc<Made>>>,
@@ -382,6 +494,8 @@ struct Shared {
     /// Something is in the queues, or it is over.
     work: Condvar,
     asked: AtomicU64,
+    /// Workers actually making a state. Counting both queues would count promoted jobs twice.
+    making: AtomicU64,
     made: AtomicU64,
     failed: AtomicU64,
     /// Those [`Pipelines::keep`] had to leave for a reason that passes.
@@ -390,6 +504,7 @@ struct Shared {
     longest_micros: AtomicU64,
     from_disk: AtomicU64,
     from_disk_micros: AtomicU64,
+    activity: Activity,
     /// The log has the first pipeline that cannot be kept.
     said: AtomicBool,
     /// Those a draw waited [`LONG`] for.
@@ -407,10 +522,75 @@ struct Shared {
 #[derive(Default)]
 struct Queues {
     now: VecDeque<Arc<Made>>,
+    soon: VecDeque<Arc<Made>>,
     ahead: VecDeque<Arc<Made>>,
     /// Threads that make something ahead now.
     at_ahead: usize,
+    admission: Admission,
     over: bool,
+}
+
+impl Queues {
+    fn report_waiting(warning: &AtomicU32, pressure: Option<Pressure>) {
+        let next = pressure.map_or(0, Pressure::encode);
+        if warning.swap(next, Ordering::Release) != next && pressure.is_some_and(|p| !p.commit && p.slots == 1) {
+            adaptive::critical();
+        }
+    }
+
+    // A draw can promote a request while its original entry is still here.
+    // Only unclaimed background jobs can be waiting for a memory slot.
+    fn skip_promoted(&mut self) {
+        for (queue, urgency) in [(&mut self.soon, SOON), (&mut self.ahead, AHEAD)] {
+            while queue.front().is_some_and(|made| made.asked.load(Ordering::Acquire) != urgency) {
+                queue.pop_front();
+            }
+        }
+    }
+
+    /// Whether nothing waits that no draw wants yet.
+    fn no_background(&self) -> bool {
+        self.soon.is_empty() && self.ahead.is_empty()
+    }
+
+    /// Queued draws always go first, even when all background slots are busy.
+    fn take(&mut self, ceiling: usize, warning: &AtomicU32, now: Instant, read: impl FnOnce() -> Option<(u64, u64)>) -> Option<(Arc<Made>, bool)> {
+        if !self.no_background() {
+            self.skip_promoted();
+            if self.no_background() {
+                warning.store(0, Ordering::Release);
+                if self.at_ahead == 0 {
+                    self.admission = Admission::default();
+                }
+            }
+        }
+        if let Some(made) = self.now.pop_front() {
+            return Some((made, false));
+        }
+        if self.no_background() {
+            return None;
+        }
+        // A pool constructed without workers is drained by hand in tests.
+        let (slots, pressure) = if ceiling == usize::MAX { (ceiling, None) } else { self.admission.budget(ceiling, now, read) };
+        if self.at_ahead >= slots {
+            Self::report_waiting(warning, pressure);
+            return None;
+        }
+        // What the engine has just created comes before what is made ahead.
+        let made = self.soon.pop_front().or_else(|| self.ahead.pop_front())?;
+        self.at_ahead += 1;
+        self.skip_promoted();
+        let waiting = pressure.filter(|_| !self.no_background() && self.at_ahead >= slots);
+        Self::report_waiting(warning, waiting);
+        Some((made, true))
+    }
+
+    fn completed_ahead(&mut self) {
+        self.at_ahead -= 1;
+        if self.at_ahead == 0 && self.no_background() {
+            self.admission = Admission::default();
+        }
+    }
 }
 
 /// A lock whose holder panicked is as good as before: nothing here is left half changed.
@@ -426,18 +606,32 @@ impl Pipelines {
 
     /// The same, which keeps what the driver makes.
     pub(crate) fn with(device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>) -> Result<Self, String> {
-        let shared = Arc::new(Shared {
+        Self::with_shadows(device, pack, threads, compiled, crate::settings::smooth_shadows())
+    }
+
+    fn with_shadows(
+        device: &ID3D12Device, pack: Arc<Pack>, threads: usize, compiled: Option<Compiled>, shadows: bool,
+    ) -> Result<Self, String> {
+        let mut shared = Shared {
             device: device.cast().map_err(|e| format!("a device without pipeline streams: {e}"))?,
             pack,
+            raw_reflections: OnceLock::new(),
+            smooth: None,
             compiled,
             finished: OnceLock::new(),
-            most_ahead: if threads > 2 { threads - 2 } else { usize::MAX },
+            most_ahead: match threads {
+                0 => usize::MAX,
+                1 | 2 => threads,
+                _ => threads - 2,
+            },
+            warning: AtomicU32::new(0),
             formats: Formats::of(device),
             all: Mutex::default(),
             signatures: Mutex::default(),
             queues: Mutex::default(),
             work: Condvar::new(),
             asked: AtomicU64::new(0),
+            making: AtomicU64::new(0),
             made: AtomicU64::new(0),
             failed: AtomicU64::new(0),
             another_time: AtomicU64::new(0),
@@ -445,6 +639,7 @@ impl Pipelines {
             longest_micros: AtomicU64::new(0),
             from_disk: AtomicU64::new(0),
             from_disk_micros: AtomicU64::new(0),
+            activity: Activity::default(),
             said: AtomicBool::new(false),
             long: AtomicU64::new(0),
             turn: AtomicU32::new(1),
@@ -452,7 +647,9 @@ impl Pipelines {
             going: Mutex::default(),
             gone: AtomicU64::new(0),
             again: AtomicU64::new(0),
-        });
+        };
+        shared.smooth = smooth::prepare(&shared, shadows).map(|state| Mutex::new(Some(state)));
+        let shared = Arc::new(shared);
         let start = |n| {
             let shared = shared.clone();
             std::thread::Builder::new().name(format!("pipelines {n}")).spawn(move || shared.make_all()).map_err(|e| format!("a thread for pipelines: {e}"))
@@ -488,6 +685,39 @@ impl Pipelines {
     /// [`Self::get`] for a pipeline a later draw may want: made when nothing else is to do.
     pub fn prepare(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
         self.shared.ask(of, quad, AHEAD)
+    }
+
+    // The advisor samples off the renderer. A queue count must not lock
+    // or traverse the signature cache as a full statistics report does.
+    pub(crate) fn progress(&self) -> (u64, u64) {
+        let s = &*self.shared;
+        let [made, failed, asked] = [&s.made, &s.failed, &s.asked].map(|n| n.load(Ordering::Acquire));
+        let finished = made + failed;
+        (finished, asked.saturating_sub(finished))
+    }
+
+    /// [`Self::prepare`] for one the engine has just created during play: before all that is made ahead, by as many threads as may do that at a time.
+    pub(super) fn soon(&self, of: &Pipeline, quad: bool) -> Arc<Made> {
+        self.shared.ask(of, quad, SOON)
+    }
+
+    /// Only the progress card consumes the activity window. F9 and the
+    /// advisor read progress independently without clearing it.
+    pub(super) fn shader_progress(&self) -> (u64, u64, ShaderWork) {
+        let (done, pending, mut work) = self.shared.activity.sample(|| self.progress());
+        if pending > 0 {
+            work.pressure = Pressure::decode(self.shared.warning.load(Ordering::Acquire));
+        }
+        (done, pending, work)
+    }
+
+    /// VODKA Continued, 2026-12-27. F9 reads counters only, never the queue or signature locks.
+    pub(super) fn panel_counts(&self) -> [u64; 3] {
+        let s = &self.shared;
+        // Normal counts all successful builds and loads since launch (skuzadev, 47fa12ac).
+        let [made, failed, asked, making] = [&s.made, &s.failed, &s.asked, &s.making].map(|v| v.load(Ordering::Relaxed));
+        let pending = asked.saturating_sub(made + failed);
+        [made, making, pending.saturating_sub(making)]
     }
 
     pub fn stats(&self) -> Stats {
@@ -648,8 +878,8 @@ impl Drop for Pipelines {
         let left: Vec<Arc<Made>> = {
             let mut q = lock(&self.shared.queues);
             q.over = true;
-            let Queues { now, ahead, .. } = &mut *q;
-            now.drain(..).chain(ahead.drain(..)).collect()
+            let Queues { now, soon, ahead, .. } = &mut *q;
+            now.drain(..).chain(soon.drain(..)).chain(ahead.drain(..)).collect()
         };
         self.shared.work.notify_all();
         for t in self.threads.drain(..) {
@@ -684,29 +914,16 @@ impl Shared {
             // (Outside the lock, so two threads may have made the same one: the first in stays.)
             lock(&self.all).entry(key).or_insert(fresh).clone()
         });
-        let before = {
-            // (Its state is being taken away now, perhaps: that is over, or not begun, with this.)
-            let whole = lock(&made.done);
-            let before = made.asked.fetch_max(urgency, Ordering::AcqRel);
-            if before == BEGUN && urgency == NOW {
-                made.hurry(&whole);
+        if made.request(urgency, &self.asked, &self.failed) && made.failed().is_none() {
+            // One less urgent so far stands in that queue too: whoever comes to it second finds it begun.
+            let mut q = lock(&self.queues);
+            match urgency {
+                NOW => q.now.push_back(made.clone()),
+                SOON => q.soon.push_back(made.clone()),
+                _ => q.ahead.push_back(made.clone()),
             }
-            before
-        };
-        if before < urgency {
-            if before == NOT_ASKED {
-                self.asked.fetch_add(1, Ordering::AcqRel);
-                if made.failed().is_some() {
-                    self.failed.fetch_add(1, Ordering::AcqRel);
-                }
-            }
-            if made.failed().is_none() {
-                // One made ahead so far stands in the other queue too: whoever comes to it second finds it begun.
-                let mut q = lock(&self.queues);
-                if urgency == NOW { q.now.push_back(made.clone()) } else { q.ahead.push_back(made.clone()) }
-                drop(q);
-                self.work.notify_one();
-            }
+            drop(q);
+            self.work.notify_one();
         }
         made
     }
@@ -719,7 +936,14 @@ impl Shared {
 
     /// What a pipeline reads, and what it is made of.
     fn recipe(&self, of: &Pipeline, quad: bool) -> Result<(Arc<Plan>, Recipe), String> {
-        let programs = Programs::of(&self.pack, of, quad)?;
+        let mut programs = Programs::of(&self.pack, of, quad)?;
+        if self.smooth.is_some() && of.compute == Some(smooth::HASH) && !quad && of.graphics.is_none() {
+            smooth::select(&mut programs)?;
+        }
+        self.for_programs(of, quad, programs)
+    }
+
+    fn for_programs(&self, of: &Pipeline, quad: bool, programs: Programs) -> Result<(Arc<Plan>, Recipe), String> {
         let inputs = programs.first.stage == Stage::Vertex && of.graphics.as_ref().is_some_and(|g| !g.inputs.is_empty());
         let mut stages = vec![(programs.first.stage, &*programs.first.bindings)];
         match &programs.pixel {
@@ -778,39 +1002,52 @@ impl Shared {
             go_at(if ahead { THREAD_PRIORITY_BELOW_NORMAL } else { THREAD_PRIORITY_NORMAL });
             self.make_one(&made);
             if ahead {
-                lock(&self.queues).at_ahead -= 1;
+                lock(&self.queues).completed_ahead();
                 // (Whoever left the next one to others because too many were at it.)
                 self.work.notify_one();
             }
         }
     }
 
-    /// The first of what draws want, else the first of what is made ahead (then `true` beside it). Waits for one; none when it is over.
+    /// The first of what draws want, else the first of what the engine has just created or of what is made ahead (then `true` beside it). Waits for one; none when it is over.
     fn next(&self) -> Option<(Arc<Made>, bool)> {
         let mut q = lock(&self.queues);
         loop {
             if q.over {
                 return None;
             }
-            if let Some(made) = q.now.pop_front() {
-                return Some((made, false));
+            if let Some(job) = q.take(self.most_ahead, &self.warning, Instant::now(), headroom) {
+                return Some(job);
             }
-            if q.at_ahead < self.most_ahead
-                && let Some(made) = q.ahead.pop_front()
-            {
-                q.at_ahead += 1;
-                return Some((made, true));
-            }
-            q = self.work.wait(q).unwrap_or_else(PoisonError::into_inner);
+            q = if q.no_background() {
+                self.work.wait(q).unwrap_or_else(PoisonError::into_inner)
+            } else {
+                // Recovery can happen while every active driver call is still pending.
+                self.work.wait_timeout(q, POLL).unwrap_or_else(PoisonError::into_inner).0
+            };
         }
     }
 
     fn make_one(&self, made: &Arc<Made>) {
         let Some(recipe) = made.recipe.as_ref() else { return };
         let Some(now) = made.take_on() else { return };
+        self.making.fetch_add(1, Ordering::Relaxed);
         let (began, at_work) = (Instant::now(), AtWork::now());
         // (A panic, whatever it were, must not leave a draw waiting for ever.)
-        let make = || recipe.make(&self.device, &self.pack, self.compiled.as_ref());
+        let make = || {
+            if recipe.programs.smooth && let Some(state) = self.smooth.as_ref().and_then(|slot| lock(slot).take()) {
+                return Ok(state);
+            }
+            // A prevalidated smooth state above was made before this batch.
+            // A rejected cache blob that had to be rebuilt counts as a build.
+            recipe.make(&self.device, &self.pack, self.compiled.as_ref())
+                .inspect(|(_, from_disk)| {
+                    self.activity.record(*from_disk);
+                    if !from_disk {
+                        adaptive::created();
+                    }
+                })
+        };
         let result = std::panic::catch_unwind(std::panic::AssertUnwindSafe(make)).unwrap_or_else(|_| Err("its making panicked".to_owned()));
         let micros = began.elapsed().as_micros() as u64;
         if now && began.elapsed() >= LONG && self.long.fetch_add(1, Ordering::AcqRel) < TOLD {
@@ -832,6 +1069,7 @@ impl Shared {
         self.longest_micros.fetch_max(micros, Ordering::AcqRel);
         let there = result.is_ok();
         if there { &self.made } else { &self.failed }.fetch_add(1, Ordering::AcqRel);
+        self.making.fetch_sub(1, Ordering::Relaxed);
         if made.went.swap(false, Ordering::AcqRel) {
             self.again.fetch_add(1, Ordering::AcqRel);
         }
@@ -948,6 +1186,7 @@ enum Pixel {
 }
 
 struct Programs {
+    smooth: bool,
     first: Shader,
     pixel: Pixel,
 }
@@ -978,20 +1217,21 @@ impl Programs {
             None if quad => Pixel::MaskAlone,
             None => Pixel::None,
         };
-        Ok(Self { first: shader(stage, hash)?, pixel })
+        Ok(Self { smooth: false, first: shader(stage, hash)?, pixel })
     }
 
     /// The code of the first program and of the pixel program, in the forms that fit each other. An error says what does not.
-    fn code(&self, pack: &Pack) -> Result<(Code, Option<Taken>), String> {
+    fn code(&self, pack: &Pack) -> Result<(Taken, Option<Taken>), String> {
         let first = &self.first;
         let mesh = first.stage == Stage::Mesh;
         let pixel = match &self.pixel {
-            Pixel::None => return Ok((first.code.clone(), None)),
+            Pixel::None if self.smooth => return Ok((Taken::Smooth, None)),
+            Pixel::None => return Ok((Taken::Of(first.code.clone()), None)),
             Pixel::Of(p) => Taken::Of(p.code.clone()),
             Pixel::MaskAlone => Taken::MaskAlone,
         };
         let Some(why) = values::misfit(&values::handed_on(&first.code)?, &values::taken(&pixel)?, mesh) else {
-            return Ok((first.code.clone(), Some(pixel)));
+            return Ok((Taken::Of(first.code.clone()), Some(pixel)));
         };
         // A mesh program that hands on too much for its usual form: the one joined with this pixel program.
         let mut forms = joined::forms(first.hash).filter(|_| mesh).peekable();
@@ -1010,12 +1250,13 @@ impl Programs {
                 own = Some((handed.len(), code));
             }
         }
-        own.map(|(_, code)| (code, Some(Taken::Of(pixel)))).ok_or_else(|| format!("no joined form of the mesh program fits; its usual form: {why}"))
+        own.map(|(_, code)| (Taken::Of(code), Some(Taken::Of(pixel)))).ok_or_else(|| format!("no joined form of the mesh program fits; its usual form: {why}"))
     }
 }
 
-/// The pixel program's code.
+/// A packed program or a built-in shader with its own root signature.
 enum Taken {
+    Smooth,
     Of(Code),
     MaskAlone,
 }
@@ -1026,6 +1267,7 @@ impl std::ops::Deref for Taken {
     fn deref(&self) -> &[u8] {
         match self {
             Self::Of(code) => code,
+            Self::Smooth => smooth::CODE,
             Self::MaskAlone => QUAD_MASK_SHADER,
         }
     }
@@ -1325,6 +1567,127 @@ pub(super) fn key(p: &Pipeline, quad: bool) -> Vec<u8> {
 
 #[cfg(test)]
 pub(crate) mod tests {
+    fn queued_job(id: Name) -> Arc<Made> {
+        let job = Arc::new(Made::refused("test".into(), id));
+        job.asked.store(AHEAD, Ordering::Release);
+        job
+    }
+
+    #[test]
+    fn background_promotion_counts_a_worker_failure_once_before_another_request() {
+        let new = || {
+            let plan = Arc::new(Plan { slot_entries: Vec::new(), system: None, stages: Vec::new(), dwords: 0 });
+            Made::new(plan, None, Rectangles::No, None, NAMELESS)
+        };
+        let (asked, failed) = (AtomicU64::new(0), AtomicU64::new(0));
+        let first = new();
+        // Suspend the initial requester before it adds its queue entry.
+        assert!(first.request(AHEAD, &asked, &failed));
+        assert!(first.request(NOW, &asked, &failed));
+        assert_eq!(first.begin(), Some(true));
+        failed.fetch_add(1, Ordering::AcqRel);
+        first.finish(Err("worker failed".into()));
+        assert!(first.failed().is_some());
+        assert!(new().request(AHEAD, &asked, &failed));
+        assert_eq!((asked.load(Ordering::Acquire), failed.load(Ordering::Acquire)), (2, 1));
+        let refused = Made::refused("no recipe".into(), NAMELESS);
+        assert!(refused.request(AHEAD, &asked, &failed));
+        assert!(refused.request(NOW, &asked, &failed));
+        assert_eq!((asked.load(Ordering::Acquire), failed.load(Ordering::Acquire)), (3, 2));
+    }
+
+    #[test]
+    fn background_promotions_clear_the_warning_while_one_job_is_still_running() {
+        let mut q = Queues::default();
+        let warning = AtomicU32::new(0);
+        let now = Instant::now();
+        q.ahead.extend((1..=10).map(queued_job));
+        assert!(q.take(6, &warning, now, || Some((0, 12 << 30))).unwrap().1);
+        assert_ne!(warning.load(Ordering::Relaxed), 0);
+        for job in &q.ahead {
+            job.asked.store(NOW, Ordering::Release);
+            q.now.push_back(job.clone());
+        }
+        for id in 2..=10 {
+            let (draw, ahead) = q.take(6, &warning, now, || unreachable!()).unwrap();
+            assert_eq!((draw.name, ahead), (id, false));
+            draw.asked.store(BEGUN, Ordering::Release);
+            assert_eq!(warning.load(Ordering::Relaxed), 0);
+        }
+        assert!(q.ahead.is_empty() && q.at_ahead == 1);
+        q.completed_ahead();
+        let stale = queued_job(12);
+        stale.asked.store(BEGUN, Ordering::Release);
+        q.ahead.extend([queued_job(11), stale]);
+        assert!(q.take(6, &warning, now, || Some((0, 12 << 30))).unwrap().1);
+        assert!(q.ahead.is_empty() && warning.load(Ordering::Relaxed) == 0);
+    }
+
+    #[test]
+    fn background_limits_leave_draws_free_and_clear_with_the_queue() {
+        let mut q = Queues::default();
+        let warning = AtomicU32::new(0);
+        let now = Instant::now();
+        let job = queued_job;
+        q.ahead.extend([job(1), job(2), job(3)]);
+        let first = q.take(6, &warning, now, || Some((0, 12 << 30))).unwrap();
+        assert_eq!((first.0.name, first.1), (1, true));
+        assert_eq!(Pressure::decode(warning.load(Ordering::Relaxed)), Some(Pressure { slots: 1, workers: 6, commit: true }));
+        assert!(q.take(6, &warning, now, || unreachable!()).is_none());
+        q.now.push_back(job(4));
+        let draw = q.take(6, &warning, now + POLL, || unreachable!()).unwrap();
+        assert_eq!((draw.0.name, draw.1), (4, false));
+        let healthy = || Some((12 << 30, 12 << 30));
+        let second = q.take(6, &warning, now + POLL, healthy).unwrap();
+        assert_eq!((second.0.name, second.1), (2, true));
+        assert_eq!(warning.load(Ordering::Relaxed), 0);
+        assert!(q.take(6, &warning, now + POLL, healthy).is_none());
+        q.completed_ahead();
+        assert_eq!(q.take(6, &warning, now + POLL, healthy).unwrap().0.name, 3);
+        q.completed_ahead();
+        q.completed_ahead();
+        q.ahead.extend([job(5), job(6), job(7)]);
+        for id in 5..=7 {
+            assert_eq!(q.take(6, &warning, now + POLL, healthy).unwrap().0.name, id);
+        }
+    }
+
+    #[test]
+    fn progress_samples_a_new_batch_that_started_after_the_empty_read() {
+        let activity = super::Activity::default();
+        let mut reads = 0;
+        let first = activity.sample(|| {
+            reads += 1;
+            if reads == 1 {
+                activity.record(true);
+                (40, 0)
+            } else {
+                (41, 9)
+            }
+        });
+        assert_eq!(first, (41, 9, super::ShaderWork { loading: true, building: false, pressure: None }));
+        assert_eq!(reads, 2);
+        let idle = activity.sample(|| { reads += 1; (50, 0) });
+        assert_eq!(idle, (50, 0, super::ShaderWork::default()));
+        assert_eq!(reads, 3);
+    }
+
+    #[test]
+    fn progress_samples_each_kind_of_pipeline_work_only_once() {
+        let activity = super::Activity::default();
+        let idle = super::ShaderWork::default();
+        assert_eq!(activity.take(), idle);
+        activity.record(true);
+        activity.record(true);
+        assert_eq!(activity.take(), super::ShaderWork { loading: true, building: false, pressure: None });
+        activity.record(false);
+        activity.record(true);
+        assert_eq!(activity.take(), super::ShaderWork { loading: true, building: true, pressure: None });
+        assert_eq!(activity.take(), idle);
+        activity.record(false);
+        assert_eq!(activity.take(), super::ShaderWork { loading: false, building: true, pressure: None });
+    }
+
     /// Without a card: an error like "there is no memory" is not the pipeline's fault, a wrong description is.
     #[test]
     fn what_passes_and_what_is_wrong_for_good() {
@@ -1349,9 +1712,7 @@ pub(crate) mod tests {
     use crate::d3d::tests::{buffer, mapped, transition};
     use windows::Win32::Graphics::Dxgi::{CreateDXGIFactory2, DXGI_CREATE_FACTORY_FLAGS, IDXGIAdapter1, IDXGIFactory4};
 
-    // -------------------------------------------------------------------
     // Without a card.
-    // -------------------------------------------------------------------
 
     fn described(vertex: u64, pixel: Option<u64>, graphics: Graphics) -> Pipeline {
         Pipeline { compute: None, mesh: None, vertex: Some(vertex), pixel, graphics: Some(graphics) }
@@ -1487,9 +1848,7 @@ pub(crate) mod tests {
         assert_eq!((s.0[4], s.0[8] >> 32, s.0.len()), (15 | 62 << 32, 1, 9));
     }
 
-    // -------------------------------------------------------------------
     // On this machine's card (skipped where there is none, or no compiler for the small programs).
-    // -------------------------------------------------------------------
 
     fn shader_output() -> std::path::PathBuf {
         static N: AtomicU64 = AtomicU64::new(0);
@@ -1594,6 +1953,7 @@ pub(crate) mod tests {
         let c = pipelines.get(&described(V_CORNERS, None, Graphics { topology: TOPOLOGY_RECTANGLES, ..g }), false);
         assert!(Arc::ptr_eq(&a.plan, &c.plan) && !Arc::ptr_eq(&a, &c));
         assert_eq!((a.rectangles, c.rectangles), (Rectangles::No, Rectangles::GeometryStage));
+        assert_eq!(pipelines.progress(), (0, 4));
         assert_eq!(pipelines.stats(), Stats { waiting: 4, signatures: 2, plans: 2, ..Stats::default() });
     }
 
@@ -1609,15 +1969,46 @@ pub(crate) mod tests {
         assert!(Arc::ptr_eq(&pipelines.get(&with_mask(3), false), &ahead[2]));
         pipelines.get(&with_mask(3), false);
         pipelines.prepare(&with_mask(9), false);
-        let order: Vec<(Arc<Made>, bool)> = (0..5).map(|_| pipelines.shared.next().unwrap()).collect();
-        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true), (&ahead[2], true)]) {
+        assert_eq!(pipelines.panel_counts(), [0, 0, 4]);
+        let order: Vec<(Arc<Made>, bool)> = (0..4).map(|_| pipelines.shared.next().unwrap()).collect();
+        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip([(&wanted, false), (&ahead[2], false), (&ahead[0], true), (&ahead[1], true)]) {
             assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
             pipelines.shared.make_one(made);
         }
-        // Made once though it came twice.
+        assert!(lock(&pipelines.shared.queues).ahead.is_empty());
+        assert_eq!(pipelines.panel_counts(), [4, 0, 0]);
         let stats = pipelines.stats();
         assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
+        assert_eq!(pipelines.progress(), (stats.made + stats.failed, stats.waiting));
         assert!(ahead.iter().all(|m| m.state().is_some()) && lock(&pipelines.shared.queues).now.is_empty());
+    }
+
+    /// What the engine creates during play goes before what is made ahead, behind what a draw waits for, and a draw that comes to it hurries it.
+    #[test]
+    fn what_the_engine_has_just_created_is_made_before_the_rest() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let (Some(device), Some(pack)) = (device(), small_pack("soon")) else { return };
+        let pipelines = Pipelines::new(&device, pack, 0).unwrap();
+        let with_mask = |sample_mask| described(V_TRIANGLE, None, Graphics { sample_mask, ..depth_alone() });
+        let ahead = [1, 2].map(|n| pipelines.prepare(&with_mask(n), false));
+        // The second was asked for ahead before; the third a draw wants meanwhile.
+        let soon = [5, 2, 6].map(|n| pipelines.soon(&with_mask(n), false));
+        let wanted = pipelines.get(&with_mask(6), false);
+        assert!(Arc::ptr_eq(&wanted, &soon[2]) && Arc::ptr_eq(&ahead[1], &soon[1]));
+        let order: Vec<(Arc<Made>, bool)> = (0..4).map(|_| pipelines.shared.next().unwrap()).collect();
+        // Where one stood before it became more urgent it is passed over.
+        let want = [(&wanted, false), (&soon[0], true), (&soon[1], true), (&ahead[0], true)];
+        for ((made, was_ahead), (want, ahead_too)) in order.iter().zip(want) {
+            assert!(Arc::ptr_eq(made, want) && *was_ahead == ahead_too);
+            pipelines.shared.make_one(made);
+        }
+        let stats = pipelines.stats();
+        assert_eq!((stats.made, stats.failed, stats.waiting), (4, 0, 0));
+        assert!(soon.iter().all(|m| m.state().is_some() && m.asked_soon().is_some()) && ahead[0].asked_soon().is_none());
+        // Asked for once more it is not made again.
+        pipelines.soon(&with_mask(1), false);
+        let q = lock(&pipelines.shared.queues);
+        assert!(q.now.is_empty() && q.soon.is_empty() && q.ahead.is_empty());
     }
 
     #[test]
@@ -1819,7 +2210,7 @@ pub(crate) mod tests {
 
     thread_local! {
         /// What this thread does once at each place of [`meanwhile`].
-        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 2]> = const { std::cell::RefCell::new([None, None]) };
+        pub(super) static MEANWHILE: std::cell::RefCell<[Option<Box<dyn FnOnce()>>; 3]> = const { std::cell::RefCell::new([None, None, None]) };
     }
 
     #[test]
@@ -1844,10 +2235,24 @@ pub(crate) mod tests {
                 *lock(&had) = made.state().unwrap().as_raw() as usize;
             }
         };
-        MEANWHILE.set([Some(Box::new(draw)), None]);
+        MEANWHILE.set([Some(Box::new(draw)), None, None]);
         turns(1);
         assert!(MEANWHILE.with_borrow(|m| m[0].is_none()), "nobody looked for idle ones");
         assert_eq!((made.state().map_or(0, |s| s.as_raw() as usize), going(), pipelines.stats().gone), (*lock(&had), 0, 0));
+        turns(STAYS - 1);
+        assert!(made.state().is_some() && going() == 0);
+        // A draw comes while it is out only to see whether it can go: it has it all the same, whether it asks or only looks.
+        let (drew, how) = std::sync::mpsc::channel();
+        let draw = {
+            let (pipelines, made) = (pipelines.clone(), made.clone());
+            move || {
+                std::thread::spawn(move || drew.send((pipelines.want(&made), made.state().is_some())).unwrap());
+                std::thread::sleep(Duration::from_millis(100));
+            }
+        };
+        MEANWHILE.set([None, None, Some(Box::new(draw))]);
+        turns(1);
+        assert_eq!((how.recv().unwrap(), going(), pipelines.stats().gone), ((true, true), 0, 0));
         turns(STAYS - 1);
         assert!(made.state().is_some() && going() == 0);
         // A draw comes when nobody can keep it any more: it asks for it, and does not miss that it has to be made again.
@@ -1864,7 +2269,7 @@ pub(crate) mod tests {
                 std::thread::sleep(Duration::from_millis(100));
             }
         };
-        MEANWHILE.set([None, Some(Box::new(draw))]);
+        MEANWHILE.set([None, Some(Box::new(draw)), None]);
         turns(1);
         assert_eq!(how.recv().unwrap(), (false, true));
         let s = pipelines.stats();
@@ -1878,7 +2283,7 @@ pub(crate) mod tests {
         use std::collections::HashSet;
         use std::sync::atomic::Ordering::{Relaxed, SeqCst};
 
-        use super::super::programs::Programs;
+        use super::super::programs::{Description, Programs};
         /// So many pipelines, and threads that draw with eight of them for a while and then with others.
         const OF: usize = 64;
         const THREADS: usize = 4;
@@ -1892,8 +2297,8 @@ pub(crate) mod tests {
             ];
             [&[1, 0][..], &V_TRIANGLE.to_le_bytes(), &[1], &of.concat()].concat().into()
         };
-        let all: Vec<Arc<[u8]>> = (1..=OF as u32).map(words).collect();
-        let describe = Box::new(move |object: usize| Some(all[object - 1].clone()));
+        let all: Vec<_> = (1..=OF as u32).map(words).map(Description::new).collect();
+        let describe = Box::new(move |programs: &Programs, object: usize| all[object - 1].program(programs, object));
         let programs = Programs::new(Pipelines::new(&device, pack, 3).unwrap().at_most(8), describe, Duration::from_secs(20));
         /// How often a thread came round, and the state it draws with now.
         #[derive(Default)]
@@ -2378,9 +2783,7 @@ pub(crate) mod tests {
         assert!(again == QUAD_MASK_SHADER, "quad mask differs from the build. Check DXC and dxil.dll, then rebuild hustler-pc");
     }
 
-    // -------------------------------------------------------------------
     // With the game's files and on the card.
-    // -------------------------------------------------------------------
 
     fn kind(p: &Pipeline, quad: bool) -> String {
         let Some(g) = &p.graphics else { return "compute".to_owned() };

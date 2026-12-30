@@ -1,9 +1,16 @@
+// VODKA Continued, 2026-12-28. Scope skuzadev's cache notice (2c71b272) to the startup probe.
+// VODKA Continued, 2026-12-28. Start adaptive cache checks after the optional probe has returned.
+// VODKA Continued, 2026-12-28. Start explicit NVIDIA cache checks independently of pipeline work.
+// VODKA Continued, 2026-12-28. Record observed NVIDIA mappings after startup work for the System page.
+// VODKA Continued, 2026-12-28. Honor the NVIDIA startup cache controls without skipping pipeline work.
+// VODKA Continued, 2026-12-28. Wire Beer raw reflection startup and fallback (skuzadev, ba99c9c4).
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 //! Puts the renderer together and in the engine's place (`docs/PC_RENDER.md`, "Switches").
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
-use std::time::Duration;
+use std::sync::{Arc, Mutex, PoisonError};
+use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
 
@@ -28,11 +35,48 @@ use super::programs::Programs;
 use super::recorder::Renderer;
 use super::sampler_places;
 use super::screen::{Asked, Screen};
+use super::soon;
 use super::space::Space;
 use super::submit::Submission;
 use super::textures::Textures;
 use super::views::{Views, Writer};
 use crate::system::window;
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum CacheProbe {
+    Idle,
+    Pending,
+    Checking(Instant),
+}
+
+static PROBE: Mutex<CacheProbe> = Mutex::new(CacheProbe::Idle);
+
+impl CacheProbe {
+    pub(crate) fn current() -> Self {
+        *PROBE.lock().unwrap_or_else(PoisonError::into_inner)
+    }
+}
+
+// The startup-only panel may start before pc-ahead runs. Keep its timer
+// alive, but count only time spent on the actual NVIDIA driver call.
+struct Probe<'a>(&'a Mutex<CacheProbe>);
+
+impl<'a> Probe<'a> {
+    fn pending(state: &'a Mutex<CacheProbe>) -> Self {
+        *state.lock().unwrap_or_else(PoisonError::into_inner) = CacheProbe::Pending;
+        Self(state)
+    }
+
+    fn checking(&self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = CacheProbe::Checking(Instant::now());
+    }
+}
+
+impl Drop for Probe<'_> {
+    fn drop(&mut self) {
+        *self.0.lock().unwrap_or_else(PoisonError::into_inner) = CacheProbe::Idle;
+    }
+}
 
 /// The buffer of the tables' words: one for every persistent view, twice, and what draws of [`super::space`]'s frames in flight need besides.
 const TABLES: u64 = 64 << 20;
@@ -100,6 +144,9 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     let pack = Arc::new(Pack::open(&places.programs)?.with_others(std::env::var_os("LARP_PC_RENDER_SWAP").map(Into::into)));
     let most = std::env::var("LARP_PC_RENDER_PIPELINES").ok().and_then(|v| v.trim().parse().ok()).unwrap_or_else(kept_here);
     let pipelines = Pipelines::with(&device, pack.clone(), PIPELINE_THREADS, compiled)?.at_most(most);
+    // SAFETY: the verified title has not started. The device and frame
+    // reset hook are known now. Validate the pack before any filter change.
+    unsafe { crate::settings::install_raw(base, || super::dlss::raw::prepare(&pipelines)) }?;
     let space = Arc::new(Space::new(&device)?);
     let textures = Arc::new(Textures::new(&device)?);
     let tables = Arc::new(space.near(TABLES)?);
@@ -111,7 +158,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
     if wait != WAIT {
         tracing::info!("PC renderer: a draw waits up to {} ms for its pipeline (LARP_PC_RENDER_WAIT), then it is left out", wait.as_millis());
     }
-    let programs = Programs::new(pipelines, Box::new(device::described), wait).noted_in(drawn);
+    let programs = Programs::new(pipelines, Box::new(device::program), wait).noted_in(drawn);
     super::clock::start(&device);
     {
         let space = space.clone();
@@ -155,6 +202,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
             let (met, folder) = (met.clone(), folder.clone());
             thread("pc-collects".into(), Box::new(move || collect::until_all_is_named(&met, &folder)))?;
         }
+        let met = met.clone();
         thread("pc-met".into(), Box::new(move || met.work(&folder, &known)))?;
     }
     {
@@ -174,6 +222,7 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         let turns = move || {
             loop {
                 std::thread::sleep(TURN);
+                driver::warm::adaptive::second(|| r.programs.progress().1 >= 10);
                 if let Some(Err(why)) = tell.as_ref().map(driver::learnt_nothing) {
                     tracing::warn!(why, "PC renderer: the driver goes on learning");
                     tell = None;
@@ -184,17 +233,54 @@ pub unsafe fn install(base: usize, places: &Places) -> Result<(), String> {
         };
         thread("pc-pipelines".into(), Box::new(turns))?;
     }
+    if soon::on() && !collect::only_collects() {
+        if soon::in_call() {
+            tracing::info!("PC renderer: the engine's call that creates a pipeline during play lasts until it is compiled (LARP_PC_PIPELINES_IN_CALL)");
+            let r = r.clone();
+            let _ = met.in_call.set(Box::new(move |words| r.programs.soon_and_wait(words)));
+        }
+        let r = r.clone();
+        thread("pc-soon".into(), Box::new(move || loop {
+            met.soon.next().iter().for_each(|words| drop(r.programs.soon(words)));
+        }))?;
+    }
     {
         let (r, own) = (r.clone(), prepare::own_list(places));
+        let folder = places.pipelines.clone();
+        let nvidia = card::get().is_some_and(|card| card.nvidia);
+        if nvidia {
+            driver::warm::start(&folder);
+        }
+        let probe = nvidia.then(|| Probe::pending(&PROBE));
         let ahead = move || {
             r.programs.ahead(&before);
-            match driver::wake(&device) {
-                Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
-                Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
+            let woke = driver::warm::at_startup(nvidia).then(|| {
+                if let Some(probe) = &probe {
+                    probe.checking();
+                }
+                driver::wake(&device)
+            });
+            drop(probe);
+            if let Some(woke) = woke {
+                match woke {
+                    Ok(took) => tracing::info!("PC renderer: the driver's compiler is awake after {:.0} ms", took.as_secs_f64() * 1000.0),
+                    Err(why) => tracing::warn!(why, "PC renderer: the driver's compiler was not woken"),
+                }
             }
+            let weak = Arc::downgrade(&r);
+            let adaptive = nvidia && driver::warm::adaptive::start(&folder, move || {
+                // The Native progress card counts ten queued pipelines as a batch.
+                weak.upgrade().map(|renderer| renderer.programs.progress().1 >= 10)
+            });
             let new = r.programs.keep(&own);
             if new > 0 {
+                if adaptive {
+                    driver::warm::adaptive::created();
+                }
                 tracing::info!("PC renderer: {new} pipelines the last runs met are compiled and kept");
+            }
+            if nvidia && !adaptive {
+                driver::warm::observe(&folder);
             }
         };
         thread("pc-ahead".into(), Box::new(ahead))?;
@@ -214,6 +300,24 @@ fn wait_of(asked: Option<&str>) -> Duration {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_probe_ends_on_skip_error_or_unwind() {
+        let state = Mutex::new(CacheProbe::Idle);
+        for run in [false, true] {
+            let result = std::panic::catch_unwind(|| {
+                let probe = Probe::pending(&state);
+                assert_eq!(*state.lock().unwrap(), CacheProbe::Pending);
+                if run {
+                    probe.checking();
+                    assert!(matches!(*state.lock().unwrap(), CacheProbe::Checking(_)));
+                    panic!("mock driver panic");
+                }
+            });
+            assert_eq!(result.is_err(), run);
+            assert_eq!(*state.lock().unwrap(), CacheProbe::Idle);
+        }
+    }
 
     #[test]
     fn a_draw_waits_as_long_as_it_is_told() {

@@ -114,6 +114,16 @@ pub fn own_program(info: ImageInfo, path: PathBuf) -> Result<LoadedImage> {
     Ok(own)
 }
 
+/// Makes the process's own program recognizable to FasterMP's helper
+/// ([`crate::tls::show_as_mapped`]).
+///
+/// # Safety
+/// None of `own`'s code has run.
+pub unsafe fn show_as_mapped(own: &LoadedImage) -> Result<()> {
+    // SAFETY: as the caller says.
+    unsafe { crate::tls::show_as_mapped(own.base(), &own.info) }
+}
+
 /// The module this code is in: our program, or our library beside the
 /// title's own.
 pub fn own_module() -> usize {

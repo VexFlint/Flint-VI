@@ -42,6 +42,54 @@ pub(crate) fn own_program() {
     TITLE_INDEX.store(0, std::sync::atomic::Ordering::Relaxed);
 }
 
+/// FasterMP's helper looks for a title that a runner mapped as a library: with
+/// the size of the original program in its header, and TLS-array loads that
+/// call thunks, one of which tells it the index. Ours is the process's own
+/// program, with sections more and index 0, so it waits for ever. This gives
+/// the header the original's size (Windows keeps its own copy) and makes one
+/// load call a thunk that does the same as the load.
+///
+/// # Safety
+/// `base` is the process's program, `info` the original's, and none of its
+/// code has run.
+pub unsafe fn show_as_mapped(base: usize, info: &ImageInfo) -> Result<()> {
+    const SIZE_OF_IMAGE: usize = 24 + 56;
+    let thunks = thunks(near(base, info.size_of_image as usize)?, 0)?;
+    let Some(section) = info.sections.iter().find(|s| s.characteristics & SCN_MEM_EXECUTE != 0) else {
+        bail!("the title has no code");
+    };
+    let (start, len) = (base + section.rva as usize, section.virtual_size as usize);
+    // SAFETY: the section is mapped and readable.
+    let code = unsafe { std::slice::from_raw_parts(start as *const u8, len) };
+    let Some(at) = code.windows(LOAD_LEN).position(is_load) else { bail!("the title reads no thread-local data") };
+    // SAFETY: the header of a mapped program; `at` is in its code.
+    unsafe {
+        let size = base + (((base + 0x3C) as *const u32).read_unaligned() as usize) + SIZE_OF_IMAGE;
+        change(size, 4, |_| (size as *mut u32).write_unaligned(info.size_of_image))?;
+        change(start + at, LOAD_LEN, |load| {
+            patch(load, start + at, thunks);
+        })
+    }
+}
+
+/// Lets `edit` write to `len` bytes at `at`.
+///
+/// # Safety
+/// They are mapped, and no other thread runs or reads them.
+unsafe fn change(at: usize, len: usize, edit: impl FnOnce(&mut [u8])) -> Result<()> {
+    let mut old = 0;
+    // SAFETY: as the caller says.
+    unsafe {
+        if VirtualProtect(at as _, len, PAGE_EXECUTE_READWRITE, &mut old) == 0 {
+            bail!("VirtualProtect failed: {}", std::io::Error::last_os_error());
+        }
+        edit(std::slice::from_raw_parts_mut(at as *mut u8, len));
+        VirtualProtect(at as _, len, old, &mut old);
+        FlushInstructionCache(GetCurrentProcess(), at as _, len);
+    }
+    Ok(())
+}
+
 /// Redirects the image's TLS-array loads if the OS gave it an index other
 /// than 0. Returns the number of loads patched.
 ///
@@ -99,18 +147,11 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
     let mut i = 0;
     while i + LOAD_LEN <= code.len() {
         let c = &code[i..i + LOAD_LEN];
-        let rex = c[1];
-        let reg = usize::from((c[3] >> 3) & 7) | if rex & 4 != 0 { 8 } else { 0 };
+        let reg = usize::from((c[3] >> 3) & 7) | if c[1] & 4 != 0 { 8 } else { 0 };
         // shortcut: a byte match, not a decode. In the title all
         // 53,246 hits are instruction starts and none is missed (checked
         // against a full disassembly); decode .text if a title shows one.
-        if c[0] == 0x65
-            && (rex == 0x48 || rex == 0x4C)
-            && c[2] == 0x8B
-            && c[3] & 0xC7 == 0x04
-            && c[4..] == [0x25, 0x58, 0, 0, 0]
-            && reg != 4
-        {
+        if is_load(c) {
             let rel = (thunks + reg * THUNK_SIZE) as i64 - (at + i + 5) as i64;
             code[i] = 0xE8;
             code[i + 1..i + 5].copy_from_slice(&(rel as i32).to_le_bytes());
@@ -122,6 +163,16 @@ fn patch(code: &mut [u8], at: usize, thunks: usize) -> usize {
         }
     }
     count
+}
+
+/// `mov r64, gs:[0x58]`, into any register but rsp.
+fn is_load(c: &[u8]) -> bool {
+    c[0] == 0x65
+        && (c[1] == 0x48 || c[1] == 0x4C)
+        && c[2] == 0x8B
+        && c[3] & 0xC7 == 0x04
+        && c[4..] == [0x25, 0x58, 0, 0, 0]
+        && !(c[1] == 0x48 && c[3] == 0x24)
 }
 
 /// Fills `block` with one thunk per register: `mov r, gs:[0x58];

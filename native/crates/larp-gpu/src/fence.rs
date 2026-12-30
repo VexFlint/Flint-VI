@@ -164,24 +164,67 @@ struct Fence {
 /// in memory follow it.
 struct Native {
     real: ID3D12Fence,
-    /// The highest value the title may be told so far. A queue's signal
-    /// raises it when what the card ran before it has been landed in the
-    /// title's memory (`crate::host`'s relay), a signal from the CPU at
-    /// once. The word shows the lower of this and what the real fence has
-    /// completed: never early, and never ahead of the title's memory.
-    gate: AtomicU64,
+    signals: NativeSignals,
     /// One publisher of the word at a time, so it follows the real fence
     /// in order.
     publish: Mutex<()>,
-    /// (12-20) The highest value a signal was already put out for (a host
-    /// queue's Signal or a CPU Signal). A host queue waits on the card only
-    /// for a value at or below it ([`native_wait_on`]): its wait then always
-    /// stands behind its signal in submission order and cannot close a loop.
-    /// Four title compute queues share one host compute queue, so a card wait
-    /// for a signal still to come would also block the queues that share it,
-    /// and a title queue whose signal is behind them would never run (the same
-    /// kind of loop as the 12-20 hang102 dump). Such a wait is held as before.
-    issued: AtomicU64,
+}
+
+struct NativeSignals {
+    /// The last successful signal in submission order. A lower signal
+    /// revokes higher waits immediately, even before the card runs it.
+    /// Otherwise a wait on a shared host queue can block its own signal.
+    issued: Mutex<u64>,
+    /// Publication limit. CPU signals land immediately, queue signals
+    /// when the relay has copied the preceding work into title memory.
+    gate: AtomicU64,
+}
+
+impl NativeSignals {
+    fn new(initial: u64) -> Self {
+        Self {
+            issued: Mutex::new(initial),
+            gate: AtomicU64::new(initial),
+        }
+    }
+
+    fn submit(
+        &self,
+        value: u64,
+        signal: impl FnOnce(u64) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        let mut issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        signal(value)?;
+        *issued = value;
+        Ok(())
+    }
+
+    fn signal_cpu(
+        &self,
+        value: u64,
+        signal: impl FnOnce(u64) -> windows::core::Result<()>,
+    ) -> windows::core::Result<()> {
+        self.submit(value, |v| {
+            signal(v)?;
+            self.land(v);
+            Ok(())
+        })
+    }
+
+    fn land(&self, value: u64) {
+        // A relay can land an older submission after a newer one was issued.
+        self.gate.store(value, Ordering::Release);
+    }
+
+    fn is_issued(&self, value: u64) -> bool {
+        self.if_issued(value, |_| ()).is_some()
+    }
+
+    /// Keep rewinds out between checking eligibility and queuing the wait.
+    fn if_issued<R>(&self, value: u64, wait: impl FnOnce(u64) -> R) -> Option<R> {
+        let issued = self.issued.lock().unwrap_or_else(|e| e.into_inner());
+        (*issued >= value).then(|| wait(value))
+    }
 }
 
 impl Drop for Fence {
@@ -330,8 +373,7 @@ fn build(initial: u64, flags: u32, real: Option<ID3D12Fence>, iid: *const Iid, o
     tracing::debug!(initial, flags, native = real.is_some(), "fence: made");
     let native = real.map(|real| Native {
         real,
-        gate: AtomicU64::new(initial),
-        issued: AtomicU64::new(initial),
+        signals: NativeSignals::new(initial),
         publish: Mutex::new(()),
     });
     let fence = Box::new(Fence {
@@ -362,7 +404,7 @@ fn publish(this: This) -> u64 {
     };
     let _one = n.publish.lock().unwrap_or_else(|e| e.into_inner());
     // SAFETY: a plain query.
-    let shown = unsafe { n.real.GetCompletedValue() }.min(n.gate.load(Ordering::Acquire));
+    let shown = unsafe { n.real.GetCompletedValue() }.min(n.signals.gate.load(Ordering::Acquire));
     if shown != f.value.load(Ordering::Acquire) {
         raw_set(this, shown);
     }
@@ -438,33 +480,34 @@ fn watch(this: This, value: u64) {
 pub(crate) fn native_signal_on(this: This, queue: &ID3D12CommandQueue, value: u64) -> bool {
     let Some(n) = &fence(this).native else { return false };
     // SAFETY: a host queue and a fence made on the same device.
-    if let Err(e) = unsafe { crate::queue_port::signal(queue, &n.real, value) } {
+    if let Err(e) = n.signals.submit(value, |v| unsafe {
+        crate::queue_port::signal(queue, &n.real, v)
+    }) {
         tracing::error!("native fences: a queue could not signal a fence ({e})");
         return false;
     }
     STATS[SIGNALS].fetch_add(1, Ordering::Relaxed);
-    n.issued.fetch_max(value, Ordering::AcqRel);
     watch(this, value);
     true
 }
 
-/// (12-20) Whether `this` is a real fence and a signal for `value` (or more)
-/// was already put out, so a host queue's card wait for it cannot close a loop.
+/// Whether the latest signal still covers this wait. Recheck at submission.
 pub(crate) fn native_issued(this: This, value: u64) -> bool {
-    fence(this).native.as_ref().is_some_and(|n| n.issued.load(Ordering::Acquire) >= value)
+    fence(this).native.as_ref().is_some_and(|n| n.signals.is_issued(value))
 }
 
 /// Puts a wait of `queue` for the real fence to reach `value`: what is sent
 /// to the queue after it runs once the fence is there.
 pub(crate) fn native_wait_on(this: This, queue: &ID3D12CommandQueue, value: u64) -> bool {
     let Some(n) = &fence(this).native else { return false };
-    // (12-20) No card wait for a signal not yet put out ([`Native::issued`]).
-    if n.issued.load(Ordering::Acquire) < value {
+    // SAFETY: a host queue and a fence made on the same device.
+    let Some(result) = n.signals.if_issued(value, |v| unsafe {
+        crate::queue_port::wait(queue, &n.real, v)
+    }) else {
         STATS[NOT_ISSUED].fetch_add(1, Ordering::Relaxed);
         return false;
-    }
-    // SAFETY: a host queue and a fence made on the same device.
-    if let Err(e) = unsafe { crate::queue_port::wait(queue, &n.real, value) } {
+    };
+    if let Err(e) = result {
         tracing::error!("native fences: a queue could not wait for a fence ({e})");
         return false;
     }
@@ -503,12 +546,10 @@ pub(crate) fn landed_write(at: usize, what: crate::queue::Written, bytes: usize)
     let this = this as This;
     let Some(n) = &fence(this).native else { return false };
     // SAFETY: a plain CPU signal of the real fence.
-    if unsafe { n.real.Signal(value) }.is_err() {
+    if n.signals.signal_cpu(value, |v| unsafe { n.real.Signal(v) }).is_err() {
         return false;
     }
     STATS[WORD_WRITES].fetch_add(1, Ordering::Relaxed);
-    n.issued.fetch_max(value, Ordering::AcqRel);
-    n.gate.store(value, Ordering::Release);
     publish(this);
     true
 }
@@ -760,7 +801,7 @@ extern "system" fn set_event_on_completion(this: This, value: u64, event: *mut c
 pub(crate) fn set(this: This, value: u64) {
     match &fence(this).native {
         Some(n) => {
-            n.gate.store(value, Ordering::Release);
+            n.signals.land(value);
             publish(this);
         }
         None => raw_set(this, value),
@@ -843,12 +884,10 @@ fn raw_set(this: This, value: u64) {
 pub(crate) extern "system" fn signal(this: This, value: u64) -> HRESULT {
     if let Some(n) = &fence(this).native {
         // SAFETY: the title's own CPU signal, on the real fence.
-        if let Err(e) = unsafe { n.real.Signal(value) } {
+        if let Err(e) = n.signals.signal_cpu(value, |v| unsafe { n.real.Signal(v) }) {
             tracing::error!("native fences: a CPU signal failed ({e})");
         } else {
             STATS[CPU_SIGNALS].fetch_add(1, Ordering::Relaxed);
-            n.issued.fetch_max(value, Ordering::AcqRel);
-            n.gate.store(value, Ordering::Release);
             publish(this);
         }
         crate::queue::release_held(false, crate::queue::Releaser::Fence);
@@ -1469,6 +1508,85 @@ mod tests {
         assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
         assert_eq!(fence(f.ptr()).rewind_seq.load(Ordering::Acquire) & 1, 0);
         unsafe { CloseHandle(event) };
+    }
+
+    #[derive(Default)]
+    struct FakeQueue {
+        signals: Vec<u64>,
+        waits: Vec<u64>,
+    }
+
+    impl FakeQueue {
+        fn signal(&mut self, fence: &NativeSignals, value: u64) {
+            fence
+                .submit(value, |v| {
+                    self.signals.push(v);
+                    Ok(())
+                })
+                .unwrap();
+        }
+
+        fn wait(&mut self, fence: &NativeSignals, value: u64) -> bool {
+            fence.if_issued(value, |v| self.waits.push(v)).is_some()
+        }
+    }
+
+    fn check_rewind(fence: &NativeSignals, queue: &mut FakeQueue) {
+        assert!(fence.is_issued(2));
+        assert!(!fence.is_issued(6));
+        assert!(!queue.wait(fence, 6));
+        assert!(queue.waits.is_empty());
+
+        queue.signal(fence, 6);
+        assert!(fence.is_issued(6));
+        assert!(!fence.is_issued(7));
+        assert!(queue.wait(fence, 6));
+        assert_eq!(queue.waits, [6]);
+    }
+
+    #[test]
+    fn landed_cpu_rewind_holds_wait_until_resignalled() {
+        let fence = NativeSignals::new(8);
+        let mut queue = FakeQueue::default();
+        assert!(fence.is_issued(6));
+        fence.signal_cpu(2, |_| Ok(())).unwrap();
+        assert_eq!(fence.gate.load(Ordering::Acquire), 2);
+        check_rewind(&fence, &mut queue);
+        assert_eq!(queue.signals, [6]);
+    }
+
+    #[test]
+    fn queued_rewind_holds_wait_even_before_landing() {
+        let fence = NativeSignals::new(8);
+        let mut queue = FakeQueue::default();
+        assert!(fence.is_issued(6));
+        queue.signal(&fence, 2);
+        assert_eq!(fence.gate.load(Ordering::Acquire), 8);
+        check_rewind(&fence, &mut queue);
+        assert_eq!(queue.signals, [2, 6]);
+
+        // The relay catches up with the rewind after the new signal.
+        fence.land(2);
+        assert!(fence.is_issued(6));
+    }
+
+    #[test]
+    fn failed_signals_preserve_wait_eligibility_after_rewind() {
+        let fence = NativeSignals::new(8);
+        let mut queue = FakeQueue::default();
+        fence.signal_cpu(2, |_| Ok(())).unwrap();
+        let fail = |_| Err(windows::Win32::Foundation::E_FAIL.into());
+        assert!(fence.submit(6, fail).is_err());
+        assert!(!fence.is_issued(6));
+        assert!(!queue.wait(&fence, 6));
+        assert!(queue.waits.is_empty());
+
+        queue.signal(&fence, 6);
+        assert!(fence.signal_cpu(1, fail).is_err());
+        assert_eq!(fence.gate.load(Ordering::Acquire), 2);
+        assert!(fence.is_issued(6));
+        assert!(queue.wait(&fence, 6));
+        assert_eq!(queue.waits, [6]);
     }
 
     #[test]

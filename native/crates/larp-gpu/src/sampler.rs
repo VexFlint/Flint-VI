@@ -29,7 +29,9 @@ struct Fields {
 impl Fields {
     fn host(&self) -> D3D12_SAMPLER_DESC {
         let linear = |f: u32| u32::from(f == 1 || f == 3);
-        let aniso = self.mag >= 2 || self.min >= 2;
+        // D3D12 anisotropic filtering smooths texels even at one tap.
+        let one_tap_point = self.mag == 2 && self.min == 2 && self.anisotropy <= 1;
+        let aniso = !one_tap_point && (self.mag >= 2 || self.min >= 2);
         // The console compares when the instruction says so, with the
         // sampler's function; the host needs a comparison sampler for that.
         // A sampler given a real test (less ... greater-or-equal) is one;
@@ -97,6 +99,50 @@ pub(crate) fn console(words: &[u32; 27]) -> D3D12_SAMPLER_DESC {
 #[cfg(test)]
 mod tests {
     use super::console;
+
+    #[test]
+    fn one_tap_anisotropic_point_preserves_mip_selection_and_bias() {
+        let mut words = [0; 27];
+        words[1..=2].copy_from_slice(&[2, 2]);
+        words[9] = 1.0f32.to_bits();
+        words[10] = 9.0f32.to_bits();
+        words[11] = (-0.5f32).to_bits();
+        for count in [0, 1] {
+            words[13] = count;
+            for (mip, filter, max_lod) in [(0, 0x00, 1.0), (1, 0x00, 9.0), (2, 0x01, 9.0)] {
+                words[3] = mip;
+                let desc = console(&words);
+                assert_eq!((desc.Filter.0, desc.MaxAnisotropy), (filter, 1));
+                assert_eq!(
+                    (desc.MinLOD, desc.MaxLOD, desc.MipLODBias),
+                    (1.0, max_lod, -0.5)
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn console_preserves_anisotropic_filters_and_reduction_bits() {
+        let mut words = [0; 27];
+        words[3] = 2;
+        for (mag, min, count, filter) in [
+            (2, 2, 1, 0x01),
+            (2, 2, 2, 0x55),
+            (2, 2, 8, 0x55),
+            (3, 3, 0, 0x55),
+            (3, 3, 1, 0x55),
+            (2, 3, 1, 0x55),
+            (3, 2, 1, 0x55),
+        ] {
+            (words[1], words[2], words[13]) = (mag, min, count);
+            for (mode, compare, bits) in [(0, 0, 0), (0, 2, 0x80), (1, 2, 0x100), (2, 2, 0x180)] {
+                (words[5], words[16]) = (mode, compare);
+                let desc = console(&words);
+                assert_eq!(desc.Filter.0, filter | bits);
+                assert_eq!(desc.MaxAnisotropy, count.max(1));
+            }
+        }
+    }
 
     #[test]
     fn console_passes_title_bias_to_the_shared_policy_unchanged() {

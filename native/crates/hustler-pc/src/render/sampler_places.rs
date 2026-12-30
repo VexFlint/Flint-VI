@@ -136,7 +136,11 @@ fn signature(device: &ID3D12Device, samplers: &[Words], number: u32) -> Result<I
 
 /// Every sampler of the list takes its place, for a device nothing was made with yet. They have it for as long as what comes back is there.
 pub(super) fn take(device: &ID3D12Device) -> Result<Vec<ID3D12RootSignature>, String> {
-    ORDER.iter().map(|&w| signature(device, &[w], 0)).collect()
+    reserve(|samplers| signature(device, samplers, 0))
+}
+
+fn reserve<T>(mut make: impl FnMut(&[Words]) -> Result<T, String>) -> Result<Vec<T>, String> {
+    ORDER.iter().map(|w| make(std::slice::from_ref(w))).collect()
 }
 
 /// The program that reads through every sampler of the list, with what the driver made of it before, if that is known.
@@ -279,16 +283,18 @@ pub(super) fn hold(device: &ID3D12Device, queue: &ID3D12CommandQueue, folder: &P
             made
         }
     };
-    let read = read(device, queue, &signature, &state)?;
-    if read == READS {
-        return Ok(());
-    }
-    let wrong = read.iter().zip(&READS).filter(|(a, b)| a != b).count();
-    Err(if new {
-        format!("{wrong} of {} samplers in a new program do not read what they should: {read:?}", READS.len())
-    } else {
-        format!("another part of this process (an overlay? a mod?) had samplers before the game's: {wrong} of {} would be others", READS.len())
-    })
+    check_reads(read(device, queue, &signature, &state)?, new)
+}
+
+fn check_reads(read: [f32; 27], new: bool) -> Result<(), String> {
+    let mut wrong = (0..READS.len()).filter(|&i| read[i] != READS[i]);
+    let Some(first) = wrong.next() else { return Ok(()) };
+    // A mismatch tells us which place changed, not which component registered a sampler first.
+    let source = if new { "new" } else { "cached" };
+    Err(format!(
+        "{source} sampler probe: {} of {} reads differ, first at s{first} (expected {}, got {})",
+        1 + wrong.count(), READS.len(), READS[first], read[first]
+    ))
 }
 
 #[cfg(test)]
@@ -296,12 +302,90 @@ mod tests {
     use std::process::Command;
 
     use super::*;
+    use crate::render::bindings::tests::{COMPUTE, Data};
+    use crate::render::desc::{Pipeline, Stage};
     use crate::render::pack::{Pack, tests::real};
     use crate::render::testgpu::Gpu;
+    use crate::render::{compiled, pipelines, rootsig};
 
     const ASKED: &str = "HUSTLER_TEST_PLACES";
     /// Somebody else's samplers.
     const OTHERS: [Words; 2] = [[0x15, 1, 1, 1, 0, 1, 1, 0, 0, 0x4000_0000], [0x15, 4, 4, 4, 0, 1, 1, 0, 0, 0x4000_0000]];
+
+    #[test]
+    fn reservations_keep_the_original_27_places_and_probe_values() {
+        let places = reserve(|samplers| {
+            assert_eq!(samplers.len(), 1);
+            Ok(samplers[0])
+        }).unwrap();
+        assert_eq!(places.len(), 27);
+        // Pin the original little-endian sampler words and expected read at each register.
+        // Comparing against ORDER alone would silently accept a reordered table.
+        let mut name = compiled::NAMELESS;
+        for (sampler, read) in places.iter().zip(READS) {
+            for word in sampler {
+                name = compiled::name(name, &word.to_le_bytes());
+            }
+            name = compiled::name(name, &read.to_le_bytes());
+        }
+        assert_eq!(name, 0x8983_0bf0_e906_8180_d94d_a034_f05b_5e6e);
+    }
+
+    #[test]
+    fn clean_and_stale_probe_reads_distinguish_new_and_cached_programs() {
+        assert_eq!(check_reads(READS, true), Ok(()));
+        assert_eq!(check_reads(READS, false), Ok(()));
+        let mut stale = READS;
+        stale.swap(0, 1);
+        let message = check_reads(stale, false).unwrap_err();
+        assert_eq!(message, "cached sampler probe: 2 of 27 reads differ, first at s0 (expected 0.5, got 0.75)");
+        let mut broken = READS;
+        broken[26] = f32::NAN;
+        assert_eq!(check_reads(broken, true).unwrap_err(), "new sampler probe: 1 of 27 reads differ, first at s26 (expected 1, got NaN)");
+    }
+
+    #[test]
+    #[ignore = "run in separate processes by static_sampler_keys_with_and_without_no_descriptor_heap"]
+    fn static_sampler_key() {
+        let of = Pipeline { compute: Some(42), mesh: None, vertex: None, pixel: None, graphics: None };
+        let prefix = compiled::name(compiled::NAMELESS, &pipelines::key(&of, false));
+        let key = |samplers: &[Words]| {
+            let bindings = Data { static_samplers: samplers.to_vec(), ..Data::of(COMPUTE) }.read().unwrap();
+            let signature = rootsig::build(&[(Stage::Compute, &bindings)], false).unwrap();
+            (compiled::name(prefix, &signature.bytes), lasting(&bindings.static_samplers))
+        };
+        let (name, keep) = key(&ORDER);
+        assert!(keep);
+        let mut changed = ORDER;
+        changed.swap(0, 1);
+        let (other, keep) = key(&changed);
+        assert!(keep);
+        assert_ne!(name, other, "register order is part of the signature");
+        changed[0] = OTHERS[0];
+        assert!(!key(&changed).1, "an unreserved sampler must prevent reuse");
+        println!("SAMPLER_KEY {name:032x}");
+    }
+
+    #[test]
+    fn static_sampler_keys_with_and_without_no_descriptor_heap() {
+        // Keep the vkd3d-proton setting local to each child. This checks the renderer's
+        // serialized input to the cache, independent of the driver's private blob format.
+        let run = |config: Option<&str>| {
+            let mut cmd = Command::new(std::env::current_exe().unwrap());
+            cmd.args(["--exact", "render::sampler_places::tests::static_sampler_key", "--ignored", "--nocapture"]);
+            if let Some(value) = config {
+                cmd.env("VKD3D_CONFIG", value);
+            } else {
+                cmd.env_remove("VKD3D_CONFIG");
+            }
+            let out = cmd.output().unwrap();
+            let said = String::from_utf8_lossy(&out.stdout);
+            assert!(out.status.success(), "{said}{}", String::from_utf8_lossy(&out.stderr));
+            let hex = said.lines().find_map(|l| l.split_once("SAMPLER_KEY ")).expect("child cache key").1;
+            u128::from_str_radix(hex, 16).unwrap()
+        };
+        assert_eq!(run(None), run(Some("no_descriptor_heap")));
+    }
 
     #[test]
     fn no_sampler_stands_in_the_list_twice() {
@@ -378,7 +462,7 @@ mod tests {
         assert!(run("none").starts_with("Ok"), "kept");
         // (Other makers' cards have no such table, and it holds there, too.)
         let mixed = run("first");
-        assert!(mixed.contains("had samplers before the game's") || mixed.starts_with("Ok"), "{mixed}");
+        assert!(mixed.contains("cached sampler probe") || mixed.starts_with("Ok"), "{mixed}");
         assert!(run("none").starts_with("Ok"), "and it is still good");
         std::fs::write(folder.join(FILE), b"nonsense").unwrap();
         assert!(run("nonsense").starts_with("Ok"), "refused, and made anew");

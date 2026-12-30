@@ -283,6 +283,16 @@ fn budgets_shrink_with_the_target() {
     assert_eq!(lowered(mb(1), mb(1), mb(3)), 0x5_0000);
 }
 
+// Adapted from Darner 6d57e379 (GPL-3.0-or-later).
+#[test]
+fn the_log_breaks_down_pool_usage_only_after_budget_refusals() {
+    let mut used = [0; KINDS];
+    used[0] = 490 << 20;
+    used[4] = 120 << 20;
+    assert_eq!(full_line(0, used), "");
+    assert_eq!(full_line(3, used), "; the pool is full: the ten kinds have 610 MiB of it (490, 0, 0, 0, 120, 0, 0, 0, 0, 0)");
+}
+
 /// Lists of all kinds come and go in any order: nobody has what somebody else has, and in the end nothing is in use.
 #[test]
 fn all_kinds_of_lists_in_any_order() {

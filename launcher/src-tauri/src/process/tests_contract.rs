@@ -476,11 +476,9 @@ fn launch_and_setup_resolve_the_same_shader_pack() {
     };
     let bundled = root.join("shader-replace");
     check(&config, &bundled);
+    // Players could not start the game after they deleted an older installation.
     config.paths.shader_replace = root.join("custom");
-    assert!(crate::pcsetup::resolve_shader_replace_dir(&config, root).is_none());
-    for kind in [Kind::Play, Kind::Shaders] {
-        assert!(prepare_command(&config, root, kind).is_err());
-    }
+    check(&config, &bundled);
     fs::create_dir(&config.paths.shader_replace).unwrap();
     check(&config, &config.paths.shader_replace);
     config.paths.shader_replace.clear();

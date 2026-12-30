@@ -139,6 +139,11 @@ enum AliasPlan {
     Through(Through),
 }
 
+type AliasPart = (
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+    D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
+);
+
 /// The buffer a texture the host writes is copied through into the texture
 /// of a view the title placed in its memory in another format
 /// ([`alias`]): every level of every layer as each of the two formats lays
@@ -146,10 +151,7 @@ enum AliasPlan {
 /// texture's layout first.
 struct Through {
     buffer: ID3D12Resource,
-    parts: Vec<(
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-        D3D12_PLACED_SUBRESOURCE_FOOTPRINT,
-    )>,
+    parts: Vec<AliasPart>,
 }
 
 /// The most levels times layers [`alias`] copies (a cube of nine levels).
@@ -162,6 +164,80 @@ unsafe impl Sync for Through {}
 
 /// The copy plans of [`alias`], by the placed view's texture.
 static THROUGH: Mutex<Option<HashMap<usize, Arc<AliasPlan>>>> = Mutex::new(None);
+
+// Resource handles are borrowed D3D12 resources on the host and IDs in recorder tests.
+#[cfg_attr(test, derive(Debug, PartialEq))]
+enum AliasCommand<'a, R> {
+    Texture(R, D3D12_TEXTURE_BARRIER),
+    Buffer(R, D3D12_RESOURCE_STATES, D3D12_RESOURCE_STATES),
+    Direct(R, R),
+    ToBuffer(R, R, usize, &'a D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
+    FromBuffer(R, R, usize, &'a D3D12_PLACED_SUBRESOURCE_FOOTPRINT),
+}
+
+/// Order the placed view's writes even on first use. Another list in the same
+/// submission may already have sampled it. COMMON permits both accesses but
+/// does not order them. Adapted from the root alias_writes (tequila 49973e7).
+fn record_alias<'a, R: Copy>(
+    first: bool,
+    written: bool,
+    to: R,
+    from: R,
+    prepare: impl FnOnce() -> Option<(R, &'a [AliasPart])>,
+    mut record: impl FnMut(AliasCommand<'a, R>),
+) {
+    use AliasCommand::*;
+    if !first && !written {
+        return;
+    }
+    let through = prepare();
+    let common = D3D12_RESOURCE_STATE_COMMON;
+    let write = D3D12_RESOURCE_STATE_COPY_DEST;
+    let read = D3D12_RESOURCE_STATE_COPY_SOURCE;
+    if let Some((buffer, parts)) = through {
+        record(Buffer(buffer, common, write));
+        for (index, (src, _)) in parts.iter().enumerate() {
+            record(ToBuffer(buffer, from, index, src));
+        }
+        record(Buffer(buffer, write, read));
+    }
+
+    let barrier = |before, after, src, dst| {
+        Texture(
+            to,
+            D3D12_TEXTURE_BARRIER {
+                SyncBefore: before,
+                SyncAfter: after,
+                AccessBefore: src,
+                AccessAfter: dst,
+                LayoutBefore: D3D12_BARRIER_LAYOUT_COMMON,
+                LayoutAfter: D3D12_BARRIER_LAYOUT_COMMON,
+                Subresources: D3D12_BARRIER_SUBRESOURCE_RANGE {
+                    IndexOrFirstMipLevel: u32::MAX,
+                    ..Default::default()
+                },
+                Flags: D3D12_TEXTURE_BARRIER_FLAG_NONE,
+                ..Default::default()
+            },
+        )
+    };
+    let shader = D3D12_BARRIER_SYNC_ALL_SHADING;
+    let srv = D3D12_BARRIER_ACCESS_SHADER_RESOURCE;
+    let copy = D3D12_BARRIER_SYNC_COPY;
+    let dest = D3D12_BARRIER_ACCESS_COPY_DEST;
+    record(barrier(shader, copy, srv, dest));
+    if let Some((buffer, parts)) = through {
+        for (index, (_, dst)) in parts.iter().enumerate() {
+            record(FromBuffer(to, buffer, index, dst));
+        }
+    } else {
+        record(Direct(to, from));
+    }
+    record(barrier(copy, shader, dest, srv));
+    if let Some((buffer, _)) = through {
+        record(Buffer(buffer, read, common));
+    }
+}
 
 /// Brings `placed`, the texture of a view the title placed in the memory
 /// of `source` in another format (`crate::resource::alias_of`), up to date
@@ -291,27 +367,61 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
     // a layout shaders read it in, which holds a copy's read
     // (`crate::barriers`); the view's own texture is one the title does
     // not track, in the common layout, which holds the copy's write.
-    let written = crate::resource::host_side(source).is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
-    if !first && !written {
-        return true;
-    }
-    crate::list::uses(list, placed, COPY_DEST);
-    let through = match plan.as_ref() {
-        AliasPlan::Direct => {
+    let written = crate::resource::host_side(source)
+        .is_some_and(|(copy, _)| list.uses(source, &copy, COPY_SOURCE));
+    let prepare = || {
+        crate::list::uses(list, placed, COPY_DEST);
+        // Flush pending source transitions before either copy path.
+        list.flush_pending_barriers();
+        crate::formatviews::add(crate::formatviews::N::Copies, 1);
+        let AliasPlan::Through(through) = plan.as_ref() else {
             ALIAS_DIRECT_HITS.fetch_add(1, Ordering::Relaxed);
-            crate::formatviews::add(crate::formatviews::N::Copies, 1);
             #[cfg(feature = "diagnostics")]
             list.note_op(|| format!("direct alias copy of {source:?} into {placed:?}"));
-            list.flush_pending_barriers();
-            // SAFETY: an open list and live compatible resources (`from` is in
-            // GENERIC_READ / COPY_SOURCE, `to` is in COMMON / COPY_DEST).
-            unsafe { list.list.CopyResource(to, from) };
-            return true;
+            return None;
+        };
+        ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
+        #[cfg(feature = "diagnostics")]
+        list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
+        // The timing run's slowest programs: what this copy moves.
+        #[cfg(feature = "diagnostics")]
+        if crate::host::timing_run()
+            && let Some(key) = crate::copystat::where_wanted("alias copy")
+        {
+            let side = |t: &ID3D12Resource| {
+                // SAFETY: a live resource.
+                let d = unsafe { t.GetDesc() };
+                format!(
+                    "{}x{}x{} mips {} f{} {}",
+                    d.Width,
+                    d.Height,
+                    d.DepthOrArraySize,
+                    d.MipLevels,
+                    d.Format.0,
+                    crate::host::heap_kind(t)
+                )
+            };
+            // SAFETY: a live buffer.
+            let bytes = unsafe { through.buffer.GetDesc() }.Width;
+            crate::copystat::where_note(
+                key,
+                format!(
+                    "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
+                     of {} parts, {}",
+                    side(from),
+                    crate::host::heap_kind(&through.buffer),
+                    side(to),
+                    through.parts.len(),
+                    if first {
+                        "the list's first read of the view"
+                    } else {
+                        "the source was used another way since the last copy"
+                    }
+                ),
+            );
         }
-        AliasPlan::Through(through) => {
-            ALIAS_STAGED_HITS.fetch_add(1, Ordering::Relaxed);
-            through
-        }
+        list.keep(&through.buffer);
+        Some((&through.buffer, through.parts.as_slice()))
     };
     let part = |texture: &ID3D12Resource, index: usize| D3D12_TEXTURE_COPY_LOCATION {
         // SAFETY: a borrowed pointer the location never releases.
@@ -321,74 +431,52 @@ pub(crate) fn alias(list: &HostList, placed: This, source: This) -> bool {
             SubresourceIndex: index as u32,
         },
     };
-    let rows = |row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| D3D12_TEXTURE_COPY_LOCATION {
-        // SAFETY: as above.
-        pResource: unsafe { std::mem::transmute_copy(&through.buffer) },
-        Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
-        Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
-            PlacedFootprint: *row,
-        },
+    let rows = |buffer: &ID3D12Resource, row: &D3D12_PLACED_SUBRESOURCE_FOOTPRINT| {
+        D3D12_TEXTURE_COPY_LOCATION {
+            // SAFETY: as above.
+            pResource: unsafe { std::mem::transmute_copy(buffer) },
+            Type: D3D12_TEXTURE_COPY_TYPE_PLACED_FOOTPRINT,
+            Anonymous: D3D12_TEXTURE_COPY_LOCATION_0 {
+                PlacedFootprint: *row,
+            },
+        }
     };
-    let (common, read, written) = (
-        D3D12_RESOURCE_STATE_COMMON,
-        D3D12_RESOURCE_STATE_COPY_SOURCE,
-        D3D12_RESOURCE_STATE_COPY_DEST,
-    );
-    crate::formatviews::add(crate::formatviews::N::Copies, 1);
-    #[cfg(feature = "diagnostics")]
-    list.note_op(|| format!("alias copy of {source:?} into {placed:?}"));
-    // The timing run's slowest programs: what this copy moves.
-    #[cfg(feature = "diagnostics")]
-    if crate::host::timing_run()
-        && let Some(key) = crate::copystat::where_wanted("alias copy")
-    {
-        let side = |t: &ID3D12Resource| {
-            // SAFETY: a live resource.
-            let d = unsafe { t.GetDesc() };
-            format!(
-                "{}x{}x{} mips {} f{} {}",
-                d.Width,
-                d.Height,
-                d.DepthOrArraySize,
-                d.MipLevels,
-                d.Format.0,
-                crate::host::heap_kind(t)
-            )
-        };
-        // SAFETY: a live buffer.
-        let bytes = unsafe { through.buffer.GetDesc() }.Width;
-        crate::copystat::where_note(
-            key,
-            format!(
-                "from {source:?} ({}) through a buffer of {bytes:#x} bytes ({}) into {placed:?} ({}): two texture copies \
-                 of {} parts, {}",
-                side(from),
-                crate::host::heap_kind(&through.buffer),
-                side(to),
-                through.parts.len(),
-                if first { "the list's first read of the view" } else { "the source was used another way since the last copy" }
-            ),
-        );
-    }
-    // SAFETY: an open list and live resources; the buffer is as big as
-    // the footprints and rests in the common state between copies.
-    unsafe {
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, common, written)]);
-        for (index, (of_written, _)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&rows(of_written), 0, 0, 0, &part(from, index), None);
+    record_alias(first, written, to, from, prepare, |command| {
+        use AliasCommand::*;
+        match command {
+            Texture(texture, mut barrier) => {
+                // SAFETY: the barrier borrows the live texture for the call.
+                // Its ManuallyDrop field never releases the pointer.
+                barrier.pResource = unsafe { std::mem::transmute_copy(texture) };
+                let group = D3D12_BARRIER_GROUP {
+                    Type: D3D12_BARRIER_TYPE_TEXTURE,
+                    NumBarriers: 1,
+                    Anonymous: D3D12_BARRIER_GROUP_0 {
+                        pTextureBarriers: &barrier,
+                    },
+                };
+                // SAFETY: the list is open and the group and barrier are live.
+                unsafe { list.list7.Barrier(&[group]) };
+            }
+            // SAFETY: the staging buffer starts and ends in the common state.
+            Buffer(buffer, before, after) => unsafe {
+                list.list
+                    .ResourceBarrier(&[crate::host::transition(buffer, before, after)]);
+            },
+            // SAFETY: the direct plan requires compatible live textures.
+            Direct(dst, src) => unsafe { list.list.CopyResource(dst, src) },
+            // SAFETY: the plan checked both footprints for every subresource
+            // and sized the staging buffer to hold all of them.
+            ToBuffer(buffer, src, index, row) => unsafe {
+                list.list
+                    .CopyTextureRegion(&rows(buffer, row), 0, 0, 0, &part(src, index), None);
+            },
+            FromBuffer(dst, buffer, index, row) => unsafe {
+                list.list
+                    .CopyTextureRegion(&part(dst, index), 0, 0, 0, &rows(buffer, row), None);
+            },
         }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, written, read)]);
-        for (index, (_, of_read)) in through.parts.iter().enumerate() {
-            list.list
-                .CopyTextureRegion(&part(to, index), 0, 0, 0, &rows(of_read), None);
-        }
-        list.list
-            .ResourceBarrier(&[crate::host::transition(&through.buffer, read, common)]);
-    }
-    list.keep(&through.buffer);
+    });
     true
 }
 
@@ -692,4 +780,106 @@ pub(crate) fn mapped_bytes(at: *const u8, len: usize) -> u64 {
         block += n;
     }
     there
+}
+
+#[cfg(test)]
+mod alias_tests {
+    use super::AliasCommand::*;
+    use super::*;
+
+    const SOURCE: u8 = 1;
+    const VIEW: u8 = 2;
+    const STAGING: u8 = 3;
+
+    fn check_barrier(command: &AliasCommand<'_, u8>, before_copy: bool) {
+        let Texture(resource, b) = command else {
+            panic!("expected a texture barrier, got {command:?}");
+        };
+        assert_eq!(*resource, VIEW);
+        assert_eq!(
+            [b.LayoutBefore, b.LayoutAfter],
+            [D3D12_BARRIER_LAYOUT_COMMON; 2]
+        );
+        assert_eq!(b.Flags, D3D12_TEXTURE_BARRIER_FLAG_NONE);
+        assert_eq!(
+            b.Subresources,
+            D3D12_BARRIER_SUBRESOURCE_RANGE {
+                IndexOrFirstMipLevel: u32::MAX,
+                ..Default::default()
+            }
+        );
+        let read = (
+            D3D12_BARRIER_SYNC_ALL_SHADING,
+            D3D12_BARRIER_ACCESS_SHADER_RESOURCE,
+        );
+        let write = (D3D12_BARRIER_SYNC_COPY, D3D12_BARRIER_ACCESS_COPY_DEST);
+        assert_eq!(
+            [(b.SyncBefore, b.AccessBefore), (b.SyncAfter, b.AccessAfter)],
+            if before_copy {
+                [read, write]
+            } else {
+                [write, read]
+            }
+        );
+    }
+
+    #[test]
+    fn direct_alias_refresh_brackets_the_placed_view() {
+        let mut commands = Vec::new();
+        record_alias(true, false, VIEW, SOURCE, || None, |cmd| commands.push(cmd));
+        assert_eq!(commands.len(), 3);
+        check_barrier(&commands[0], true);
+        assert_eq!(commands[1], Direct(VIEW, SOURCE));
+        check_barrier(&commands[2], false);
+    }
+
+    #[test]
+    fn staged_alias_refresh_brackets_all_six_writes_once() {
+        let mut parts = [AliasPart::default(); 6];
+        for (i, (src, dst)) in parts.iter_mut().enumerate() {
+            src.Offset = i as u64 * 512;
+            dst.Offset = src.Offset;
+            src.Footprint.Format = DXGI_FORMAT_R32_FLOAT;
+            dst.Footprint.Format = DXGI_FORMAT_R8G8B8A8_UNORM;
+        }
+        let mut commands = Vec::new();
+        record_alias(
+            false,
+            true,
+            VIEW,
+            SOURCE,
+            || Some((STAGING, &parts)),
+            |cmd| commands.push(cmd),
+        );
+        let common = D3D12_RESOURCE_STATE_COMMON;
+        let write = D3D12_RESOURCE_STATE_COPY_DEST;
+        let read = D3D12_RESOURCE_STATE_COPY_SOURCE;
+        let mut commands = commands.into_iter();
+        assert_eq!(commands.next(), Some(Buffer(STAGING, common, write)));
+        for (i, (src, _)) in parts.iter().enumerate() {
+            assert_eq!(commands.next(), Some(ToBuffer(STAGING, SOURCE, i, src)));
+        }
+        assert_eq!(commands.next(), Some(Buffer(STAGING, write, read)));
+        check_barrier(&commands.next().unwrap(), true);
+        for (i, (_, dst)) in parts.iter().enumerate() {
+            assert_eq!(commands.next(), Some(FromBuffer(VIEW, STAGING, i, dst)));
+        }
+        check_barrier(&commands.next().unwrap(), false);
+        assert_eq!(commands.next(), Some(Buffer(STAGING, read, common)));
+        assert_eq!(commands.next(), None);
+    }
+
+    #[test]
+    fn clean_alias_read_skips_preparation_and_recording() {
+        let mut commands = Vec::new();
+        record_alias(
+            false,
+            false,
+            VIEW,
+            SOURCE,
+            || panic!("clean read prepared a refresh"),
+            |cmd| commands.push(cmd),
+        );
+        assert!(commands.is_empty());
+    }
 }

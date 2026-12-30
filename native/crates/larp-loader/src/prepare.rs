@@ -25,9 +25,12 @@ pub struct PreparedImage {
 }
 
 impl PreparedImage {
-    /// File name for the patched copy, unique per original build.
+    /// File name for the patched copy, unique per original build. Never with
+    /// `-image-` in it: mods take the first module named so for the title, which
+    /// it is in the other renderer. Here the title is the program itself and only
+    /// its libraries are copies, and such a mod read far behind the end of one.
     pub fn file_name(&self) -> String {
-        format!("larp-image-{}.dll", &self.original_hash.to_hex()[..16])
+        format!("title-library-{}.dll", &self.original_hash.to_hex()[..16])
     }
 }
 

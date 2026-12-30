@@ -177,6 +177,29 @@ pub(crate) fn fixed_drive(path: &Path) -> bool {
     path.is_absolute() && !removable && !on_share(&mounts, path)
 }
 
+fn decode_mount_point(field: &str) -> String {
+    let mut point = String::with_capacity(field.len());
+    // Scan only the input so a decoded backslash cannot start another escape.
+    let mut parts = field.split('\\');
+    point.push_str(parts.next().unwrap_or_default());
+    for part in parts {
+        let ch = match part.get(..3) {
+            Some("040") => ' ',
+            Some("011") => '\t',
+            Some("012") => '\n',
+            Some("134") => '\\',
+            _ => {
+                point.push('\\');
+                point.push_str(part);
+                continue;
+            }
+        };
+        point.push(ch);
+        point.push_str(&part[3..]);
+    }
+    point
+}
+
 fn on_share(mounts: &str, path: &Path) -> bool {
     const SHARES: [&str; 11] = [
         "nfs", "nfs4", "cifs", "smb3", "smbfs", "9p", "afs", "ceph", "autofs", "fuse.sshfs", "fuse.rclone",
@@ -185,7 +208,7 @@ fn on_share(mounts: &str, path: &Path) -> bool {
         .lines()
         .filter_map(|line| {
             let mut fields = line.split(' ').skip(1);
-            let point = fields.next()?.replace("\\040", " ");
+            let point = decode_mount_point(fields.next()?);
             Some((point, fields.next()?))
         })
         // The deepest mount holds the path, the later of two on one point.
@@ -354,6 +377,33 @@ fn locale(vars: impl Iterator<Item = String>) -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_escapes_are_decoded_once() {
+        for (encoded, decoded) in [
+            (r"a\040b", "a b"),
+            (r"a\011b", "a\tb"),
+            (r"a\012b", "a\nb"),
+            (r"a\134b", r"a\b"),
+            (r"a\134040b", r"a\040b"),
+            (r"a\011\134\040b", "a\t\\ b"),
+        ] {
+            assert_eq!(decode_mount_point(encoded), decoded);
+            let mounts = format!("root / ext4 rw 0 0\nnas /mnt/{encoded} cifs rw 0 0\n");
+            let path = format!("/mnt/{decoded}/data");
+            assert!(on_share(&mounts, Path::new(&path)), "{encoded}");
+        }
+    }
+
+    #[test]
+    fn later_mount_wins_at_the_same_decoded_point() {
+        let remote = "nas /mnt/a\\011b nfs rw 0 0\n";
+        let local = "disk /mnt/a\\011b ext4 rw 0 0\n";
+        let path = Path::new("/mnt/a\tb/data");
+        assert!(!on_share(&format!("{remote}{local}"), path));
+        assert!(on_share(&format!("{local}{remote}"), path));
+    }
+
     #[test]
     fn earlier_installs_are_offered_as_save_sources() {
         let env = Environment(

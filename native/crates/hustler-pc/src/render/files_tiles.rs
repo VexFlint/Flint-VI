@@ -53,13 +53,16 @@ pub(super) fn layout(key: &Key) -> Option<Layout> {
 }
 
 /// How the levels from `first` on lie as a texture of their own, which is how the engine describes some of its cubes.
-pub(super) fn from_level(key: &Key, first: u32) -> Option<Layout> {
-    let mut k = *key;
-    let width = (u64::from(k[5]) << 32 | u64::from(k[4])) >> first.min(63);
-    (k[4], k[5]) = (width as u32, (width >> 32) as u32);
-    k[6] >>= first.min(31);
-    k[7] = k[7] & 0xffff | (k[7] >> 16).checked_sub(first)? << 16;
-    layout(&k)
+pub(super) fn from_level(full: &Layout, first: u32) -> Option<Layout> {
+    // The layout has resolved a zero mip count in the file to the full chain.
+    let mut desc = full.desc;
+    if first >= desc.mips {
+        return None;
+    }
+    desc.width = (desc.width >> first).max(1);
+    desc.height = (desc.height >> first).max(1);
+    desc.mips -= first;
+    Layout::new(&desc).ok()
 }
 
 pub(super) fn volume(layout: &Layout) -> bool {
@@ -277,11 +280,30 @@ pub(in super::super) mod tests {
         assert_eq!(Read { bytes: &[0; 65536], offset: 0, image: &v, shift: 0 }.pieces((0, 8)), (vec![], true));
     }
 
+    #[test]
+    fn shifted_cube_with_implicit_mips_uses_the_smaller_face_stride() {
+        let full = layout(&described(3, 256, 256, 6, 0, 95)).unwrap();
+        let small = layout(&described(3, 64, 64, 6, 7, 95)).unwrap();
+        let shifted = from_level(&full, 2).expect("the full chain from level two");
+        assert_eq!(shifted, small);
+        assert!(from_level(&full, 9).is_none());
+        assert!(from_level(&full, u32::MAX).is_none());
+    }
+
+    #[test]
+    fn a_short_cube_chain_stops_at_its_last_declared_level() {
+        let short = layout(&described(3, 256, 256, 6, 4, 95)).unwrap();
+        assert_eq!(from_level(&short, 3).unwrap().desc.mips, 1);
+        assert!(from_level(&short, 4).is_none());
+        assert!(from_level(&short, 5).is_none());
+    }
+
     /// The engine describes a cube with fewer levels as a smaller one, and its bytes lie accordingly.
     #[test]
     fn levels_of_a_smaller_texture_are_the_larger_ones_from_their_level_on() {
         let k = described(3, 256, 256, 6, 9, 95);
-        let (large, small) = (layout(&k).expect("a layout"), from_level(&k, 2).expect("a smaller one"));
+        let large = layout(&k).expect("a layout");
+        let small = from_level(&large, 2).expect("a smaller one");
         assert_eq!((small.desc.width, small.desc.mips, slices(&small)), (64, 7, 6));
         let (tiled, painted) = painted(&small, 5);
         let read = Read { bytes: &tiled, offset: 0, image: &small, shift: 2 };
@@ -291,7 +313,7 @@ pub(in super::super) mod tests {
             assert_eq!(got, painted[&(level - 2, slice)]);
             assert_eq!(Rows::of(&large, level, 256), Rows::of(&small, level - 2, 256));
         }
-        assert!(from_level(&k, 10).is_none());
+        assert!(from_level(&large, 10).is_none());
         assert!(layout(&[1; 14]).is_none(), "a buffer");
     }
 
