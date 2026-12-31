@@ -1007,8 +1007,10 @@ larp_inhibit_idle_start() {
     command -v "$tool" >/dev/null 2>&1 || missing="$tool"
   fi
   if [[ -n "$tool" && -z "$missing" ]]; then
+    # An exited script the launcher has not reaped yet (state Z) counts as gone:
+    # the launcher waits for this watchdog before it reaps it.
     # shellcheck disable=SC2016 # expanded by the inner bash
-    "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null; do sleep 1; done' _ "$$" \
+    "${inhibitor[@]}" bash -c 'while kill -0 "$1" 2>/dev/null && [[ "$(</proc/$1/stat)" != *") Z "* ]]; do sleep 1; done' _ "$$" \
       >/dev/null 2>&1 &
     LARP_IDLE_HOLDER_PID=$!
     # Without a session bus the tool fails at once.
