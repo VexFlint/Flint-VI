@@ -821,6 +821,7 @@ mod primary_tests {
 
         let tail = "larp: host GPU failure: relay fences; device removed: 0x887A0005";
         let mut report = RunReport {
+            refused: None,
             #[cfg(unix)]
             exit: ExitStatus::from_raw(5 << 8),
             #[cfg(windows)]
