@@ -8,7 +8,7 @@ pub const GROUP: u16 = 1;
 
 const RT_ICON: u16 = 3;
 const RT_GROUP_ICON: u16 = 14;
-const RT_VERSION: u16 = 16;
+pub const RT_VERSION: u16 = 16;
 
 fn u16_at(bytes: &[u8], at: usize) -> Option<u16> {
     Some(u16::from_le_bytes(bytes.get(at..at + 2)?.try_into().ok()?))
@@ -34,15 +34,14 @@ fn entry(out: &mut Vec<u8>, kind: u16, name: u16, data: &[u8]) {
     out.resize(out.len().next_multiple_of(4), 0);
 }
 
-/// The `.res` file with the pictures of the `.ico` file `ico` and their
-/// group; `None` if it is not a whole icon file.
-pub fn resource(ico: &[u8]) -> Option<Vec<u8>> {
+/// The pictures of the `.ico` file `ico` and their group, each with its type
+/// and number; `None` if it is not a whole icon file.
+pub fn icons(ico: &[u8]) -> Option<Vec<(u16, u16, Vec<u8>)>> {
     let count = u16_at(ico, 4)?;
     if u16_at(ico, 0)? != 0 || u16_at(ico, 2)? != 1 || count == 0 {
         return None;
     }
     let mut out = Vec::new();
-    entry(&mut out, 0, 0, &[]); // Every 32-bit .res begins with an empty entry.
     let mut group = ico[..6].to_vec();
     for i in 0..count {
         // ICONDIRENTRY: twelve bytes shared with the group's entry, then the
@@ -50,11 +49,22 @@ pub fn resource(ico: &[u8]) -> Option<Vec<u8>> {
         let at = 6 + 16 * usize::from(i);
         let size = usize::try_from(u32_at(ico, at + 8)?).ok()?;
         let from = usize::try_from(u32_at(ico, at + 12)?).ok()?;
-        entry(&mut out, RT_ICON, i + 1, ico.get(from..from.checked_add(size)?)?);
+        out.push((RT_ICON, i + 1, ico.get(from..from.checked_add(size)?)?.to_vec()));
         group.extend(&ico[at..at + 12]);
         group.extend((i + 1).to_le_bytes());
     }
-    entry(&mut out, RT_GROUP_ICON, GROUP, &group);
+    out.push((RT_GROUP_ICON, GROUP, group));
+    Some(out)
+}
+
+/// The `.res` file with [`icons`]; `None` if `ico` is not a whole icon file.
+pub fn resource(ico: &[u8]) -> Option<Vec<u8>> {
+    let icons = icons(ico)?;
+    let mut out = Vec::new();
+    entry(&mut out, 0, 0, &[]); // Every 32-bit .res begins with an empty entry.
+    for (kind, name, data) in &icons {
+        entry(&mut out, *kind, *name, data);
+    }
     Some(out)
 }
 
@@ -77,10 +87,16 @@ fn block(key: &str, value: &[u8], text: bool, inner: &[Vec<u8>]) -> Vec<u8> {
     out
 }
 
-/// Adds the version Explorer shows under Details to a `.res` file: a program
-/// that does not say what it is looks suspicious to virus scanners. `version` is
-/// the package's, `1.2.3` or `1.2.3-beta.4`; `None` for any other.
+/// Adds [`version_info`] to a `.res` file.
 pub fn with_version(mut res: Vec<u8>, version: &str, strings: &[(&str, &str)]) -> Option<Vec<u8>> {
+    entry(&mut res, RT_VERSION, 1, &version_info(version, strings)?);
+    Some(res)
+}
+
+/// The version Explorer shows under Details: a program that does not say what
+/// it is looks suspicious to virus scanners. `version` is the package's,
+/// `1.2.3` or `1.2.3-beta.4`; `None` for any other.
+pub fn version_info(version: &str, strings: &[(&str, &str)]) -> Option<Vec<u8>> {
     let parts: Vec<u16> = version.split('-').next()?.split('.').map(|p| p.parse().ok()).collect::<Option<_>>()?;
     let [major, minor, patch] = parts[..] else {
         return None;
@@ -105,6 +121,5 @@ pub fn with_version(mut res: Vec<u8>, version: &str, strings: &[(&str, &str)]) -
     let table = block("StringFileInfo", &[], true, &[block("040904b0", &[], true, &texts)]);
     let language: Vec<u8> = [0x0409u16, 0x04B0].into_iter().flat_map(u16::to_le_bytes).collect();
     let languages = block("VarFileInfo", &[], true, &[block("Translation", &language, false, &[])]);
-    entry(&mut res, RT_VERSION, 1, &block("VS_VERSION_INFO", &fixed, false, &[table, languages]));
-    Some(res)
+    Some(block("VS_VERSION_INFO", &fixed, false, &[table, languages]))
 }

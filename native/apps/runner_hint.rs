@@ -29,8 +29,8 @@ fn explain(tool: &str, args: &[String], is_file: impl FnOnce(&str) -> bool) -> O
         || args.iter().any(|arg| matches!(arg.as_str(), "--execute" | "-skipToIIS") || game(arg));
     runner.then(|| {
         format!(
-            "{tool}.exe {purpose} and cannot launch the game. Start Vodka Continued with vodka-continued-launcher.exe \
-             (or point your launcher at vodka-continued.exe; for a standalone native test folder, run \"1 Prepare.cmd\" and then \"2 Play.cmd\")."
+            "{tool}.exe {purpose} and cannot launch the game. Start Flint with Flint-Launcher.exe \
+             (or point your launcher at flint-vi.exe; for a standalone native test folder, run \"1 Prepare.cmd\" and then \"2 Play.cmd\")."
         )
     })
 }
@@ -49,7 +49,7 @@ mod tests {
         ] {
             let message = super::explain(tool, &args.iter().map(|s| s.to_string()).collect::<Vec<_>>(), |_| false).unwrap();
             assert!(message.starts_with(&format!("{tool}.exe ")));
-            for hint in ["cannot launch the game", "vodka-continued-launcher.exe", "vodka-continued.exe", "1 Prepare.cmd", "2 Play.cmd"] {
+            for hint in ["cannot launch the game", "Flint-Launcher.exe", "flint-vi.exe", "1 Prepare.cmd", "2 Play.cmd"] {
                 assert!(message.contains(hint));
             }
         }

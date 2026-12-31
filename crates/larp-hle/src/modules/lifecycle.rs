@@ -86,6 +86,16 @@ pub extern "system" fn CreateWindowExW(
     hwnd
 }
 
+/// The title names its window with the word it was made under; the player
+/// sees Flint. Any other name stays.
+fn window_name(name: PCSTR) -> PCSTR {
+    // SAFETY: a window name is NUL-terminated, or null for none.
+    if !name.is_null() && unsafe { std::ffi::CStr::from_ptr(name.cast()) } == c"Americas" {
+        return c"Flint".as_ptr().cast();
+    }
+    name
+}
+
 /// See [`CreateWindowExW`].
 pub extern "system" fn CreateWindowExA(
     ex_style: u32,
@@ -105,7 +115,7 @@ pub extern "system" fn CreateWindowExA(
     // SAFETY: the title's own arguments, forwarded (the size fitted).
     let hwnd = unsafe {
         wm::CreateWindowExA(
-            ex_style, class, name, style, x, y, width, height, parent, menu, instance, param,
+            ex_style, class, window_name(name), style, x, y, width, height, parent, menu, instance, param,
         )
     };
     hook(hwnd);
@@ -392,6 +402,17 @@ mod close_tests {
     use std::time::Instant;
 
     const CHILD: &str = "VODKA_TEST_WINDOW_LOST";
+
+    #[test]
+    fn only_the_titles_own_window_is_renamed() {
+        let named = |name: &std::ffi::CStr| {
+            // SAFETY: both names are static and NUL-terminated.
+            unsafe { std::ffi::CStr::from_ptr(window_name(name.as_ptr().cast()).cast()) }.to_owned()
+        };
+        assert_eq!(named(c"Americas").as_c_str(), c"Flint");
+        assert_eq!(named(c"Save").as_c_str(), c"Save");
+        assert!(window_name(std::ptr::null()).is_null());
+    }
 
     #[test]
     fn a_refused_thread_is_reported_and_does_not_panic() {

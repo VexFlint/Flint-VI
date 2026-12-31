@@ -1764,7 +1764,7 @@ fn main() -> ExitCode {
         Ok(()) => ExitCode::SUCCESS,
         Err(e) => {
             eprintln!(
-                "{e}\nNative launch stopped. For the other renderer, select Legacy under Settings > Graphics > Renderer in the desktop launcher."
+                "{e}\nNative launch stopped. For the other renderer, select Normal under Settings > Graphics > Renderer in the desktop launcher."
             );
             #[cfg(windows)]
             if let Some(code) = gpu_exit(e.as_ref()) {

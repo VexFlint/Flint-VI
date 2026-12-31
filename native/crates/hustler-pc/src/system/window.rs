@@ -426,11 +426,17 @@ fn detach_context(window: HWND, associate: impl FnOnce(HWND, *mut c_void)) {
     }
 }
 
-/// The engine asks for a window as large as its pictures.
+/// The program's own icon ([`super::program`]); none in a program without one.
+pub(crate) fn icon() -> HICON {
+    // SAFETY: the process's program, and the number of its icon.
+    unsafe { LoadIconW(windows_sys::Win32::System::LibraryLoader::GetModuleHandleW(std::ptr::null()), std::ptr::without_provenance(1)) }
+}
+
+/// The engine asks for a window as large as its pictures. (The name it gives is the one the game had while it was made.)
 extern "system" fn create(
     more: u32,
     class: *const u8,
-    name: *const u8,
+    _name: *const u8,
     _style: u32,
     _x: i32,
     _y: i32,
@@ -447,8 +453,8 @@ extern "system" fn create(
     let [w, h] = size(&at);
     let style = if whole { BARE } else { ORDINARY };
     let none = std::ptr::null_mut();
-    // SAFETY: the engine's class and name; a window of the thread that asks for it.
-    let window = unsafe { CreateWindowExA(more, class, name, style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
+    // SAFETY: the engine's class; a window of the thread that asks for it.
+    let window = unsafe { CreateWindowExA(more, class, c"Flint".as_ptr().cast(), style, at.left, at.top, w, h, none, none, instance, std::ptr::null()) };
     disable_ime(window);
     if !window.is_null() {
         WHOLE.store(whole, Release);
@@ -459,6 +465,13 @@ extern "system" fn create(
         windowplace::begin(windows::Win32::Foundation::HWND(window), whole);
         if whole {
             refit(window);
+        }
+        let icon = icon();
+        if !icon.is_null() {
+            for which in [ICON_BIG, ICON_SMALL] {
+                // SAFETY: a window of this thread, and an icon that stays as long as the program.
+                unsafe { SendMessageW(window, WM_SETICON, which as WPARAM, icon as LPARAM) };
+            }
         }
         tracing::info!("window: {w}x{h} at {},{} for pictures of {width}x{height}; {}", at.left, at.top, if whole { "it covers its screen" } else { "an ordinary one" });
     }

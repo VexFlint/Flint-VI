@@ -265,7 +265,7 @@ fn draw(prompt: &Prompt, over: Spot, em: f32, theme: &Theme) -> super::Pane {
     c.outline(area, 16.0, 1.0, theme.line);
     widgets::logo(&mut c, theme, Point::new(left, 15.0), 24.0);
     let at = |x, mid, style| Point::new(x, text::baseline(mid, style));
-    c.text(at(left + 32.0, 27.0, STATUS), "VODKA Continued", STATUS, theme.fg);
+    c.text(at(left + 32.0, 27.0, STATUS), "Flint", STATUS, theme.fg);
     let close = design(CLOSE);
     if over == Spot::Close {
         c.rounded(close, 16.0, theme.hover);
@@ -336,7 +336,7 @@ fn em(window: HWND) -> f32 {
 
 fn make(first_paint: impl FnOnce(HWND) -> bool) -> Option<HWND> {
     let wide = |text: &str| text.encode_utf16().chain([0]).collect::<Vec<u16>>();
-    let (class, name) = (wide("hustler-waiting"), wide("Grand Theft Auto VI"));
+    let (class, name) = (wide("hustler-waiting"), wide("Flint"));
     // SAFETY: plain creations, with texts that have an end; the window belongs to this thread.
     unsafe {
         let module = GetModuleHandleW(null());
@@ -345,6 +345,7 @@ fn make(first_paint: impl FnOnce(HWND) -> bool) -> Option<HWND> {
             lpfnWndProc: Some(procedure),
             hInstance: module,
             hCursor: LoadCursorW(null_mut(), IDC_ARROW),
+            hIcon: crate::system::window::icon(),
             lpszClassName: class.as_ptr(),
             ..std::mem::zeroed()
         };

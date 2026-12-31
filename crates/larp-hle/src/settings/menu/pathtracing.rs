@@ -303,7 +303,7 @@ fn refresh(m: &mut Menu, now: Instant, dirty: bool) {
         stats.push(("Graphics card".to_owned(), format!("{busy:.0} % busy")));
     }
     let view = PathTracingView {
-        version: format!("VIPT {VERSION} by noasden, in Vodka Continued {}", overlay::version()),
+        version: format!("VIPT {VERSION} by noasden, in Flint {}", overlay::version()),
         on: status.on,
         running: status.running,
         hindered: status.hindered.map(str::to_owned),

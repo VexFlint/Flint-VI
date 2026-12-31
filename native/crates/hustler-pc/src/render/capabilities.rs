@@ -10,7 +10,7 @@ pub(super) fn native_startup_limit(vendor: u32, description: &[u16]) -> Option<&
     let (_, suffix) = lower.split_once("rx")?;
     let model = suffix.trim_start().as_bytes();
     (model.starts_with(b"6") && model.iter().take_while(|b| b.is_ascii_digit()).count() == 4)
-        .then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Legacy renderer.")
+        .then_some("Native cannot start on Radeon RX 6000 cards yet. Choose Normal.")
 }
 
 #[test]

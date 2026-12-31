@@ -7,6 +7,10 @@
 //! functions of Windows: those have to be there before the first thread). The copy is game data and stays on the user's disk.
 
 use larp_pe::layout::{self, dir, read_u32};
+#[allow(dead_code, reason = "the .res file is for the build scripts")]
+#[path = "../../../../../apps/larp/build_support/exe_icon.rs"]
+mod exe_icon;
+
 use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 
 /// Our library, beside the program, and the function of it the program begins with.
@@ -137,6 +141,54 @@ pub(super) fn of_windows(library: &str, symbol: &ImportSymbol) -> Option<usize> 
     unsafe { GetProcAddress(module, symbol) }.map(|at| at as *const () as usize)
 }
 
+/// What Explorer, the taskbar and the Task Manager show of the program made: the Flint icon and what it is. Where that stands, and how much of it
+/// there is. (A table of tables: by type, number and language, each in ascending order; places in it count from its beginning, but for the data's.)
+fn shown_as(data: &mut Block) -> Option<[u32; 2]> {
+    let version = env!("VODKA_MENU_VERSION");
+    let strings = [
+        ("CompanyName", "Flint"),
+        ("FileDescription", "Flint"),
+        ("FileVersion", version),
+        ("ProductName", "Flint"),
+        ("ProductVersion", version),
+    ];
+    let mut all = exe_icon::icons(include_bytes!("../../../../../launcher/src-tauri/icons/icon.ico"))?;
+    all.push((exe_icon::RT_VERSION, 1, exe_icon::version_info(version, &strings)?));
+    all.sort_by_key(|&(kind, number, _)| (kind, number));
+    let types: Vec<_> = all.chunk_by(|a, b| a.0 == b.0).collect();
+
+    const HEAD: usize = 16;
+    const ROW: usize = 8;
+    const TABLE: u32 = 1 << 31;
+    let numbers_at = HEAD + ROW * types.len();
+    let languages_at = numbers_at + HEAD * types.len() + ROW * all.len();
+    let leaves_at = languages_at + (HEAD + ROW) * all.len();
+    let begins = data.room(8, leaves_at + 16 * all.len());
+    let head = |rows: usize| [0, 0, 0, (rows as u32) << 16];
+    let mut tables: Vec<u32> = head(types.len()).to_vec();
+    let mut at = numbers_at;
+    for of in &types {
+        tables.extend([u32::from(of[0].0), TABLE | at as u32]);
+        at += HEAD + ROW * of.len();
+    }
+    let mut languages = (languages_at..).step_by(HEAD + ROW);
+    for of in &types {
+        tables.extend(head(of.len()));
+        for (_, number, _) in *of {
+            tables.extend([u32::from(*number), TABLE | languages.next()? as u32]);
+        }
+    }
+    for leaf in (leaves_at..).step_by(16).take(all.len()) {
+        tables.extend(head(1));
+        tables.extend([0x0409, leaf as u32]);
+    }
+    for (_, _, bytes) in &all {
+        tables.extend([data.put(8, bytes), bytes.len() as u32, 0, 0]);
+    }
+    data.set(begins, &tables.iter().flat_map(|word| word.to_le_bytes()).collect::<Vec<u8>>());
+    Some([begins, data.at() - begins])
+}
+
 /// What [`make`] made.
 pub struct Made {
     pub bytes: Vec<u8>,
@@ -213,6 +265,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let fast = data.put(4, &1u32.to_le_bytes());
     let folder = data.text(D3D12_FOLDER);
     let path = data.put(8, &(info.image_base + u64::from(folder)).to_le_bytes());
+    let [resources, resources_len] = shown_as(&mut data).ok_or("the Flint icon or version does not fit a program")?;
     let mut exports: Vec<(String, u32)> = info.exports.iter().filter_map(|e| Some((e.name.clone()?, e.rva?))).collect();
     for (name, at) in
         [("D3D12SDKVersion", version), ("D3D12SDKPath", path), ("NvOptimusEnablement", fast), ("AmdPowerXpressRequestHighPerformance", fast)]
@@ -279,10 +332,13 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     for (at, value) in [(layout::OPT_ADDRESS_OF_ENTRY_POINT, code.rva), (56, size), (layout::OPT_CHECKSUM, 0)] {
         set(&mut out, opt + at, &value.to_le_bytes());
     }
+    const RESOURCES: usize = 2;
     const SECURITY: usize = 4;
     // (The range of addresses Windows fills in, `dir::IAT`, stays the original's: ours stand where one can write anyway.)
     for (index, at, len) in [
         (0, shown, shown_len),
+        // (The game's exe has none of its own.)
+        (RESOURCES, resources, resources_len),
         (dir::IMPORT, imports, table_len as u32),
         (dir::BOUND_IMPORT, 0, 0),
         (SECURITY, 0, 0),
@@ -486,6 +542,26 @@ mod tests {
                 // SAFETY: as above.
                 let at = unsafe { GetProcAddress(module, name.as_ptr().cast()) }.map(|f| f as usize);
                 assert_eq!(at, Some(base + export.rva.unwrap() as usize));
+            }
+            // What it is shown as: the icon Windows makes of it, and every picture and text whole.
+            // SAFETY: a module just mapped, and resources of it; an icon of ours is given back.
+            unsafe {
+                use windows_sys::Win32::System::LibraryLoader::{FindResourceW, LoadResource, LockResource, SizeofResource};
+                let mut wanted = exe_icon::icons(include_bytes!("../../../../../launcher/src-tauri/icons/icon.ico")).unwrap();
+                wanted.push((exe_icon::RT_VERSION, 1, exe_icon::version_info(env!("VODKA_MENU_VERSION"), &[]).unwrap()));
+                for (kind, number, bytes) in &wanted {
+                    let found = FindResourceW(module, usize::from(*number) as *const u16, usize::from(*kind) as *const u16);
+                    assert!(!found.is_null(), "no resource {number} of type {kind}");
+                    let there = std::slice::from_raw_parts(LockResource(LoadResource(module, found)).cast::<u8>(), SizeofResource(module, found) as usize);
+                    if *kind == exe_icon::RT_VERSION {
+                        let text: Vec<u8> = "FileDescription\0".encode_utf16().flat_map(u16::to_le_bytes).collect();
+                        assert!(there.windows(text.len()).any(|w| w == text), "it does not say what it is");
+                    } else {
+                        assert!(there == &bytes[..], "resource {number} of type {kind} is another");
+                    }
+                }
+                let icon = windows_sys::Win32::UI::WindowsAndMessaging::LoadIconW(module, usize::from(exe_icon::GROUP) as *const u16);
+                assert!(!icon.is_null(), "Windows makes no icon of it");
             }
             // Where it begins: a jump through the slot of our start, whose name stands there until it is bound.
             // SAFETY: inside the image, as its headers say.

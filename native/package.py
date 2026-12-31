@@ -119,7 +119,7 @@ def source_revision():
                      "crates/larp-shader/src/emit/by_hash/rr_raw.rs", "crates/larp-shader/src/emit/lower/rr_raw.rs",
                      "crates/larp-gpu/src/nis", "crates/larp-gpu/src/transfer.hlsl", "shaders/smooth",
                      "crates/larp-gpu/src/dlss/nr", "crates/larp-overlay",
-                     "launcher/src/fonts", "apps/larp/Cargo.toml", "Cargo.toml")
+                     "launcher/src/fonts", "launcher/src-tauri/icons/icon.ico", "apps/larp/build_support/exe_icon.rs", "apps/larp/Cargo.toml", "Cargo.toml")
     except (OSError, subprocess.SubprocessError):
         return None
     # Porcelain v2 puts branch metadata in # headers. Never copy names,
