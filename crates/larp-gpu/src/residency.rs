@@ -459,6 +459,54 @@ mod tests {
         assert_eq!(committed_class(), committed.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
     }
 
+    /// The calls a small card makes, on whichever card is there: a ranked heap that takes a
+    /// placed target, for each kind of heap the pool makes, and a reservation given and returned.
+    #[test]
+    #[ignore = "needs a D3D12 device"]
+    fn a_card_takes_the_ranked_heap_and_the_reservation() {
+        use windows::Win32::Graphics::{Direct3D::D3D_FEATURE_LEVEL_12_0, Dxgi::Common::*, Dxgi::*};
+        // SAFETY: plain creation and calls on objects this test owns.
+        unsafe {
+            let factory: IDXGIFactory4 = CreateDXGIFactory1().unwrap();
+            let adapter: IDXGIAdapter3 = factory.EnumAdapters1(0).unwrap().cast().unwrap();
+            let mut device: Option<ID3D12Device> = None;
+            D3D12CreateDevice(&adapter, D3D_FEATURE_LEVEL_12_0, &mut device).unwrap();
+            let device = device.unwrap();
+            let ranking: ID3D12Device1 = device.cast().unwrap();
+            for flags in [
+                D3D12_HEAP_FLAG_NONE, D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES,
+                D3D12_HEAP_FLAG_ALLOW_ONLY_NON_RT_DS_TEXTURES, D3D12_HEAP_FLAG_ALLOW_ONLY_BUFFERS,
+            ] {
+                let heap = ranked_heap(&device, &ranking, &D3D12_HEAP_DESC {
+                    SizeInBytes: 64 << 20,
+                    Properties: D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    Alignment: 0,
+                    Flags: flags,
+                }).unwrap();
+                if flags == D3D12_HEAP_FLAG_ALLOW_ONLY_RT_DS_TEXTURES {
+                    let mut target: Option<ID3D12Resource> = None;
+                    device.CreatePlacedResource(&heap, 0, &D3D12_RESOURCE_DESC {
+                        Dimension: D3D12_RESOURCE_DIMENSION_TEXTURE2D,
+                        Width: 1920, Height: 1080, DepthOrArraySize: 1, MipLevels: 1,
+                        Format: DXGI_FORMAT_R8G8B8A8_UNORM,
+                        SampleDesc: DXGI_SAMPLE_DESC { Count: 1, Quality: 0 },
+                        Flags: D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET,
+                        ..Default::default()
+                    }, D3D12_RESOURCE_STATE_RENDER_TARGET, None, &mut target).unwrap();
+                    assert!(target.is_some());
+                }
+            }
+            let mut info = DXGI_QUERY_VIDEO_MEMORY_INFO::default();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap();
+            let asked = info.AvailableForReservation;
+            adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, asked).unwrap();
+            adapter.QueryVideoMemoryInfo(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, &mut info).unwrap();
+            println!("offered {} MB, reserved {} MB", asked >> 20, info.CurrentReservation >> 20);
+            adapter.SetVideoMemoryReservation(0, DXGI_MEMORY_SEGMENT_GROUP_LOCAL, 0).unwrap();
+            device.GetDeviceRemovedReason().unwrap();
+        }
+    }
+
     #[test]
     fn either_switch_leaves_the_title_heap_at_the_default() {
         assert!(title_heap_wanted(true, true));
