@@ -467,6 +467,8 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_ENTITY_PART_GUARD",
     "LARP_CHILD_GUARD",
     "LARP_FIRST_SPEED",
+    // Startup size of the streamed categories; no shader or blob changes.
+    "LARP_SMALL_CARD_RESERVE",
     // A hint to Windows about the card's memory; no shader or blob changes.
     "LARP_CARD_RESERVE",
     // Which shared heap keeps the card's memory; no shader or blob changes.
@@ -1575,6 +1577,7 @@ mod tests {
             "LARP_WINE_STATIC_SAMPLER_ORDER", "LARP_WINE_RESERVED_PAGES",
             "LARP_PRELUDE_UPLOADS", "LARP_COPY_QUEUE_PARALLEL", "LARP_HEAP_DIRECT", "LARP_HEAP_DIRECT_SHARDED",
             "LARP_ASYNC_PRELUDE_SPLIT", "LARP_CARD_CLOCK",
+            "LARP_SMALL_CARD_RESERVE",
             "LARP_CARD_RESERVE",
             "LARP_ALIAS_REPLACE_RANK",
             "LARP_DSTORAGE_ZLIB_RECLAIM",
