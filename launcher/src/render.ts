@@ -29,6 +29,7 @@ import { nativeBlocked, nvidiaDriver,
 import { gameDisplayOptions } from './displays'
 import { getLanguage, t } from './i18n'
 import { frameGenProvider, launchHook, runtimePlan, vendor, warnNeuralRendering } from './runtimePlan'
+import { linuxEngine } from './engine'
 import { state } from './state'
 import { type Definition, type LaunchOptions, type Paths, type SetupCheck, type Values } from './types'
 import { esc, renderChoices, renderSwitch } from './ui'
@@ -318,11 +319,36 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
   </div>`
 }
 
+/** Launch options that only Vodka reads. The settings themselves say it in `Definition.pengvin`. */
+const vodkaLaunchFields = new Set([
+  'renderer', 'resizableBar', 'cardBudget', 'streamBudget', 'keptMipsMb', 'dstorageCacheGb', 'dlssPreset', 'rrPreset',
+  'dlssInt8', 'mipBias', 'subrenderWorkers', 'lazyPipelines', 'hidePipelineBanner', 'gameLanguage', 'ultrawide',
+  'noLetterbox', 'allowTearing', 'asyncCompute', 'steadierSound', 'weatherFix', 'gpuCrashDiagnostics', 'gpuCrashAuto',
+  'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'useMfgUnlocker', 'mfgUnlocker', 'gameDisplay',
+  'customEnv',
+])
+
+/** What differs when PengVIn runs the game; undefined where the usual rules hold. */
+function pengvinDimState(key: string): { disabled: boolean; offHint?: string } | undefined {
+  const def = state.definitions.get(key)
+  if (vodkaLaunchFields.has(key) || def?.pengvin === false) {
+    return { disabled: true, offHint: t('PengVIn does not have this option. Your choice is kept for Vodka.') }
+  }
+  const generation = isRdna4Gpu() ? 9 : Number(/\bRX ?(\d)\d{3}\b/i.exec(state.hardware?.gpu ?? '')?.[1] ?? 0)
+  // On Radeon cards PengVIn runs these itself, on older ones than Vodka does.
+  if (key === 'neural_rendering' && (settingValue(key) === 'on' || generation === 7 || generation === 9)) return { disabled: false }
+  if (key === 'ray_regeneration' && generation >= 6) return { disabled: false }
+  if (key === 'frame_warp' || key === 'first_person_fov') return { disabled: false }
+  return undefined
+}
+
 /** Contextual dimming rules inspired by Downhill Revived (`when` + `offHint`). */
 function getFieldDimState(key: string): { disabled: boolean; offHint?: string } {
   if (state.config?.linux?.pins && Object.hasOwn(state.config.linux.pins, key)) {
     return { disabled: true, offHint: t('Pinned in Settings → Launcher') }
   }
+  const pengvin = linuxEngine() === 'pengvin' ? pengvinDimState(key) : undefined
+  if (pengvin) return pengvin
   if (key === 'ultrawide' && state.config.launch.resolution !== 'default') {
     return { disabled: true, offHint: t('An explicit resolution sets aspect and UI itself.') }
   }

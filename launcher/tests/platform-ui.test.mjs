@@ -409,7 +409,8 @@ test('the Linux engine decides which runner fields are shown', async () => {
       next(specifier.startsWith('.') && !/\.[jt]s$/.test(specifier) ? specifier + '.ts' : specifier, context),
   })
   const { state } = await import('../src/state.ts')
-  const { renderRunnerSetup, linuxEngine } = await import('../src/runner-settings.ts')
+  const { renderRunnerSetup } = await import('../src/runner-settings.ts')
+  const { linuxEngine } = await import('../src/engine.ts')
   const s = fixture()
   const linux = { ...s.config.linux, engine: 'auto', pengvin: '', proton: '', protonPrefix: '', winePrefix: '', fsr: '' }
   s.boot.platform.engineChoices = ['auto', 'pengvin', 'vodka']

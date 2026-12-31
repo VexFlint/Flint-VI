@@ -1,5 +1,6 @@
 import { backendText } from './backend-text'
 import { icons } from './controls'
+import { linuxEngine } from './engine'
 import { t } from './i18n'
 import { settingCopy } from './pages/settings/copy'
 import { formatChoiceLabel, isBusyProcess, tx } from './render'
@@ -24,12 +25,6 @@ export function runnerBlocked(): boolean {
 }
 
 const engineNames = { pengvin: 'PengVIn', vodka: 'Vodka' }
-
-/** Which engine Play opens on Linux. */
-export function linuxEngine(): 'pengvin' | 'vodka' {
-  const engine = state.config?.linux?.engine ?? 'auto'
-  return engine === 'auto' ? state.boot?.platform?.automaticEngine ?? 'vodka' : engine
-}
 
 function selectField(id: string, label: string, value: string, choices: string[]): string {
   return `<div class="setting-row" data-row-key="runner-${id}">
@@ -130,7 +125,7 @@ export function renderRunnerSetup(): string {
   return `<section class="runner-setup" aria-label="${tx('Linux setup')}">
     ${facts.engineChoices?.length ? selectField('engine', 'Engine', options.engine ?? 'auto', facts.engineChoices) : ''}
     ${pengvin ? '' : selectField('runner', 'Runner', options.runner, facts.runnerChoices)}
-    ${pengvin ? `<p class="runtime-detail">${tx('Flint passes its main graphics settings to PengVIn. PengVIn keeps its other settings and its saves apart.')}</p>` : ''}
+    ${pengvin ? `<p class="runtime-detail">${tx('Both engines share your settings, and changes made in the game’s menu come back here. PengVIn keeps its saves apart.')}</p>` : ''}
     <details id="runner-paths"${(!pengvin && options.runner === 'wine') || requiredSetupFailure() ? ' open' : ''}>
       <summary>${pengvin ? 'PengVIn' : tx('Runner paths')}</summary>
       ${paths.map(key => runnerPath(key, options)).join('')}

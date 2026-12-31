@@ -11,8 +11,9 @@ export const modules = readdirSync(root, { recursive: true })
 export const statements = modules.flatMap(file => [...file.statements])
 
 // The VM fixtures supply both mutable state and redraw callbacks on their global object.
+// Vodka runs the game unless a fixture names the other engine.
 export function launcherScript(source) {
-  return ts.transpileModule('const state = globalThis, views = globalThis\n' + source, {
+  return ts.transpileModule('const state = globalThis, views = globalThis; var linuxEngine = globalThis.linuxEngine ?? (() => "vodka")\n' + source, {
     compilerOptions: { target: ts.ScriptTarget.ES2022, module: ts.ModuleKind.None },
   }).outputText
 }

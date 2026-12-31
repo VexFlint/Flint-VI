@@ -13,9 +13,9 @@ const names = [
   'saveTitleSetting', 'formatChoiceLabel', 'settingValue', 'frameGenerationOptions', 'isNvidiaGpu', 'isIntelGpu', 'isAmdGpu', 'isRdna4Gpu', 'neuralRenderingGpu',
   'detectHardware', 'compactGpuName', 'getFieldDimState', 'renderTitleSettingRow', 'isAutoDefault', 'defaultChoiceLabel', 'refreshSettings',
   'formatSliderReadout', 'selectedFrameGenProvider', 'frameGenProvider', 'launchHook', 'selectedLaunchHook', 'unlockerRelevant', 'warnNeuralRendering', 'neuralRenderingWarning',
-  'saveSegmentedSetting', 'setLaunchOptionValue', 'decorateRow',
+  'saveSegmentedSetting', 'setLaunchOptionValue', 'decorateRow', 'pengvinDimState',
 ]
-const variables = ['TITLE_CASE']
+const variables = ['TITLE_CASE', 'vodkaLaunchFields']
 const launcherState = statements.find(node => ts.isClassDeclaration(node) && node.name.text === 'LauncherState')
 const pending = launcherState.members.find(member => member.name.text === 'hardwarePending')
 assert.equal(pending.initializer.kind, ts.SyntaxKind.TrueKeyword)
@@ -491,6 +491,33 @@ test('Ray Regeneration (AMD) is enabled only on RDNA 4 unless already saved on',
   assert.equal(dim(nvidia).disabled, true)
   assert.equal(dim(rdna3, { ray_regeneration: 'on' }).disabled, false)
   assert.equal(titleSwitchOff.ray_regeneration, 'off')
+})
+
+test('with PengVIn, options only Vodka has are disabled and keep their value', () => {
+  const dim = (gpu, key, saved = {}, engine = 'pengvin') => {
+    const app = launcher({ vendorId: 0x1002, arch: 'unknown', gpu }, saved)
+    app.config = { launch: {} }
+    app.linuxEngine = () => engine
+    app.definitions.set('dark_edges', { key: 'dark_edges', pengvin: false })
+    app.definitions.set('vignette', { key: 'vignette', pengvin: true })
+    return app.getFieldDimState(key)
+  }
+  const rdna4 = 'card1 AMD Radeon RX 9070 XT'
+  const reason = 'PengVIn does not have this option. Your choice is kept for Vodka.'
+  for (const key of ['dark_edges', 'cardBudget', 'customEnv']) {
+    assert.deepEqual({ ...dim(rdna4, key) }, { disabled: true, offHint: reason }, key)
+    assert.notEqual(dim(rdna4, key, {}, 'vodka').offHint, reason, key)
+  }
+  assert.equal(dim(rdna4, 'vignette').disabled, false)
+  // PengVIn runs these on more Radeon cards than Vodka.
+  for (const [gpu, neural, ray] of [
+    [rdna4, false, false], ['card1 PCI 1002:7550', false, false], ['card1 AMD Radeon RX 7900 XTX', false, false],
+    ['card1 AMD Radeon RX 6800', true, false],
+  ]) {
+    assert.equal(dim(gpu, 'neural_rendering').disabled, neural, gpu)
+    assert.equal(dim(gpu, 'ray_regeneration').disabled, ray, gpu)
+  }
+  assert.equal(dim('card1 AMD Radeon RX 6800', 'neural_rendering', { neural_rendering: 'on' }).disabled, false)
 })
 
 test('Frame Warp works with DLSS or Auto Frame Generation on NVIDIA regardless of upscaler brand', () => {

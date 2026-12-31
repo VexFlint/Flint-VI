@@ -19,6 +19,7 @@ import {
 import { playWhenDone, shadersReady } from '../preparation'
 import { currentFit, fitRange } from '../vram-fit'
 import { ShaderStats, preparesShaders } from '../shaderStats'
+import { linuxEngine } from '../engine'
 import { state } from '../state'
 import { type LogLine, type ProcessKind } from '../types'
 import { esc } from '../ui'
@@ -130,7 +131,9 @@ export function gameFileWarning(): string {
 }
 
 function playHeading(): [string, string] {
-  if (isPlaying()) return [t('Playing'), t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())]
+  if (isPlaying()) return [t('Playing'), (linuxEngine() === 'pengvin'
+      ? t('Changes here apply the next time you start the game. To change settings now, pause the game and open Flint.')
+      : t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase()))]
   if (showFirstRun()) return [t('Set up Flint'), firstRunSubtitle()]
   if (preparesShaders(state.process)) {
     return [t('Preparing shaders'), state.process!.kind === 'play' || playWhenDone()

@@ -150,6 +150,8 @@ export interface Definition {
   launchOnly: boolean
   /** Whether profiles carry it; the controller's settings stay on this PC. */
   inProfiles: boolean
+  /** Whether PengVIn, the other engine on Linux, has it too. */
+  pengvin?: boolean
 }
 
 export interface CoreMismatch {

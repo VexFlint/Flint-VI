@@ -26,6 +26,8 @@ pub struct Definition {
     advanced: bool,
     launch_only: bool,
     in_profiles: bool,
+    /// Whether PengVIn, the other engine on Linux, has it too.
+    pengvin: bool,
 }
 
 fn launcher_settings() -> impl Iterator<Item = &'static title::Setting> {
@@ -61,6 +63,10 @@ pub fn definitions() -> Vec<Definition> {
             advanced: def.page == Page::Untested,
             launch_only: launch_only(def),
             in_profiles: carried(def),
+            #[cfg(target_os = "linux")]
+            pengvin: def.key == "rain_fix" || crate::platform::pengvin::table::supported(def.key),
+            #[cfg(not(target_os = "linux"))]
+            pengvin: false,
         })
         .collect()
 }

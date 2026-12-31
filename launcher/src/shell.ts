@@ -68,6 +68,7 @@ import {
   tx,
 } from './render'
 import { profileEditBlocked, refreshProfileControls, runProfileAction } from './profiles'
+import { linuxEngine } from './engine'
 import { state } from './state'
 import { drawCoreMismatch } from './core-pairing'
 import { type ProcessKind, type Tab } from './types'
@@ -155,7 +156,9 @@ function getTopbarSubtitle(tab: Tab = 'Settings'): string {
     case 'Settings':
       // Launcher writes load at startup; only the in-game F10 menu applies changes live.
       if (state.process?.active && state.process.kind === 'play') {
-        return t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase())
+        return (linuxEngine() === 'pengvin'
+      ? t('Changes here apply the next time you start the game. To change settings now, pause the game and open Flint.')
+      : t('Changes here apply the next time you start the game. Press F10 in game to change settings now.').replace('F10', (state.values?.menu_key ?? 'f10').toUpperCase()))
       }
       return state.settingsTab === 'advanced' && !state.search && !state.changedOnly
         ? t('For troubleshooting and testing. The defaults are best for most players.') : ''
