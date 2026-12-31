@@ -2574,4 +2574,5 @@ export default {
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "owner/repo 또는 github.com, codeberg.org의 HTTPS 저장소 URL을 입력하세요.",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "게임이 응답을 멈췄습니다. 게임이 컨트롤러를 찾을 때 USB 또는 Bluetooth 장치가 응답하지 않았습니다.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "필요 없는 USB 및 Bluetooth 장치를 분리한 다음 하나씩 다시 연결하세요.",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "보고서에 launcher.log와 러너, Proton, vkd3d-proton 버전을 포함하세요.",
 } satisfies Record<string, string>

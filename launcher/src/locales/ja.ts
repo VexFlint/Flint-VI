@@ -2524,4 +2524,5 @@ export default {
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "owner/repo または github.com、codeberg.org のリポジトリの HTTPS URL を入力してください。",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "ゲームが応答しなくなりました。コントローラーを探したときに、USB または Bluetooth 機器が応答しませんでした。",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "不要な USB 機器と Bluetooth 機器を外し、1 台ずつ接続し直してください。",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "報告には launcher.log と、ランナー、Proton、vkd3d-proton のバージョンを含めてください。",
 } satisfies Record<string, string>

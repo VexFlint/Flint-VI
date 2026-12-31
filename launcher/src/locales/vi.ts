@@ -2553,4 +2553,5 @@ export default {
   "Starts each frame's game tick as late as the card can take the frame, so what the pad does shows sooner. AMD cards. Off by itself while frame generation runs.": "Bắt đầu mỗi nhịp game muộn nhất mà card vẫn kịp nhận khung hình, để thao tác trên tay cầm hiển thị sớm hơn. Dành cho card AMD. Tự tắt khi Frame Generation đang chạy.",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Trò chơi đã ngừng phản hồi. Một thiết bị USB hoặc Bluetooth không trả lời khi trò chơi tìm tay cầm.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "Rút các thiết bị USB và Bluetooth không cần thiết, rồi kết nối lại từng thiết bị một.",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "Đính kèm launcher.log và phiên bản runner, Proton và vkd3d-proton vào báo cáo.",
 } satisfies Record<string, string>

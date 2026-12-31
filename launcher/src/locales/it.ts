@@ -2376,4 +2376,5 @@ export default {
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "Usa owner/repo o l’URL HTTPS di un repository su github.com o codeberg.org.",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Il gioco ha smesso di rispondere. Un dispositivo USB o Bluetooth non ha risposto quando il gioco ha cercato i controller.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "Scollega i dispositivi USB e Bluetooth che non ti servono, poi ricollegali uno alla volta.",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "Includi nella segnalazione launcher.log e le versioni del runner, di Proton e di vkd3d-proton.",
 } satisfies Record<string, string>

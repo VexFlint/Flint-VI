@@ -2599,4 +2599,5 @@ export default {
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "請輸入 owner/repo 或 github.com 或 codeberg.org 上儲存庫的 HTTPS 網址。",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "遊戲停止回應。遊戲尋找控制器時，有一個 USB 或藍牙裝置沒有回應。",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "拔除不需要的 USB 裝置並中斷藍牙裝置，然後逐一重新連接。",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "請在回報中附上 launcher.log，以及執行器、Proton 和 vkd3d-proton 的版本。",
 } satisfies Record<string, string>

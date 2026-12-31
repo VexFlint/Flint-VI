@@ -2376,4 +2376,5 @@ export default {
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "owner/repo veya github.com ya da codeberg.org üzerindeki bir deponun HTTPS adresini girin.",
   "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "Oyun yanıt vermeyi bıraktı. Oyun kumanda ararken bir USB veya Bluetooth aygıtı yanıt vermedi.",
   "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "İhtiyacın olmayan USB ve Bluetooth aygıtlarını çıkar, sonra tek tek yeniden bağla.",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "Rapora launcher.log dosyasını ve runner, Proton ve vkd3d-proton sürümlerini ekle.",
 } satisfies Record<string, string>
