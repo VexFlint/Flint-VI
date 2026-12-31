@@ -17,7 +17,7 @@ export type Language =
   | 'ko'
   | 'vi'
 export type Tab = 'Play' | 'Settings' | 'Benchmark' | 'Saves' | 'Mods' | 'System' | 'Logs'
-export type ProcessKind = 'play' | 'shaders' | 'profile'
+export type ProcessKind = 'play' | 'shaders' | 'profile' | 'parts'
 export type SettingsTab = 'graphics' | 'display' | 'controls' | 'game' | 'launcher' | 'advanced' | 'experimental' | 'keybinds' | 'buttons' | 'version'
 export type SprintMode = 'click' | 'hold' | 'tap' | 'holda'
 export type PromptStyle = 'auto' | 'keys' | 'xbox' | 'playstation'

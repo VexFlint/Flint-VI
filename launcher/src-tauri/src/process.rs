@@ -58,6 +58,8 @@ pub enum Kind {
     Play,
     Shaders,
     Profile,
+    /// What PengVIn needs besides the game: its driver, compiled here, and the upscalers.
+    Parts,
 }
 
 impl Kind {
@@ -66,6 +68,7 @@ impl Kind {
             Self::Play => "Play",
             Self::Shaders => "Prepare Shaders",
             Self::Profile => "NVIDIA Shader Profile",
+            Self::Parts => "PengVIn Parts",
         }
     }
 }

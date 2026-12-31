@@ -17,7 +17,7 @@ pub(super) fn append_action_args(
     translate: bool,
 ) {
     match kind {
-        Kind::Play => {} // Already built by prepare_command.
+        Kind::Play | Kind::Parts => {} // Already built by prepare_command, or PengVIn's own.
         Kind::Shaders => {
             crate::platform::prepare(child, config, translate);
             // Offline pipelines are keyed by console. Legacy translate has no such flag.

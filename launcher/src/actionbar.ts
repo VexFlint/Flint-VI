@@ -113,6 +113,7 @@ function activityText(): string {
   if (state.stopping) return t('Stopping…')
   if (state.process?.active) {
     if (state.process.kind === 'profile') return t('NV Profile…')
+    if (state.process.kind === 'parts') return t('Installing PengVIn parts')
     if (preparesShaders(state.process)) return t('Preparing shaders')
     const start = state.telemetry.startedAt
     return t('Running · {0}', start ? formatDuration(Date.now() - start) : '00:00')

@@ -172,6 +172,7 @@ pub(crate) struct LaunchContext {
 impl LaunchContext {
     pub(crate) fn new(c: &mut Config, kind: Kind) -> Result<Self> {
         ensure!(kind != Kind::Profile, "Driver profiles require Windows");
+        ensure!(kind != Kind::Parts, "Only the PengVIn engine has parts to install");
         let env = Environment::capture();
         let install = Install::resolve(&env, &c.paths.shader_replace)?;
         Self::resolve(c, env, install)

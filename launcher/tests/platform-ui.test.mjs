@@ -421,10 +421,12 @@ test('the Linux engine decides which runner fields are shown', async () => {
   const native = renderRunnerSetup()
   assert.match(native, /id="runner-engine"[^]*Automatic \(PengVIn\)[^]*id="runner-pengvin"/)
   assert.doesNotMatch(native, /id="runner-runner"|id="runner-proton"/)
+  // Its driver is compiled here, and only when this is clicked.
+  assert.match(native, /data-process="parts"/)
   linux.engine = 'vodka'
   const vodka = renderRunnerSetup()
   assert.match(vodka, /id="runner-runner"[^]*id="runner-proton"/)
-  assert.doesNotMatch(vodka, /id="runner-pengvin"/)
+  assert.doesNotMatch(vodka, /id="runner-pengvin"|data-process="parts"/)
   // An older configuration has no engine, and Windows has nothing to choose.
   delete linux.engine
   s.boot.platform.automaticEngine = 'vodka'

@@ -255,6 +255,7 @@ impl Runner {
         // PengVIn's command needs the settings saved below, and nothing of Vodka's checks.
         let mut first = match &pengvin {
             Some(program) => Command::new(program),
+            None if kind == Kind::Parts => anyhow::bail!("Only the PengVIn engine has parts to install"),
             None => planned(&ctx, &config, &root, kind, false)?,
         };
         self.check_cancelled()?;
@@ -647,6 +648,8 @@ impl Runner {
             {
                 let _ = window.minimize();
             }
+        } else if output.status.kind == Kind::Parts {
+            output.message("Installing PengVIn parts");
         } else if output.status.kind == Kind::Profile {
             output.message("Applying NVIDIA shader profile");
         } else if !output.status.message.starts_with("Translating") {

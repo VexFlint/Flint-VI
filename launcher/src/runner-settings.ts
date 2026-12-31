@@ -134,7 +134,9 @@ export function renderRunnerSetup(): string {
     <div class="runtime-actions">
       ${facts.actions.includes('checkSetup') ? `<button type="button" class="btn sm" id="runner-check" data-runner-action="check"${disabled}>${tx('Check setup')}</button>` : ''}
       ${facts.actions.includes('installCompiler') ? `<button type="button" class="btn sm ghost" id="runner-compiler" data-runner-action="compiler"${disabled}>${tx('Install shader compiler…')}</button>` : ''}
+      ${pengvin ? `<button type="button" class="btn sm" data-process="parts"${disabled}>${tx('Install PengVIn parts')}</button>` : ''}
     </div>
+    ${pengvin ? `<p class="runtime-detail">${tx('Nothing is installed without this button. It downloads what PengVIn needs and compiles its graphics driver on this PC, which can take several minutes.')}</p>` : ''}
     <div class="runtime-detail" role="status" aria-live="polite" aria-atomic="true" id="runner-result"></div>
   </section>`
 }

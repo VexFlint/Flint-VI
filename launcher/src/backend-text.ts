@@ -3,6 +3,7 @@ import { getLanguage, t } from './i18n'
 // The native launcher sends these formatted status strings over IPC. Localize
 // known messages for display only; the diagnostic log still receives the original.
 const formattedMessages: readonly [RegExp, string][] = [
+  [/^(?:PengVIn: )?(.+) must be installed first\. Click Install PengVIn parts in System\.$/, '{0} must be installed first. Click Install PengVIn parts in System.'],
   [/^The native renderer is missing next to flint-vi\.exe\./, 'The native renderer is missing next to flint-vi.exe. Extract the complete Flint Windows zip again or choose Normal under Settings → Graphics → Renderer.'],
   [/^Your saves could not be backed up, so the native renderer was not started\./, 'Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.'],
   [/^Flint could not resolve the import (\S+) \(0xC0000409\)\. See launcher\.log for details\.$/, 'Flint could not resolve the import {0} (0xC0000409). See launcher.log for details.'],

@@ -256,7 +256,7 @@ function updateChrome(): void {
 
   for (const btn of document.querySelectorAll<HTMLButtonElement>('[data-process]')) {
     const kind = btn.dataset.process as ProcessKind
-    const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || !requiredSetupFailure())
+    const valid = pathsReady(kind, state.pathStates) && (kind === 'profile' || kind === 'parts' || !requiredSetupFailure())
     const installing = !!state.runtimeAuto?.active
     btn.disabled = state.editingProfile || !!state.process?.active || state.benchmarkActive || state.runtimeBusy ||
       (kind === 'play' ? state.starting && (!installing || !!state.runtimeAuto?.canceling) : state.starting || installing) ||
@@ -579,7 +579,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
   }
   if (state.editingProfile || isBusyProcess() || state.setupBusy || state.runtimeBusy ||
       (kind !== 'play' && state.runtimeAuto?.active) || state.modsBusy || state.updateInstalling) return
-  if (state.boot?.platform?.importPath || (kind !== 'profile' && requiredSetupFailure())) return
+  if (state.boot?.platform?.importPath || (kind !== 'profile' && kind !== 'parts' && requiredSetupFailure())) return
   if (kind === 'profile' && state.boot?.platform?.profile === false) return
   if (!pathsReady(kind, state.pathStates)) return
   if (kind === 'play') {
@@ -593,7 +593,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     // Blur starts path validation before Play or Prepare gets the click.
     // That work can still be waiting to enter the config queue.
     const revision = state.updateRevision
-    const needsCache = kind !== 'profile'
+    const needsCache = kind !== 'profile' && kind !== 'parts'
     if (needsCache && state.cacheEdit && !state.cacheEdit.saved) void changePath('cacheDir', state.cacheEdit.value.trim())
     const edit = needsCache ? state.cacheEdit : undefined
     if (edit && !await edit.saved) {
@@ -603,7 +603,7 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
     await flushPendingWrites()
     if (needsCache && edit !== state.cacheEdit) return
     if (revision !== state.updateRevision || state.updateInstalling || !pathsReady(kind, state.pathStates)) return
-    if (kind !== 'profile' && requiredSetupFailure()) return
+    if (kind !== 'profile' && kind !== 'parts' && requiredSetupFailure()) return
     // A rejected blur can finish before this click. Preserve its error and the
     // previous run's counters until launch passes validation. The first active
     // status resets the counters for the new child.

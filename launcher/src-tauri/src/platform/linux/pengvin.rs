@@ -148,13 +148,16 @@ fn command_with(program: &Path, choices: &Choices, file: &Path, kind: Kind) -> C
         .stdin(Stdio::null())
         .stdout(Stdio::piped())
         .stderr(Stdio::piped());
-    if kind == Kind::Shaders {
-        cmd.arg("shaders");
-    } else {
-        cmd.args(["run", "--json"]);
-    }
+    match kind {
+        Kind::Shaders => cmd.arg("shaders"),
+        // The player's click, and the only launch that downloads or compiles anything.
+        Kind::Parts => cmd.arg("setup"),
+        _ => cmd.args(["run", "--json", "--no-setup"]),
+    };
     cmd.arg("--config").arg(file);
-    cmd.arg("--game").arg(&choices.config.paths.game_dir);
+    if kind != Kind::Parts {
+        cmd.arg("--game").arg(&choices.config.paths.game_dir);
+    }
     for (key, value) in choices.launch() {
         let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
         cmd.arg("--set").arg(format!("{key}={value}"));
@@ -208,9 +211,24 @@ pub(super) fn check(program: &Path, choices: &Choices) -> Result<String> {
             .collect()
     };
     let problems = text("problems");
-    ensure!(problems.is_empty(), "PengVIn: {}", problems.join("\n"));
+    ensure!(problems.is_empty(), "PengVIn: {}", problems.iter().map(|text| plain(text)).collect::<Vec<_>>().join("\n"));
+    // An older driver still runs, and the game has noise filters of its own.
+    let missing: Vec<_> = text("setup").into_iter().filter(|step| step != "mesa" && step != "ray-regeneration").collect();
+    ensure!(missing.is_empty(), "PengVIn: {} must be installed first. {PARTS_HINT}", missing.join(", "));
     ensure!(out.status.success(), "PengVIn check failed ({}): {}", out.status, stderr.trim());
     Ok(text("notes").join("\n"))
+}
+
+const PARTS_HINT: &str = "Click Install PengVIn parts in System.";
+
+/// PengVIn names its own command for what is missing; in Flint that is a button.
+fn plain(text: &str) -> String {
+    match text.split_once(": pengvin setup") {
+        // `no patched RADV at <path>`: the driver.
+        Some((what, _)) if what.starts_with("no patched") => format!("The PengVIn graphics driver must be installed first. {PARTS_HINT}"),
+        Some((what, _)) => format!("{what}. {PARTS_HINT}"),
+        None => text.to_owned(),
+    }
 }
 
 /// What `pengvin run --json` says, as far as Flint shows it.
@@ -231,7 +249,7 @@ pub(crate) fn event(line: &str) -> Option<Event> {
             total: value["total"].as_u64()?,
         }),
         "phase" if value["phase"] == "title" && value["state"] == "started" => Some(Event::Playing),
-        "refused" => text("message").map(Event::Refused),
+        "refused" => text("message").map(|why| Event::Refused(plain(&why))),
         "note" => text("text").map(Event::Note),
         _ => None,
     }
@@ -274,7 +292,9 @@ mod tests {
             cmd.get_args().map(|a| a.to_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
         let play = args(Kind::Play);
-        assert_eq!(play[..6], ["run", "--json", "--config", "/b/pengvin.toml", "--game", "/games/a b"]);
+        assert_eq!(play[..7], ["run", "--json", "--no-setup", "--config", "/b/pengvin.toml", "--game", "/games/a b"]);
+        assert_eq!(args(Kind::Parts)[..3], ["setup", "--config", "/b/pengvin.toml"]);
+        assert!(!args(Kind::Parts).contains(&"--game".to_owned()));
         // The launch's own choices and pins win every time, so they are not left to the file.
         for set in [
             "display.output=1920x1080", "display.upscaler_quality=ultra_quality", "title.free_roam_rain=false",
@@ -292,6 +312,15 @@ mod tests {
         let refused = r#"{"event":"refused","kind":"game","code":13,"message":"no game"}"#;
         assert_eq!(event(refused), Some(Event::Refused("no game".into())));
         assert_eq!(event("plain text"), None);
+    }
+
+    #[test]
+    fn missing_parts_name_the_button() {
+        let line = r#"{"event":"refused","message":"AMD FSR must be installed first: pengvin setup fsr4"}"#;
+        let expected = format!("AMD FSR must be installed first. {PARTS_HINT}");
+        assert_eq!(event(line), Some(Event::Refused(expected)));
+        assert!(plain("no patched RADV at /a/b.json: pengvin setup builds it").starts_with("The PengVIn graphics driver must"));
+        assert_eq!(plain("The game folder is empty"), "The game folder is empty");
     }
 
     /// Like `pengvin_takes_every_choice`, for the whole command: `FLINT_PENGVIN` and `FLINT_GAME`.

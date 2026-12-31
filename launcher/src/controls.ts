@@ -4,6 +4,7 @@ const requiredPaths: Record<ProcessKind, (keyof Paths)[]> = {
   play: ['gameDir', 'larpExe', 'dataDir', 'cacheDir'],
   shaders: ['gameDir', 'larpExe', 'cacheDir'],
   profile: ['larpExe'],
+  parts: [],
 }
 
 export function pathsReady(kind: ProcessKind, states: Record<keyof Paths, PathCheckState>): boolean {
