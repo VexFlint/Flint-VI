@@ -3,8 +3,7 @@
 use std::borrow::Cow;
 
 use super::catalog_source::{Choice, Page, Setting, Set, adaptive_triggers_available, mnk, path_tracing};
-use larp_game::settings::SETTINGS;
-use super::catalog_source::HostMake;
+use super::catalog_source::{HostMake, SETTINGS};
 #[cfg(test)]
 use super::catalog_source::definitions;
 
@@ -970,7 +969,6 @@ pub(super) fn hints(menu: &str, listening: bool, pad: bool, confirm: bool) -> Ve
 mod tests {
     use super::*;
     use super::super::controls;
-    use crate::settings::SETTINGS;
 
     #[test]
     fn footer_keeps_the_hosts_menu_key_in_each_mode() {

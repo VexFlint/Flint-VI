@@ -4,7 +4,7 @@
 //! correspond to hustler_input::remap, including the two aircraft sets.
 pub(super) use hustler_input::mnk;
 pub(super) const EXTRA_BINDINGS: &[super::catalog::Item] = &[super::catalog::bind("Walk")];
-pub(super) use larp_game::normal::{Choice, Page, Setting};
+pub(super) use larp_game::normal::{Choice, Page, SETTINGS, Setting};
 use larp_game::normal::MENU_SETTINGS;
 
 #[derive(Debug, Copy, Clone, PartialEq, Eq)]
