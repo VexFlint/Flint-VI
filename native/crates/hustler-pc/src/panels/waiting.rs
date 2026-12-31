@@ -263,7 +263,7 @@ fn draw(prompt: &Prompt, over: Spot, em: f32, theme: &Theme) -> super::Pane {
     let room = area.width - left * 2.0;
     let mut c = larp_overlay::Canvas::new(Size::new(area.width, area.height), em / EM, theme.bg);
     c.outline(area, 16.0, 1.0, theme.line);
-    widgets::logo(&mut c, Point::new(left, 15.0), 24.0);
+    widgets::logo(&mut c, theme, Point::new(left, 15.0), 24.0);
     let at = |x, mid, style| Point::new(x, text::baseline(mid, style));
     c.text(at(left + 32.0, 27.0, STATUS), "VODKA Continued", STATUS, theme.fg);
     let close = design(CLOSE);

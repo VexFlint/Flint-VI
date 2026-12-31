@@ -4,7 +4,7 @@ use std::borrow::Cow;
 
 use super::catalog_source::{Choice, Page, Setting, Set, adaptive_triggers_available, mnk, path_tracing};
 use larp_game::settings::SETTINGS;
-use larp_gpu::HostMake;
+use super::catalog_source::HostMake;
 #[cfg(test)]
 use super::catalog_source::definitions;
 

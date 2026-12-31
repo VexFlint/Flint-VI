@@ -32,3 +32,12 @@ pub(super) fn tracing_words(_: super::catalog::Line) -> (&'static str, &'static 
 pub(super) fn definitions() -> impl Iterator<Item = &'static Setting> {
     larp_game::normal::SETTINGS.iter().chain(MENU_SETTINGS)
 }
+
+/// The makes of card the shared catalog tells apart, as `larp_gpu::HostMake` in the normal renderer.
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum HostMake {
+    Nvidia,
+    Amd,
+    Other,
+}

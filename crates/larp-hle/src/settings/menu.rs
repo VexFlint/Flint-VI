@@ -9,7 +9,7 @@ mod catalog_source {
     #[cfg(test)]
     pub(super) use crate::settings::definitions;
     pub(super) use larp_game::settings::{Choice, Page, Setting};
-    pub(super) use larp_gpu::path_tracing::there as path_tracing;
+    pub(super) use larp_gpu::{HostMake, path_tracing::there as path_tracing};
     #[cfg(test)]
     pub(super) use super::tracing_tab::words as tracing_words;
 }

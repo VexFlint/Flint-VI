@@ -1799,7 +1799,8 @@ mod tests {
         assert_eq!(native.target.layer_default(), normal.layer_default());
         assert_eq!(native.when, super::When::Now);
         assert_eq!(native.choices.len(), 9);
-        assert!(!crate::normal::SETTINGS.iter().any(|s| s.key == normal.key));
+        // Flint keeps it in the shared table as well, so that the launcher shows it.
+        assert_eq!(crate::normal::SETTINGS.iter().filter(|s| s.key == normal.key).count(), 1);
     }
 
     use super::*;

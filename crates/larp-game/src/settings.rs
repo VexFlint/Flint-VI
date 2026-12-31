@@ -3082,6 +3082,16 @@ pub fn rain_fix_default(value: Option<&str>) -> bool {
     })
 }
 
+/// The menu's size, for the native renderer's own F10 table. The option itself
+/// stays in [`SETTINGS`], where the launcher reads it.
+pub const MENU_SCALE: Setting = {
+    let mut i = 0;
+    while !matches!(SETTINGS[i].key.as_bytes(), b"menu_scale") {
+        i += 1;
+    }
+    SETTINGS[i]
+};
+
 /// In-game definitions outside [`SETTINGS`], for Native's menu: none, as Flint
 /// lists `menu_scale` there.
 pub const MENU_SETTINGS: &[Setting] = &[];

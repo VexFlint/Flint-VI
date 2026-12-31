@@ -52,7 +52,6 @@ use game_options::GameOptions;
 #[allow(dead_code)]
 #[path = "../../../../crates/larp-gpu/src/gamedisplay.rs"]
 mod gamedisplay;
-#[path = "../../../../launcher/src-tauri/src/mods/installed.rs"]
 mod installed;
 #[path = "../../../restart.rs"]
 pub mod restart;

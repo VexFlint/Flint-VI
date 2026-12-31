@@ -113,7 +113,6 @@ class BuildIdentity(unittest.TestCase):
                                "crates/larp-gpu/src/dlss/sr.rs", "crates/larp-gpu/src/rrraw",
                                "crates/larp-gpu/src/overlay/fit.rs", "crates/larp-gpu/src/overlay/adapter.rs",
                                "crates/larp-shader/src/emit/by_hash/rr_raw.rs", "crates/larp-shader/src/emit/lower/rr_raw.rs",
-                               "launcher/src-tauri/src/mods/installed.rs",
                                "crates/larp-gpu/src/nis", "crates/larp-gpu/src/transfer.hlsl", "shaders/smooth",
                                "crates/larp-gpu/src/dlss/nr", "crates/larp-overlay",
                                "launcher/src/fonts", "apps/larp/Cargo.toml", "Cargo.toml"):
