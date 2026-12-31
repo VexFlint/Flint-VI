@@ -293,4 +293,40 @@ mod tests {
         assert_eq!(event(refused), Some(Event::Refused("no game".into())));
         assert_eq!(event("plain text"), None);
     }
+
+    /// Like `pengvin_takes_every_choice`, for the whole command: `FLINT_PENGVIN` and `FLINT_GAME`.
+    #[test]
+    #[ignore = "needs the PengVIn program and the game"]
+    fn pengvin_takes_every_launch() {
+        let program = PathBuf::from(std::env::var_os("FLINT_PENGVIN").expect("FLINT_PENGVIN"));
+        let game = PathBuf::from(std::env::var_os("FLINT_GAME").expect("FLINT_GAME"));
+        for (console, mode, size, wanted) in [
+            ("series-x", "full", "default", "1920x1080"),
+            ("series-s", "balanced", "2560x1440", "2560x1440"),
+            ("series-x", "fast", "3840x2160", "3840x2160"),
+        ] {
+            let temp = tempfile::tempdir().unwrap();
+            let mut config = Config::default();
+            config.paths.game_dir = game.clone();
+            config.paths.data_dir = temp.path().join("data");
+            config.launch.console = console.into();
+            config.launch.prepare_mode = mode.into();
+            config.launch.resolution = size.into();
+            let ini = settings::path(&config.paths.data_dir);
+            std::fs::create_dir_all(ini.parent().unwrap()).unwrap();
+            std::fs::write(&ini, "resolution = 1920x1080\nupscaler_mode = balanced\n").unwrap();
+            let saved = settings::load(&config.paths.data_dir).unwrap();
+            let choices = Choices { base: temp.path(), config: &config, saved: &saved, card: "rdna4" };
+            let out = command(&program, &choices, Kind::Play).unwrap().arg("--dry-run").output().unwrap();
+            let plan: serde_json::Value = serde_json::from_slice(&out.stdout)
+                .unwrap_or_else(|_| panic!("{}", String::from_utf8_lossy(&out.stderr)));
+            let entries = plan["config"]["entries"].as_array().unwrap_or_else(|| panic!("{plan}"));
+            let value = |key: &str| &entries.iter().find(|entry| entry["key"] == key).expect(key)["value"];
+            assert_eq!(value("display.output"), wanted);
+            assert_eq!(value("title.console"), console);
+            assert_eq!(value("run.precompile"), precompile(mode));
+            assert_eq!(value("display.upscaler_quality"), "balanced");
+            println!("{console} {mode} {size}: problems {}", plan["problems"]);
+        }
+    }
 }
