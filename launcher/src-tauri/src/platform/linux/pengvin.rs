@@ -1,12 +1,13 @@
 //! PengVIn, the other engine on Linux: a native program that runs the game without
-//! Wine or Proton. Flint only starts it. It keeps its own `config.toml`, saves and
-//! shader cache; the choices made in Flint go along as `--set` for that launch, so
-//! an option left on its default here stays what PengVIn's own launcher says.
+//! Wine or Proton. Flint starts it with a config file of Flint's own, written from the
+//! same choices Vodka gets (`table`), and reads back what the player changed in its
+//! in-game menu. PengVIn's own `config.toml` is only the start of that file, for the
+//! options Flint does not have.
 use super::{Environment, Options};
 use crate::{
     config::Config,
     process::Kind,
-    settings::{DEFAULT, Values},
+    settings::{self, DEFAULT, Values},
 };
 use anyhow::{Context, Result, bail, ensure};
 use serde::{Deserialize, Serialize};
@@ -14,6 +15,8 @@ use std::{
     path::{Path, PathBuf},
     process::{Command, Stdio},
 };
+
+pub(crate) mod table;
 
 /// Which engine runs the game.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Serialize, Deserialize)]
@@ -67,93 +70,77 @@ pub(crate) fn generation(hardware: &crate::hardware::Hardware) -> String {
     crate::hardware::architecture(hardware.gpu.as_deref())
 }
 
-/// Flint's choices in PengVIn's words. `default` and what PengVIn has no equal for are left out.
-fn translated(config: &Config, saved: &Values, arch: &str) -> Vec<(&'static str, String)> {
-    let launch = &config.launch;
-    let get = |key: &str| {
-        let value = config.linux.pins.get(key).or_else(|| saved.get(key))?;
-        (value != DEFAULT).then_some(value.as_str())
-    };
-    let mut out: Vec<(&'static str, String)> = vec![
-        ("title.console", launch.console.clone()),
-        ("title.skip_bink", if launch.skip_intro { "intro" } else { "off" }.into()),
-        ("title.free_roam_rain", launch.rain_fix.to_string()),
-        ("display.vsync", launch.vsync.to_string()),
-    ];
-    // As for Vodka: the launch choice first, then the one the game's menu saved.
-    let size = Some(launch.resolution.as_str()).filter(|size| *size != DEFAULT).or_else(|| get("resolution"));
-    out.extend(size.map(|size| ("display.output", size.into())));
-    if let Some(mode) = get("display_mode") {
-        out.push(("display.fullscreen", (mode == "borderless").to_string()));
-    }
-    if let Some(fps) = get("frame_rate").and_then(|v| v.parse::<f64>().ok()).filter(|fps| *fps > 0.0) {
-        out.push(("display.frame_interval", format!("{:.3}", 1000.0 / fps)));
-    }
-    if let Some(upscaler) = get("upscaler") {
-        let name = match upscaler {
-            // Off leaves the game's own upscaler in both.
-            "off" => Some("title"),
-            "fsr" if matches!(arch, "rdna2" | "rdna3" | "rdna4") => Some("fsr4"),
-            "fsr" => Some("fsr3"),
-            "dlss" => Some("dlss"),
-            "xess" => Some("xess"),
-            _ => None,
-        };
-        out.extend(name.map(|name| ("display.upscaler", name.into())));
-    }
-    if let Some(mode) = get("upscaler_mode") {
-        out.push(("display.upscaler_quality", mode.replace(' ', "_")));
-    }
-    if let Some(sharpness) = get("upscaler_sharpening") {
-        out.push(("display.fsr_sharpness", if sharpness == "off" { "0" } else { sharpness }.into()));
-    }
-    match get("frame_generation") {
-        Some("off") => out.push(("display.frame_generation", "off".into())),
-        Some(times) => {
-            let generator = match get("frame_generator") {
-                Some("dlss") => "full",
-                Some("xess") => "xefg",
-                _ => "fsr",
-            };
-            out.push(("display.frame_generation", generator.into()));
-            out.push(("display.frame_generation_frames", times.trim_end_matches('x').into()));
-        }
-        None => {}
-    }
-    for (ours, theirs) in [
-        ("ray_regeneration", "display.ray_regeneration"),
-        ("hdr", "display.hdr"),
-        ("full_reflections", "display.full_reflections"),
-        ("depth_of_field", "display.depth_of_field"),
-        ("vignette", "display.vignette"),
-        ("heat_haze", "display.heat_haze"),
-    ] {
-        if let Some(value @ ("on" | "off")) = get(ours) {
-            out.push((theirs, (value == "on").to_string()));
+/// Flint's choices for PengVIn: `pengvin.toml` beside the launcher's own config.
+pub(crate) struct Choices<'a> {
+    pub base: &'a Path,
+    pub config: &'a Config,
+    pub saved: &'a Values,
+    /// [`generation`] of the card.
+    pub card: &'a str,
+}
+
+impl Choices<'_> {
+    fn look(&self) -> table::Look<'_> {
+        table::Look {
+            saved: self.saved,
+            pins: &self.config.linux.pins,
+            series_x: self.config.launch.console == "series-x",
+            card: self.card,
         }
     }
-    let texture = match get("texture_detail") {
-        Some("full") => Some("full"),
-        Some("1 level down") => Some("half"),
-        Some("2 levels down") => Some("quarter"),
-        _ => None,
-    };
-    out.extend(texture.map(|t| ("display.texture_detail", t.into())));
-    let hud = match get("perf_overlay") {
-        Some("off") => Some("off"),
-        Some("simple") => Some("mini"),
-        Some("full") => Some("full"),
-        _ => None,
-    };
-    out.extend(hud.map(|h| ("display.perf_hud", h.into())));
-    if let Some(corner) = get("panel_position") {
-        out.push(("display.perf_hud_corner", corner.replace("center", "middle").replace('-', "_")));
+
+    fn file(&self) -> PathBuf {
+        self.base.join("pengvin.toml")
     }
-    out
+
+    /// What was changed in PengVIn's in-game menu since the last [`Self::write`].
+    pub(crate) fn read_back(&self) -> Result<Values> {
+        table::read_back(&self.file(), &self.look())
+    }
+
+    fn write(&self, file: &Path) -> Result<()> {
+        if !file.exists()
+            && let Ok(own) = Environment::capture().xdg("XDG_CONFIG_HOME", ".config")
+        {
+            settings::atomic_write(file, settings::read_optional(&own.join("PengVIn/config.toml"))?.as_bytes())?;
+        }
+        // Flint's size for this console unless one was saved; the preset follows the console.
+        let size = settings::saved_resolution(&self.config.paths.data_dir)?.unwrap_or_else(|| {
+            crate::hardware::default_resolution(&self.config.launch.console, super::primary_display()).into()
+        });
+        table::write(file, &self.look(), &[("display.output", size.into()), ("graphics.preset", serde_json::Value::Null)])
+    }
+
+    /// Choices of one launch. As in Vodka they win over the saved ones, every time.
+    fn launch(&self) -> Vec<(String, serde_json::Value)> {
+        let launch = &self.config.launch;
+        let rain = self.saved.get("rain_fix").map_or(launch.rain_fix, |value| value == "on");
+        let mut out = vec![
+            ("title.console".to_owned(), launch.console.clone().into()),
+            ("title.skip_bink".to_owned(), if launch.skip_intro { "intro" } else { "off" }.into()),
+            ("title.free_roam_rain".to_owned(), rain.into()),
+            ("display.vsync".to_owned(), launch.vsync.into()),
+            ("run.precompile".to_owned(), precompile(&launch.prepare_mode).into()),
+        ];
+        if launch.resolution != DEFAULT {
+            out.push(("display.output".into(), launch.resolution.clone().into()));
+        }
+        out.extend(table::pinned(&self.look()));
+        out
+    }
+}
+
+/// Which shaders are made before the game starts.
+fn precompile(mode: &str) -> &'static str {
+    match mode {
+        "balanced" => "first",
+        "fast" => "smart",
+        _ => "all",
+    }
 }
 
 /// The game folder PengVIn gets: the one Flint checked.
-pub(crate) fn command(program: &Path, config: &Config, saved: &Values, arch: &str, kind: Kind) -> Command {
+fn command_with(program: &Path, choices: &Choices, file: &Path, kind: Kind) -> Command {
     let mut cmd = Command::new(program);
     cmd.env_clear()
         .envs(&Environment::capture().0)
@@ -166,8 +153,10 @@ pub(crate) fn command(program: &Path, config: &Config, saved: &Values, arch: &st
     } else {
         cmd.args(["run", "--json"]);
     }
-    cmd.arg("--game").arg(&config.paths.game_dir);
-    for (key, value) in translated(config, saved, arch) {
+    cmd.arg("--config").arg(file);
+    cmd.arg("--game").arg(&choices.config.paths.game_dir);
+    for (key, value) in choices.launch() {
+        let value = value.as_str().map_or_else(|| value.to_string(), str::to_owned);
         cmd.arg("--set").arg(format!("{key}={value}"));
     }
     if kind == Kind::Shaders {
@@ -176,13 +165,36 @@ pub(crate) fn command(program: &Path, config: &Config, saved: &Values, arch: &st
     cmd
 }
 
+/// Writes the choices and gives the command that uses them.
+pub(crate) fn command(program: &Path, choices: &Choices, kind: Kind) -> Result<Command> {
+    let file = choices.file();
+    choices.write(&file).context("PengVIn's settings could not be written")?;
+    Ok(command_with(program, choices, &file, kind))
+}
+
+/// Saves what the player changed in PengVIn's menu as Flint's choices; says how many.
+pub(crate) fn keep_changes(base: &Path, config: &Config, hardware: &crate::hardware::Hardware) -> Result<usize> {
+    let data = &config.paths.data_dir;
+    let saved = settings::load(data)?;
+    let card = generation(hardware);
+    let changes = Choices { base, config, saved: &saved, card: &card }.read_back()?;
+    if !changes.is_empty() {
+        settings::save(data, &changes)?;
+    }
+    Ok(changes.len())
+}
+
 pub(crate) fn marked(cmd: &Command) -> bool {
     cmd.get_envs().any(|(key, value)| key == MARK && value.is_some_and(|v| v == NAME))
 }
 
 /// Everything PengVIn checks before it starts, without starting anything.
-pub(super) fn check(program: &Path, config: &Config, saved: &Values, arch: &str) -> Result<String> {
-    let mut cmd = command(program, config, saved, arch, Kind::Play);
+pub(super) fn check(program: &Path, choices: &Choices) -> Result<String> {
+    // In a folder of its own: a check must not touch what the next launch reads back.
+    let temp = tempfile::tempdir()?;
+    let copy = temp.path().join("pengvin.toml");
+    choices.write(&copy)?;
+    let mut cmd = command_with(program, choices, &copy, Kind::Play);
     let out = cmd.arg("--dry-run").output().with_context(|| format!("Running {}", program.display()))?;
     let stderr = String::from_utf8_lossy(&out.stderr);
     let Ok(plan) = serde_json::from_slice::<serde_json::Value>(&out.stdout) else {
@@ -229,46 +241,6 @@ pub(crate) fn event(line: &str) -> Option<Event> {
 mod tests {
     use super::*;
 
-    fn values(list: &[(&str, &str)]) -> Values {
-        list.iter().map(|(k, v)| ((*k).into(), (*v).into())).collect()
-    }
-
-    #[test]
-    fn choices_are_translated_and_defaults_are_left_to_pengvin() {
-        let mut config = Config::default();
-        config.launch.resolution = DEFAULT.into();
-        let keys = |list: &[(&'static str, String)]| list.iter().map(|(k, _)| *k).collect::<Vec<_>>();
-        let plain = translated(&config, &values(&[("upscaler", DEFAULT)]), "rdna4");
-        assert_eq!(keys(&plain), ["title.console", "title.skip_bink", "title.free_roam_rain", "display.vsync"]);
-
-        let menu = translated(&config, &values(&[("resolution", "1920x1080")]), "rdna4");
-        assert!(menu.contains(&("display.output", "1920x1080".into())));
-        config.launch.resolution = "3840x2160".into();
-        // A pin wins over the saved setting, as it does for Vodka.
-        config.linux.pins.insert("upscaler_mode".into(), "ultra quality".into());
-        let saved = values(&[
-            ("display_mode", "borderless"), ("frame_rate", "120"), ("upscaler", "fsr"),
-            ("upscaler_mode", "performance"), ("frame_generation", "2x"), ("ray_regeneration", "on"),
-            ("panel_position", "top-center"), ("texture_detail", "1 level down"), ("perf_overlay", "simple"),
-            // The launcher locks this one on Linux, so it must not switch PengVIn's off.
-            ("neural_rendering", "off"),
-        ]);
-        let list = translated(&config, &saved, "rdna4");
-        let get = |key: &str| list.iter().find(|(k, _)| *k == key).map(|(_, v)| v.as_str());
-        for (key, value) in [
-            ("display.output", "3840x2160"), ("display.fullscreen", "true"), ("display.frame_interval", "8.333"),
-            ("display.upscaler", "fsr4"), ("display.upscaler_quality", "ultra_quality"),
-            ("display.frame_generation", "fsr"), ("display.frame_generation_frames", "2"),
-            ("display.ray_regeneration", "true"), ("display.perf_hud_corner", "top_middle"),
-            ("display.texture_detail", "half"), ("display.perf_hud", "mini"),
-        ] {
-            assert_eq!(get(key), Some(value), "{key}");
-        }
-        assert_eq!(get("display.neural_rendering"), None);
-        let old = translated(&config, &saved, "rdna1");
-        assert!(old.contains(&("display.upscaler", "fsr3".into())));
-    }
-
     #[test]
     fn the_engine_follows_the_choice_the_card_and_the_program() {
         let temp = tempfile::tempdir().unwrap();
@@ -292,12 +264,24 @@ mod tests {
     fn commands_and_events_have_pengvins_form() {
         let mut config = Config::default();
         config.paths.game_dir = "/games/a b".into();
+        config.launch.resolution = "1920x1080".into();
+        config.linux.pins.insert("upscaler_mode".into(), "ultra quality".into());
+        let saved = Values::from([("rain_fix".into(), "off".into())]);
+        let choices = Choices { base: Path::new("/b"), config: &config, saved: &saved, card: "rdna4" };
         let args = |kind| {
-            let cmd = command(Path::new("/p/pengvin"), &config, &Values::new(), "rdna4", kind);
+            let cmd = command_with(Path::new("/p/pengvin"), &choices, &choices.file(), kind);
             assert!(marked(&cmd));
             cmd.get_args().map(|a| a.to_str().unwrap().to_owned()).collect::<Vec<_>>()
         };
-        assert_eq!(args(Kind::Play)[..4], ["run", "--json", "--game", "/games/a b"]);
+        let play = args(Kind::Play);
+        assert_eq!(play[..6], ["run", "--json", "--config", "/b/pengvin.toml", "--game", "/games/a b"]);
+        // The launch's own choices and pins win every time, so they are not left to the file.
+        for set in [
+            "display.output=1920x1080", "display.upscaler_quality=ultra_quality", "title.free_roam_rain=false",
+            "run.precompile=all", "title.skip_bink=intro",
+        ] {
+            assert!(play.iter().any(|arg| arg == set), "{set}: {play:?}");
+        }
         let shaders = args(Kind::Shaders);
         assert_eq!((shaders[0].as_str(), shaders.last().unwrap().as_str()), ("shaders", "compile"));
         assert!(!marked(&Command::new("run.sh")));

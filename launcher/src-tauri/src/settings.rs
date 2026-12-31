@@ -205,6 +205,14 @@ pub fn load(data_dir: &Path) -> Result<Values> {
     Ok(parse(&read_optional(&path(data_dir))?))
 }
 
+/// The size saved in the game's menu. [`load`] leaves it out: the launcher gives its own at launch.
+#[cfg(target_os = "linux")]
+pub(crate) fn saved_resolution(data_dir: &Path) -> Result<Option<String>> {
+    let text = read_optional(&path(data_dir))?;
+    let last = text.trim_start_matches('\u{feff}').lines().filter_map(entry).filter(|(key, _)| *key == "resolution").last();
+    Ok(last.map(|(_, size)| size.to_owned()).filter(|size| resolution_sizes().any(|known| known == size)))
+}
+
 pub(crate) use crate::budget::vram::VramObserved;
 
 pub(crate) fn load_vram_observed(data_dir: &Path) -> Option<VramObserved> {

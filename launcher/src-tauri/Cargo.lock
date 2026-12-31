@@ -1028,6 +1028,7 @@ dependencies = [
  "tauri-plugin-single-instance",
  "tempfile",
  "tokio-util",
+ "toml_edit",
  "windows 0.61.3",
  "zip",
 ]
@@ -4124,6 +4125,7 @@ dependencies = [
  "indexmap 2.14.2",
  "toml_datetime",
  "toml_parser",
+ "toml_writer",
  "winnow",
 ]
 

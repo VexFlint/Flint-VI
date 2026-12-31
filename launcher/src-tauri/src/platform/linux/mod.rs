@@ -126,7 +126,9 @@ pub(crate) fn dry_check(c: Config) -> anyhow::Result<String> {
         c.paths.game_dir = Environment::capture().selected_game(&c)?.parent().unwrap().to_owned();
         Environment::capture().resolve_state(&mut c.paths)?;
         let saved = crate::settings::load(&c.paths.data_dir)?;
-        return pengvin::check(&program, &c, &saved, &pengvin::generation(&hardware));
+        let card = pengvin::generation(&hardware);
+        let choices = pengvin::Choices { base: std::path::Path::new(""), config: &c, saved: &saved, card: &card };
+        return pengvin::check(&program, &choices);
     }
     crate::process::dry_check(c)
 }

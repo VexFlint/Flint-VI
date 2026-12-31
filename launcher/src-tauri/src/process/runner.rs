@@ -263,6 +263,10 @@ impl Runner {
             crate::save_import::before_native(&config.paths.data_dir)
                 .context("Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.")?;
         }
+        // Whichever engine runs next, the last change made in PengVIn's menu counts, also
+        // when the launcher was gone by the time that game ended.
+        #[cfg(target_os = "linux")]
+        crate::platform::pengvin::keep_changes(base, &config, &hardware)?;
         let overrides = if kind == Kind::Play {
             let changes = ctx.settings_changes(&config, changes);
             Some(settings::save(&config.paths.data_dir, &changes)?)
@@ -276,7 +280,8 @@ impl Runner {
                 None => settings::load(&config.paths.data_dir)?,
             };
             let card = crate::platform::pengvin::generation(&hardware);
-            first = crate::platform::pengvin::command(program, &config, &saved, &card, kind);
+            let choices = crate::platform::pengvin::Choices { base, config: &config, saved: &saved, card: &card };
+            first = crate::platform::pengvin::command(program, &choices, kind)?;
         }
         self.history
             .lock()
@@ -339,6 +344,14 @@ impl Runner {
                 output.note(line);
             }
             let result = runner.run(&ctx, first, &config, &root, nvidia, &mut output);
+            #[cfg(target_os = "linux")]
+            if pengvin.is_some() && kind == Kind::Play {
+                match crate::platform::pengvin::keep_changes(&base, &config, &hardware) {
+                    Ok(0) => {}
+                    Ok(count) => output.note(format!("{count} options changed in the game's menu are now Flint's.")),
+                    Err(error) => output.note(format!("Changes made in the game's menu were not read: {error:#}")),
+                }
+            }
             if kind == Kind::Play
                 && config.launch.auto_minimize
                 && let Some(window) = output.app.get_webview_window("main")
