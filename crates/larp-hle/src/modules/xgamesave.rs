@@ -34,6 +34,7 @@ use super::xgameruntime::{
 use super::{storage, xuser};
 use crate::runtime;
 
+mod held;
 mod layout;
 mod legacy;
 mod order;
@@ -265,7 +266,7 @@ fn commit(
     let names: Vec<&str> = blobs.iter().map(|(n, _)| *n).collect();
     write(staged.join(BLOB_COUNT), &(names.len() as u32).to_le_bytes())?;
     write(staged.join(MANIFEST), &manifest(name, display, &names))?;
-    std::fs::rename(&staged, dir.join(format!("v{number}")))?;
+    held::rename_held(&staged, &dir.join(format!("v{number}")))?;
     Ok(())
 }
 
@@ -1101,7 +1102,7 @@ fn delete(root: &Path, name: &str) -> HRESULT {
     }
     let gone = dir.with_extension("gone");
     let _ = std::fs::remove_dir_all(&gone);
-    if let Err(e) = std::fs::rename(&dir, &gone) {
+    if let Err(e) = held::rename_held(&dir, &gone) {
         return io_error!("delete_container", e);
     }
     let _ = std::fs::remove_dir_all(&gone);
