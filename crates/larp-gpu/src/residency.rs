@@ -79,6 +79,7 @@ fn priority(
         let requested = match request {
             None => "default",
             Some(D3D12_RESIDENCY_PRIORITY_HIGH) => "high",
+            Some(D3D12_RESIDENCY_PRIORITY_MINIMUM) => "minimum",
             Some(_) => "normal",
         };
         tracing::info!(class, requested, applied = request.is_some() && result.is_ok(), "target residency priority");
@@ -89,9 +90,57 @@ fn priority(
     }
 }
 
-fn heap_class(active: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
+/// On cards with a budget under 10 GiB, a new shared heap takes the room of the one it
+/// replaces: the old one ranks lowest and the new one is ranked before it gets its
+/// memory. With both at once on a full 8 GB card, Windows otherwise puts the new heap
+/// in the PC's memory, and frames stay slow after a change of upscaler or resolution.
+/// After Suspect cfba49e (GPL-3.0-or-later). `LARP_ALIAS_REPLACE_RANK=0` turns it off.
+fn replace_ranked() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| crate::enabled_by_default("LARP_ALIAS_REPLACE_RANK"))
+        && priority_enabled()
+        && crate::cardmem::tight_budget()
+}
+
+/// The alias pool's shared heap, made as [`replace_ranked`] says.
+pub(crate) fn alias_heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> windows::core::Result<ID3D12Heap> {
+    if replace_ranked()
+        && let Ok(ranking) = device.cast::<ID3D12Device1>()
+    {
+        match ranked_heap(device, &ranking, desc) {
+            Ok(heap) => return Ok(heap),
+            Err(error) => tracing::warn!(%error, "alias pool: heap not ranked before its memory; made the plain way"),
+        }
+    }
+    plain_heap(device, desc)
+}
+
+fn plain_heap(device: &ID3D12Device, desc: &D3D12_HEAP_DESC) -> windows::core::Result<ID3D12Heap> {
+    let mut heap: Option<ID3D12Heap> = None;
+    // SAFETY: plain creation; the description outlives the call.
+    unsafe { device.CreateHeap(desc, &mut heap) }?;
+    heap.ok_or_else(|| windows::Win32::Foundation::E_OUTOFMEMORY.into())
+}
+
+fn ranked_heap(
+    device: &ID3D12Device, ranking: &ID3D12Device1, desc: &D3D12_HEAP_DESC,
+) -> windows::core::Result<ID3D12Heap> {
+    let heap = plain_heap(device, &D3D12_HEAP_DESC { Flags: desc.Flags | D3D12_HEAP_FLAG_CREATE_NOT_RESIDENT, ..*desc })?;
+    let objects = [Some(heap.cast::<ID3D12Pageable>()?)];
+    // SAFETY: one whole live heap and its priority; both arrays outlive the calls.
+    // MakeResident returns once the heap has its memory, before anything uses it.
+    unsafe {
+        ranking.SetResidencyPriority(1, objects.as_ptr(), &D3D12_RESIDENCY_PRIORITY_HIGH)?;
+        device.MakeResident(&objects)?;
+    }
+    Ok(heap)
+}
+
+fn heap_class(active: bool, replaced: bool) -> Option<D3D12_RESIDENCY_PRIORITY> {
     priority_enabled().then_some(if active {
         D3D12_RESIDENCY_PRIORITY_HIGH
+    } else if replaced {
+        D3D12_RESIDENCY_PRIORITY_MINIMUM
     } else {
         D3D12_RESIDENCY_PRIORITY_NORMAL
     })
@@ -106,7 +155,7 @@ pub(crate) fn heap_priority(device: &ID3D12Device, heap: &ID3D12Heap, active: bo
     static ACTIVE: std::sync::Once = std::sync::Once::new();
     static RETIRED: std::sync::Once = std::sync::Once::new();
     let (name, first) = if active { ("AliasPool", &ACTIVE) } else { ("AliasPool/retired", &RETIRED) };
-    priority(device, heap, name, heap_class(active), first);
+    priority(device, heap, name, heap_class(active, replace_ranked()), first);
 }
 
 /// The card's copy of the title's graphics heap (`crate::shadow`, some 174 MB):
@@ -402,8 +451,11 @@ mod tests {
         let (wine, _, heap, committed) = cases[index.parse::<usize>().unwrap()];
         crate::vendor::select_test_rtx(wine);
         // An 8 GiB card normally shares the heap. Retired heaps lose HIGH.
-        assert_eq!(heap_class(true), heap.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
-        assert_eq!(heap_class(false), heap.then_some(D3D12_RESIDENCY_PRIORITY_NORMAL));
+        assert_eq!(heap_class(true, false), heap.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(heap_class(false, false), heap.then_some(D3D12_RESIDENCY_PRIORITY_NORMAL));
+        // Where a small card replaces it, the old heap ranks lowest and the new one stays HIGH.
+        assert_eq!(heap_class(true, true), heap.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
+        assert_eq!(heap_class(false, true), heap.then_some(D3D12_RESIDENCY_PRIORITY_MINIMUM));
         assert_eq!(committed_class(), committed.then_some(D3D12_RESIDENCY_PRIORITY_HIGH));
     }
 

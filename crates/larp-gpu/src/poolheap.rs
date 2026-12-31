@@ -1312,16 +1312,12 @@ fn try_layout(
             Alignment: alignment,
             Flags: flags[n],
         };
-        let mut heap: Option<ID3D12Heap> = None;
-        // SAFETY: plain creation.
-        let made = unsafe { host.device.CreateHeap(&desc, &mut heap) };
-        let Some(heap) = made.as_ref().ok().and(heap) else {
-            tracing::warn!(
-                error = ?made.err(),
-                bytes = desc.SizeInBytes,
-                "alias pool: could not allocate the shared heap"
-            );
-            return Err(Why::NoHeap);
+        let heap = match crate::residency::alias_heap(&host.device, &desc) {
+            Ok(heap) => heap,
+            Err(error) => {
+                tracing::warn!(?error, bytes = desc.SizeInBytes, "alias pool: could not allocate the shared heap");
+                return Err(Why::NoHeap);
+            }
         };
         crate::hostmem::heap(crate::hostmem::Pool::AliasPool, &heap);
         crate::host::name(&heap, || format!("the alias pool {:#x}+{:#x}, heap {n}", range.0, range.1 - range.0));
