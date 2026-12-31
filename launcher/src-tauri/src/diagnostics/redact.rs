@@ -7,18 +7,61 @@ use std::{borrow::Cow, net::Ipv6Addr, path::Path, sync::LazyLock};
 static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/+").unwrap());
 static EXTENDED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/{2,}\?/+(?:unc/+)?").unwrap());
-// As `without_user` in larp-core's logging.rs, for the launcher's own file.
-static USER_FOLDER: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r#"(?i)(^|[^a-z0-9._)>/\\-])([/\\]+(?:users|home)[/\\]+)(?:([^/\\"'<>|:*?\r\n]+)([/\\])|([^/\\"'<>|:*?\r\n ,;)]+))"#).unwrap()
-});
 
-/// `line` without the user's name in the path of their folder.
-pub(crate) fn without_user(line: &str) -> Cow<'_, str> {
-    USER_FOLDER.replace_all(line, |caps: &regex::Captures<'_>| {
-        let part = |i| caps.get(i).map_or("", |m| m.as_str());
-        let name = if part(3).eq_ignore_ascii_case("public") || part(5).eq_ignore_ascii_case("public") { "Public" } else { "<user>" };
-        format!("{}{}{name}{}", part(1), part(2), part(4))
-    })
+/// `text` without the user's name in the path of their folder. The same as
+/// `without_user` in larp-core's logging.rs, which the launcher does not link.
+pub(crate) fn without_user(text: &str) -> Cow<'_, str> {
+    let line = text.as_bytes();
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    let mut out = Vec::new();
+    let mut done = 0;
+    let mut at = 0;
+    while let Some(slash) = line[at..].iter().position(|b| separator(b)).map(|i| at + i) {
+        let folder = slash + line[slash..].iter().take_while(|b| separator(b)).count();
+        at = folder;
+        // Only at the start of a path: after a drive, a space or a quote.
+        if slash > 0 && (line[slash - 1].is_ascii_alphanumeric() || matches!(line[slash - 1], b'.' | b'_' | b'-' | b')' | b'>')) {
+            continue;
+        }
+        let Some(length) = ["users", "home"].iter().map(|f| f.as_bytes())
+            .find(|f| line[folder..].get(..f.len()).is_some_and(|part| part.eq_ignore_ascii_case(f)))
+            .map(<[u8]>::len)
+        else {
+            continue;
+        };
+        let between = line[folder + length..].iter().take_while(|b| separator(b)).count();
+        if between == 0 {
+            continue;
+        }
+        let start = folder + length + between;
+        let rest = &line[start..];
+        // Apostrophes are valid inside a folder name. A closing quote also
+        // delimits a multiword name when the path ends at the profile root.
+        let path = if slash >= 2 && line[slash - 1] == b':' { slash - 2 } else { slash };
+        let quote = line[..path].last().copied();
+        let end = rest.iter().position(|b| separator(b) || matches!(b, b'"' | b'<' | b'>' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let end = if rest.get(end).is_some_and(separator) || (quote == Some(b'"') && rest.get(end) == Some(&b'"')) {
+            end
+        } else if quote == Some(b'\'') && let Some(close) = rest[..end].iter().rposition(|&b| b == b'\'') {
+            close
+        } else {
+            rest[..end].iter().position(|b| matches!(b, b' ' | b',' | b';' | b')')).unwrap_or(end)
+        };
+        at = start + end;
+        if end == 0 || rest[..end].eq_ignore_ascii_case(b"public") {
+            continue;
+        }
+        out.extend_from_slice(&line[done..start]);
+        out.extend_from_slice(b"<user>");
+        done = at;
+    }
+    if done == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.extend_from_slice(&line[done..]);
+    // Every cut is beside an ASCII byte, so this is still UTF-8.
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
 }
 
 #[test]
@@ -30,6 +73,10 @@ fn the_launchers_log_keeps_the_folders_of_a_path_and_not_the_users_name() {
         ("log: /home/jane/.cache/vodka", "log: /home/<user>/.cache/vodka"),
         (r"C:\Users\jane not found", r"C:\Users\<user> not found"),
         (r"C:\Users\Public\x D:\Games\Users\save assets/home/menu", r"C:\Users\Public\x D:\Games\Users\save assets/home/menu"),
+        (r"dir=Z:\Users\A'B\logs", r"dir=Z:\Users\<user>\logs"),
+        (r#"root="Z:\\Users\\Two Words" ok"#, r#"root="Z:\\Users\\<user>" ok"#),
+        (r"dir='/home/Two Words' ok", r"dir='/home/<user>' ok"),
+        (r"Z:\Users\Public's\logs", r"Z:\Users\<user>\logs"),
         ("nothing", "nothing"),
     ] {
         assert_eq!(without_user(line), expected);
