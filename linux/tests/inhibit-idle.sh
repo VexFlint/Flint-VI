@@ -312,7 +312,7 @@ run_case gnome-wl DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayla
 assert_eq "GNOME Wayland: the game's exit code is returned" "5" "$RC"
 assert_eq "GNOME Wayland: gnome-session-inhibit is up while the game runs" "gnome-session-inhibit " "$(tools_during)"
 assert_eq "GNOME Wayland: it inhibits idle, around a watchdog" \
-  "--inhibit idle --reason larp is running bash -c while kill -0 \"\$1\" 2>/dev/null; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/gnome-session-inhibit.args")" \
+  "--inhibit idle --reason larp is running bash -c while kill -0 \"\$1\" 2>/dev/null && [[ \"\$(</proc/\$1/stat)\" != *\") Z \"* ]]; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/gnome-session-inhibit.args")" \
   "$(cat "$LOG/gnome-session-inhibit.args")"
 assert_eq "GNOME Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/gnome-session-inhibit.alive" ]] && echo yes || echo no)"
 assert_eq "GNOME Wayland: the X server (Xwayland) is left alone" "" "$(calls)"
@@ -327,6 +327,28 @@ assert_eq "KDE Wayland: it inhibits power management and the screensaver" "--pow
 assert_eq "KDE Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/kde-inhibit.alive" ]] && echo yes || echo no)"
 assert_eq "KDE Wayland: the X server is left alone" "" "$(calls)"
 
+# The launcher keeps its exited script unreaped (a zombie) until the script's
+# whole process group is gone, and the watchdog is part of that group.
+# `exec sleep` below is a parent that never reaps.
+LOG="$WORK/log-zombie"
+mkdir -p "$LOG"
+env -i PATH="$BIN" HOME="$WORK/home" LARP_HOME="$WORK/home/larp" LARP_LINUX_CONFIG=/dev/null \
+  LARP_NO_NIX_AUTO=1 LARP_LINUX_GPU=amd PROTONPATH="$WORK/proton" LOG="$LOG" XSET_STATE="$LOG/state" \
+  DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland XDG_CURRENT_DESKTOP=GNOME \
+  EXPECT_TOOL=gnome-session-inhibit \
+  bash -c 'bash "$1" --no-tail "$2" > "$LOG/out" 2> "$LOG/err" & echo $! > "$LOG/script.pid"; exec sleep 60' \
+  _ "$REL/linux/run.sh" "$WORK/game" &
+parent=$!
+wait_for "$LOG/gnome-session-inhibit.child"
+for _ in $(seq 1 100); do
+  [[ "$(cat "/proc/$(cat "$LOG/script.pid")/stat" 2>/dev/null)" == *") Z "* ]] && break
+  sleep 0.1
+done
+assert_eq "an unreaped script: it is a zombie" "Z" "$(sed 's/.*) \(.\) .*/\1/' "/proc/$(cat "$LOG/script.pid")/stat")"
+assert_eq "an unreaped script: the watchdog ends all the same" "gone" "$(watchdog_state gnome-session-inhibit)"
+kill "$parent" 2>/dev/null
+wait "$parent" 2>/dev/null
+
 # --- COSMIC: org.freedesktop.ScreenSaver through screensaver-inhibit.py ---------------
 
 run_case cosmic-wl DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayland \
@@ -334,7 +356,7 @@ run_case cosmic-wl DISPLAY=:fake WAYLAND_DISPLAY=wayland-0 XDG_SESSION_TYPE=wayl
 assert_eq "COSMIC Wayland: the game's exit code is returned" "5" "$RC"
 assert_eq "COSMIC Wayland: screensaver-inhibit.py is up while the game runs" "screensaver-inhibit.py " "$(tools_during)"
 assert_eq "COSMIC Wayland: it holds the screensaver for larp, around a watchdog" \
-  "larp is running bash -c while kill -0 \"\$1\" 2>/dev/null; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/screensaver-inhibit.py.args")" \
+  "larp is running bash -c while kill -0 \"\$1\" 2>/dev/null && [[ \"\$(</proc/\$1/stat)\" != *\") Z \"* ]]; do sleep 1; done _ $(sed -n 's/.* _ \([0-9]*\)$/\1/p' "$LOG/screensaver-inhibit.py.args")" \
   "$(cat "$LOG/screensaver-inhibit.py.args")"
 assert_eq "COSMIC Wayland: the inhibitor is gone afterwards" "no" "$([[ -e "$LOG/screensaver-inhibit.py.alive" ]] && echo yes || echo no)"
 assert_eq "COSMIC Wayland: the X server (Xwayland) is left alone" "" "$(calls)"
