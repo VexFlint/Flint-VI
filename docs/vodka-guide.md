@@ -159,13 +159,13 @@ Open **System → Health → PC recommendations** to check the page file, GPU se
 
 To play with saves from LarpCity or another VODKA folder, open **Saves**. **Use this folder** switches to them without copying anything. **Import** copies them, and only while your current folder has no saves.
 
-### Native renderer (experimental)
+### Native and Legacy renderer
 
-**Settings → Graphics → Renderer** switches between **Normal** and **Native**. Native draws straight from the game's own data. In our city flight without DLSS it reached 65 instead of 60 FPS on an RTX 4070 SUPER that was told to use 8 GB, with about 0.2 GB more video memory. One PC and one route, so yours will differ.
+**Settings → Graphics → Renderer** switches between **Native** and **Legacy**, which was called **Normal** before 1.1.4 Beta 3. In that beta, new installations with a GeForce RTX or Radeon RX 9000 card start on Native. If you already play, the launcher asks you once. Native draws straight from the game's own data. In our city flight without DLSS it reached 65 instead of 60 FPS on an RTX 4070 SUPER that was told to use 8 GB, with about 0.2 GB more video memory. One PC and one route, so yours will differ.
 
-- **It needs** Windows 11 24H2 and a card with mesh shaders and DXR 1.1. If something is missing, the launcher's log says what.
+- **It needs** Windows 10 22H2 or newer and a card with mesh shaders and DXR 1.1. Radeon RX 6000 and RX 7000 cards are not open yet. Two players ran it on RX 9000 cards without a hang. Before Windows 11 24H2 it uses the Direct3D that comes with VODKA. If something is missing, the launcher's log says what.
 - **Resizable BAR** is used if it is on in your BIOS. Without it native keeps that data in normal memory, which is new and not measured yet. You can turn it off under **Settings → Advanced → Resizable BAR**, for both renderers.
-- **It does not have** HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods yet.
+- **Graphics options** depend on the card, display and installed runtimes. Use F10 to check which options are available.
 - **The first start takes long.** Native prepares its own shaders and then opens the game once to find out which ones it needs. Go through the menu and start the story. The game closes by itself, prepares the rest and opens again. Let that window finish: with **Play now** the game can stand still for a long time.
 - **Your saves and settings are the same** in both. The launcher copies the saves before native starts, if they changed since the last copy. You find the copies under **Saves**.
 - Its shaders and logs are in the folder `native` inside the shader cache folder.
@@ -187,6 +187,8 @@ Open **Mods → Folders** in the launcher and select **Open folder**. Copy trust
 Use **Mods → New profile** to start with all switches off. Enable the mods you want and their loaders. Luau scripts need both VISE and the `vise-luau.asi` plugin. Select a profile to restore its native mods, VISE loader, plugins and scripts. Changes save automatically. A new file added to an existing mod folder starts in the active profile. Enable it in other profiles as needed. A newly selected folder or newly installed loader keeps its live switches until you save a selection for it. The folders and mod data are shared. Local selections stay in `mod-profiles.json` when an older launcher saves its settings. After an interrupted switch, use **Restore mod profile** before switching again. Deleting a profile returns to **Default** and keeps the files.
 
 Close the game before switching mods on or off. The next launch uses the enabled files. Check **System → Logs** for load errors. The optional extra folder is searched first. Duplicate names can be skipped, and ViceHook manages nearby ASI files.
+
+The desktop launcher's **Mods** page applies to both renderers. Native loads the selected DLL and ASI files on play, after shader collection. A mod that depends on the Legacy executable may be incompatible with Native. Only enable code you trust. Standalone Native users can [choose their own mod folder](../native/README.md#standalone-mods).
 
 **Native mods** and **VISE** are separate. Disabling native mods leaves VISE active. If VISE is installed, manage its loader, plugins and scripts in its own section. Mods that come as one folder with a `vise.mod.json` belong in the `packages` folder beside the scripts folder. They appear under **Packages** and need a VISE version that loads them. Luau scripts need `vise-luau.asi`. The launcher leaves conflicting files alone.
 
@@ -374,6 +376,7 @@ Optional environment variables for troubleshooting are listed below. Set them in
 | `LARP_DRIVER_CORES=2` | Experimental. During play, the graphics driver's shader compiler threads share this many processors, so that they compete less with the game on CPUs with few cores. Loading screens use all of them. Off by default. |
 | `LARP_BG_ECORES=0` | Disable background efficiency-core placement on hybrid CPUs. |
 | `LARP_ADAPTIVE_MIP_LIMITS=1` | Experimental. Allow up to four times as many texture requests per frame after two slow frames. Keeps the game's page budget and returns to normal under RAM or VRAM pressure. Off by default. |
+| `LARP_PRELOAD_LATER=0` | Leave out for the run the prepared shaders that the start skipped for want of memory. By default those drawn in earlier sessions are loaded in play, while 1 GB is free. |
 | `LARP_IN_WORLD_PIPELINE_WORKERS=2` | Limit pipeline workers after startup to two, capped by the startup worker count. |
 | `LARP_D3D12_BG_MODE=no-work` | For [NVIDIA crash #1176](https://git.gtahub.st/github/skuza-oss--vodka/issues/1176) on Windows with Developer Mode already enabled, set this before starting the launcher. After startup pipelines drain, look for `D3D12 background processing mode applied` in the log. This stops new D3D12 background shader recompiles and may reduce performance. Remove the variable and restart the launcher to undo it. |
 | `LARP_LAZY_PIPELINES=1` | Skip replay of the full pipeline list. Compute, bake, cull and previously used graphics pipelines still load at startup. Leave Lazy Pipeline Compilation off for the smoothest first visit to a scene. |
@@ -442,7 +445,7 @@ VODKA is licensed under **GPL-3.0-or-later**. Third-party source retains its ups
 - **[YCX81](https://git.gtahub.st/github/skuza-oss--vodka/pulls/1327)** contributed launcher diagnostics for fatal missing imports.
 - **[CreativeNa](https://git.gtahub.st/github/skuza-oss--vodka/issues/1323)** reported a compiler compatibility problem in two replacement shaders.
 - **[VGLALALA](https://git.gtahub.st/github/VGLALALA--vodka-rdna/pulls/63)** identified five pixel shaders for the optional Radeon discard workaround.
-- **[joshdude/PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (GPL-3.0-or-later) provided the basis for Linux PCIe and Resizable BAR diagnostics, log search that ignores ANSI escape sequences, and the sharded texture layout cache.
+- **[joshdude/PengVIn](https://git.gtahub.st/joshdude/PengVIn)** (GPL-3.0-or-later) provided the basis for Linux PCIe and Resizable BAR diagnostics, log search that ignores ANSI escape sequences, the sharded texture layout cache, and the mouse cursor on the weapon wheel with its measured boxes.
 - **[larp-more-better](https://github.com/larp-more-better/larp-more-better)** (GPL-3.0-or-later): **EmanuelErnesto** provided single-pass mip-0 detiling and direct plain-file DirectStorage reads (larp-more-better PR #219). VODKA also adapted v0.6.3's small-buffer packing, streaming category floors and graphics presets (the latter also from recompdev/tequila v0.3.0, `49973e7`). Later ports include resource cleanup, frame timing and descriptor waits from v0.8.0.
 - **[larpalpatin/LarpCeption](https://github.com/larpalpatin/LarpCeption)** v2 (REA's `super4-gpu-only`, `35bfab6`, GPL-3.0-or-later) originated dynamic LPT scheduling with ready-phase hoisting, the lighting splits and the phase 11 scene/water/SSR split. VODKA adapted this work via **[cuddlyblanket/larp-frontier](https://git.gtahub.st/cuddlyblanket/larp-frontier)** and larp-more-better. See [Frontier's credits](https://git.gtahub.st/cuddlyblanket/larp-frontier/src/commit/2d1a38811dfb9806b04db75a51a4eaf5ba389fcc/CREDITS.md).
 - **[mythical](https://git.gtahub.st/cuddlyblanket/larp-frontier/commit/96e6ddc141e05df91d8282e8d45e2327834d3d66)** wrote the screen-space reflection ray pre-pass and idle LDS read rules in larpcity/larp #4059 (GPL-3.0-or-later). VODKA adapted the rules in `whole.rs` and `idle_lds_reads.rs` via Frontier, SousaTrashBin/larp (`959b4f0`) and [VGLALALA/vodka-rdna #39](https://git.gtahub.st/github/VGLALALA--vodka-rdna/pulls/39).

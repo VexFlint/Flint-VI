@@ -1,3 +1,9 @@
+// VODKA Continued, 2026-12-28. Adapt skuzadev's offline working set recovery (820c5027, e3ff0e09).
+// VODKA Continued, 2026-12-28. Adapt skuzadev's background worker limits and feedback (3b8f25be, 47fa12ac).
+// VODKA Continued, 2026-12-28. Adapt skuzadev's offline compile budget and hodenbaer's polling (0585b408) for Native preparation.
+// VODKA Continued, 2026-12-28. Map the Native preparation worker to skuzadev's shader progress stages (47fa12ac).
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's smooth lamp shadows (83340ca1, e4df26cc) to Native.
+// VODKA Continued, 2026-12-27. Forward desktop Stop to the early preparation wait.
 // VODKA Continued, 2026-12-26. Learned pipeline warmup inspired by Nyutt, Hustler PR 2 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/2 at 5bf114b3874421cdaf37449dabb40c0758f8686b
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
@@ -21,7 +27,7 @@ use std::os::windows::process::CommandExt;
 use std::path::{Path, PathBuf};
 use std::process::Command;
 use std::sync::atomic::Ordering::{Acquire, Relaxed, Release};
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicUsize};
+use std::sync::atomic::{AtomicU8, AtomicU32};
 use std::sync::{Arc, Mutex, OnceLock, PoisonError};
 use std::time::{Duration, Instant};
 
@@ -39,12 +45,15 @@ use super::costs::{Costs, Kind, Turn, some_first};
 use super::desc::Pipeline;
 use super::driver::Place;
 use super::finished::Finished;
+use super::kin;
 use super::pack::Pack;
-use super::pipelines::{Missing, Pipelines};
+use super::pipelines::{Missing, Pipelines, Pressure, headroom, pressure};
 use super::start::{Places, folder, kept, known};
 use super::{card, collect, created, driver, trial};
 use crate::panels::waiting::{self, Wish};
-use crate::system::{gone, roomy};
+use crate::system::{gone, log_beside, roomy};
+
+mod working_set;
 
 static PREPARED: OnceLock<LUID> = OnceLock::new();
 
@@ -75,7 +84,7 @@ const BETTERED: Duration = Duration::from_secs(30);
 /// When so many could not be written, there is no room on the disk, and the rest would be compiled for nothing.
 const LOST: u64 = 64;
 
-// ---- Whether there is anything to do -----------------------------------------------------------------------------------------------------
+// Whether there is anything to do
 
 /// What says that nothing is missing: for which card, driver and Direct3D, programs and lists that was so.
 struct Ready {
@@ -99,8 +108,15 @@ impl Ready {
             let time = is.as_ref().and_then(|m| m.modified().ok()?.duration_since(std::time::UNIX_EPOCH).ok()).map_or(0, |t| t.as_nanos());
             compiled::name(compiled::name(of, &is.map_or(u64::MAX, |m| m.len()).to_le_bytes()), &time.to_le_bytes())
         });
-        let of = compiled::name(of, &fading_in(folder).to_le_bytes());
+        let of = kin::word(compiled::name(of, &fading_in(folder).to_le_bytes()));
         Ready { folder: folder.to_owned(), file: folder.join(format!("ready-{:016x}.bin", program as u64)), of }
+    }
+
+    // Recheck only the affected program on a setting change. Driver blobs
+    // for both variants retain their own DXIL and root-signature keys.
+    fn with_shadows(mut self, on: bool) -> Self {
+        self.of = compiled::name(self.of, &[u8::from(on)]);
+        self
     }
 
     /// A learned list grows during play. Only opt-in starts include its contents
@@ -173,7 +189,7 @@ impl Ready {
     }
 }
 
-// ---- What the two processes tell each other ----------------------------------------------------------------------------------------------
+// What the two processes tell each other
 
 /// How far it is.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -187,13 +203,38 @@ struct Far {
     /// with that what the rest will, by what others like them took here ([`Costs`]).
     work: u32,
     done: u32,
+    pressure: Option<Pressure>,
+}
+
+impl Far {
+    // A stopped writer must not trigger recovery. Writes can also fail
+    // while the progress reader is in Windows.
+    fn report_compile(self, lost: impl Fn() -> u64, look: &mut dyn FnMut(Far) -> bool) -> bool {
+        if lost() >= LOST {
+            // Keep watching the parent until all outstanding calls return.
+            look(Self { pressure: None, ..self });
+            return false;
+        }
+        look(self) && lost() < LOST
+    }
+
+    fn stage(self, elapsed: Duration, part: f32, left: Option<Duration>) -> waiting::Stage {
+        if self.missing == 0 {
+            waiting::Stage::Checking(elapsed.as_secs(), self.pressure)
+        } else if self.made >= self.missing {
+            waiting::Stage::Finishing
+        } else {
+            // The cost estimate can run out before the last job returns.
+            waiting::Stage::Preparing { part: part.clamp(0.0, 0.99), left, pressure: self.pressure }
+        }
+    }
 }
 
 /// (Noughts at first.)
 #[repr(C)]
 struct Sheet {
     /// [`Far`], in its order.
-    far: [AtomicU32; 5],
+    far: [AtomicU32; 6],
     /// The game wants to begin now.
     stop: AtomicU32,
     /// Everything is kept that can be.
@@ -205,13 +246,15 @@ struct Sheet {
 
 impl Sheet {
     fn is(&self, far: Far) {
-        let Far { looked, missing, made, work, done } = far;
-        self.far.iter().zip([looked, missing, made, work, done]).for_each(|(to, n)| to.store(n, Release));
+        let Far { looked, missing, made, work, done, pressure } = far;
+        let limit = pressure.map_or(0, Pressure::encode);
+        self.far.iter().zip([looked, missing, made, work, done, limit]).for_each(|(to, n)| to.store(n, Release));
     }
 
     fn far(&self) -> Far {
-        let [looked, missing, made, work, done] = std::array::from_fn(|i| self.far[i].load(Acquire));
-        Far { looked, missing, made, work, done }
+        let [looked, missing, made, work, done, limit] = std::array::from_fn(|i| self.far[i].load(Acquire));
+        let pressure = Pressure::decode(limit);
+        Far { looked, missing, made, work, done, pressure }
     }
 
     /// (As many of them as there is room for.)
@@ -298,7 +341,7 @@ impl Drop for Shared {
     }
 }
 
-// ---- The game's side ---------------------------------------------------------------------------------------------------------------------
+// The game's side
 
 /// Whether anything is compiled before play.
 pub(super) fn looks() -> bool {
@@ -338,7 +381,8 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         let Some(dir) = program.parent() else { return };
         files.push(dir.join(r"D3D12\D3D12Core.dll"));
     }
-    let mut ready = Ready::new(&folder, &program, head, &files);
+    let shadows = crate::settings::smooth_shadows();
+    let mut ready = Ready::new(&folder, &program, head, &files).with_shadows(shadows);
     if std::env::var("VODKA_NATIVE_WARMUP_LEARNED").as_deref() == Ok("1") {
         // The existing worker already processes this list, including quad variants.
         ready = ready.with_learned(&own_list(places));
@@ -360,6 +404,12 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     let (mut tried, mut shown, mut said, mut last, mut part) = (now, now && waiting::open(), false, Far::default(), 0.0_f32);
     let mut look = |far: Far| {
         last = far;
+        if early && crate::start::desktop::stopped() {
+            if shown {
+                waiting::over();
+            }
+            return false;
+        }
         if !tried && (far.work >= SEEN || began.elapsed() >= LONG) {
             tried = true;
             shown = waiting::open();
@@ -374,7 +424,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         }
         // (When the rest turns out to take longer, the time says so; what is done does not become less.)
         part = part.max(far.done as f32 / far.work.max(1) as f32);
-        waiting::at(part, speed.left(Instant::now(), far));
+        waiting::at(far.stage(began.elapsed(), part, speed.left(Instant::now(), far)));
         let wish = waiting::wish();
         // (What the other process has begun may take some more seconds.)
         match wish {
@@ -386,8 +436,9 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
     };
     let mut other = Command::new(&program);
     other.env(COMPILES, "1");
+    other.env("LARP_SHADOW_SMOOTHING", if shadows { "on" } else { "off" });
     let came = by_another(other, &mut look);
-    let (Far { looked, missing, made, work, done }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
+    let (Far { looked, missing, made, work, done, .. }, minutes) = (last, began.elapsed().as_secs_f64() / 60.0);
     match came {
         Ok((true, names)) => {
             tracing::info!("PC renderer: everything is compiled before play: {missing} pipelines, {minutes:.1} minutes");
@@ -414,7 +465,7 @@ fn compiled_for(head: &[u8], places: &Places, amd: bool, early: bool) {
         }
         Err(why) => tracing::warn!(why, "PC renderer: pipelines are not compiled before play"),
     }
-    if shown && waiting::wish() == Wish::End {
+    if (shown && waiting::wish() == Wish::End) || (early && crate::start::desktop::stopped()) {
         tracing::info!("the player closed the window before the game had begun");
         gone(0);
     }
@@ -454,6 +505,10 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
     // SAFETY: a handle of this process that says no more than whether it still runs; one started from here on can have it.
     let own = Owned(unsafe { OpenProcess(PROCESS_SYNCHRONIZE, true, std::process::id()) }.map_err(|e| format!("a handle of this process: {e}"))?);
     other.env(SHARED, format!("{},{}", sheet.memory.number(), own.number())).creation_flags(BELOW_NORMAL_PRIORITY_CLASS.0);
+    match log_beside("pipelines") {
+        Some(log) => other.env("LARP_LOG_FILE", log),
+        None => other.env_remove("LARP_LOG_FILE"),
+    };
     let mut other = other.spawn().map_err(|e| format!("another process: {e}"))?;
     let ((mut heard, mut last), mut stopped) = ((Instant::now(), Far::default()), None::<Instant>);
     let ended = loop {
@@ -466,7 +521,8 @@ fn by_another(mut other: Command, look: &mut dyn FnMut(Far) -> bool) -> Result<(
             }
         }
         let far = sheet.far();
-        if far != last {
+        // A changing memory limit alone does not prove the cache check is moving.
+        if far.looked != last.looked {
             (heard, last) = (Instant::now(), far);
         }
         if !look(far) && stopped.is_none() {
@@ -513,7 +569,7 @@ impl Speed {
     }
 }
 
-// ---- The other process -------------------------------------------------------------------------------------------------------------------
+// The other process
 
 /// Whether this process only compiles, and on how many threads.
 pub fn only_compiles() -> Option<usize> {
@@ -592,7 +648,16 @@ fn is_whole(through: bool, another_time: u64, not_kept: u64) -> bool {
 }
 
 fn work(pipelines: Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, game: Option<ByGame>, tracked: bool) -> Result<(), String> {
-    let (said, through) = all(&pipelines, lists, drawn, threads, &|far| game.as_ref().is_none_or(|g| g.goes_on(far)))?;
+    let mut recovery = (!cfg!(test) && only_compiles().is_some()).then(|| working_set::Recovery::new(Instant::now()));
+    let (said, through) = all(&pipelines, lists, drawn, threads, &mut |far| {
+        if game.as_ref().is_some_and(|g| !g.goes_on(far)) {
+            return false;
+        }
+        if let Some(recovery) = &mut recovery {
+            recovery.check(far);
+        }
+        true
+    })?;
     // (While they are open.)
     let files = driver::files();
     let (another_time, not_kept) = (pipelines.another_time(), pipelines.not_kept_at_last());
@@ -622,7 +687,7 @@ fn work(pipelines: Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
 /// Compiles every pipeline the engine is known to create (`lists`: [`created`]; one that is not there is passed over) that is not kept on disk yet.
 /// It can be broken off at any time: what is written stays. `look` gets how far it is, again and again, and says whether to go on. What came of it, in
 /// words, and whether it came to its end.
-fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, look: &dyn Fn(Far) -> bool) -> Result<(String, bool), String> {
+fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: usize, look: &mut dyn FnMut(Far) -> bool) -> Result<(String, bool), String> {
     let mut listed = Vec::new();
     for list in lists.iter().filter(|l| l.exists()) {
         match created::pipelines(list) {
@@ -635,7 +700,7 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     }
     let wanted = in_order(listed, drawn);
     let (failed, missing) = (Mutex::new(Vec::<String>::new()), Mutex::new(Vec::<(usize, Missing)>::new()));
-    let mut looks = |n: usize| look(Far { looked: n as u32, ..Far::default() });
+    let mut looks = |n: usize, pressure| look(Far { looked: n as u32, pressure, ..Far::default() });
     let looked = each(wanted.len(), threads, &mut looks, &|i| match pipelines.missing(&wanted[i].1.0, wanted[i].1.1) {
         Ok(Missing::Nothing) => {}
         Ok(what) => lock(&missing).push((i, what)),
@@ -661,15 +726,15 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
         )
     };
     let (mut last, mut at) = (Instant::now(), 0);
-    let mut looks = |made: usize| {
+    let mut looks = |made: usize, pressure| {
         at = made;
         if last.elapsed() >= SAID {
             last = Instant::now();
             tracing::info!("PC renderer: compiling before play: {}", said(made));
         }
         let (done, left) = costs.far();
-        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work: done + left, done };
-        look(far) && pipelines.not_kept() < LOST
+        let far = Far { looked: wanted.len() as u32, missing: turn.len() as u32, made: made as u32, work: done + left, done, pressure };
+        far.report_compile(|| pipelines.not_kept(), look)
     };
     let whole = looked
         && each(turn.len(), threads, &mut looks, &|k| {
@@ -683,7 +748,7 @@ fn all(pipelines: &Pipelines, lists: &[PathBuf], drawn: Vec<Wanted>, threads: us
     if whole && !turn.is_empty() {
         // (What it gives Windows it betters behind everybody's back.)
         let since = Instant::now();
-        driver::quiet(&mut |_| since.elapsed() < BETTERED && looks(turn.len()));
+        driver::quiet(&mut |_| since.elapsed() < BETTERED && looks(turn.len(), None));
     }
     if pipelines.not_kept() >= LOST {
         tracing::warn!("PC renderer: what is compiled cannot be written: is the disk full?");
@@ -718,31 +783,86 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
     m.lock().unwrap_or_else(PoisonError::into_inner)
 }
 
-/// Does something for every number below `n`, on so many threads. Meanwhile `look` gets how many are done and says whether to go on; if not, what
-/// is begun is brought to its end. Whether all were done.
-fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
-    let (next, done, goes_on) = (AtomicUsize::new(0), AtomicUsize::new(0), AtomicBool::new(true));
+#[derive(Default)]
+struct Batch {
+    next: usize,
+    done: usize,
+    stopped: bool,
+    sampled: Option<Instant>,
+    pressure: Option<Pressure>,
+}
+
+impl Batch {
+    fn admits(&mut self, workers: usize, sample: &dyn Fn() -> Option<(u64, u64)>) -> bool {
+        let now = Instant::now();
+        if self.sampled.is_none_or(|at| now.duration_since(at) >= Duration::from_millis(100)) {
+            let reading = sample();
+            self.pressure = pressure(workers, reading);
+            self.sampled = reading.map(|_| now);
+        }
+        self.pressure.is_none_or(|limit| self.next - self.done < limit.slots as usize)
+    }
+}
+
+fn each(n: usize, threads: usize, look: &mut dyn FnMut(usize, Option<Pressure>) -> bool, does: &(dyn Fn(usize) + Sync)) -> bool {
+    run_batch(n, threads, look, does, &headroom)
+}
+
+fn run_batch(
+    n: usize,
+    threads: usize,
+    look: &mut dyn FnMut(usize, Option<Pressure>) -> bool,
+    does: &(dyn Fn(usize) + Sync),
+    sample: &(dyn Fn() -> Option<(u64, u64)> + Sync),
+) -> bool {
+    // A stop can arrive while the missing pipelines are being sorted.
+    if !look(0, None) || n == 0 {
+        return n == 0;
+    }
+    let workers = threads.max(1).min(n);
+    let queue = Mutex::new(Batch::default());
     std::thread::scope(|s| {
-        let work = || {
-            while goes_on.load(Relaxed) {
-                let i = next.fetch_add(1, Relaxed);
-                if i >= n {
+        let work = || loop {
+            let mut batch = lock(&queue);
+            if batch.stopped || batch.next == n {
+                break;
+            }
+            if !batch.admits(workers, sample) {
+                drop(batch);
+                // As in Normal's offline queue (hodenbaer #1201), allow
+                // recovery even if every active worker is still in the driver.
+                std::thread::sleep(LOOK);
+                continue;
+            }
+            let i = batch.next;
+            batch.next += 1;
+            drop(batch);
+            does(i);
+            lock(&queue).done += 1;
+        };
+        let all: Vec<_> = (0..workers).map(|_| s.spawn(work)).collect();
+        loop {
+            let (done, limit) = {
+                let mut batch = lock(&queue);
+                if all.iter().all(|t| t.is_finished()) {
                     break;
                 }
-                does(i);
-                done.fetch_add(1, Relaxed);
-            }
-        };
-        let all: Vec<_> = (0..threads.max(1)).map(|_| s.spawn(work)).collect();
-        while all.iter().any(|t| !t.is_finished()) {
-            if !look(done.load(Relaxed)) {
-                goes_on.store(false, Relaxed);
+                // An early exit before the last assignment means a worker
+                // unwound. Do not strand parked workers behind its slot.
+                if batch.next < n && all.iter().any(|t| t.is_finished()) {
+                    batch.stopped = true;
+                }
+                (batch.done, batch.pressure.filter(|_| batch.next < n && !batch.stopped))
+            };
+            if !look(done, limit) {
+                lock(&queue).stopped = true;
             }
             std::thread::sleep(LOOK);
         }
     });
-    look(done.load(Relaxed));
-    done.load(Relaxed) == n
+    let done = lock(&queue).done;
+    look(done, None);
+    done == n
 }
 
 #[cfg(test)]

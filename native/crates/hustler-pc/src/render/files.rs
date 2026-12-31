@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-29. Also accept Normal's LARP_KEPT_MIPS_MB cache limit.
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 //! The textures of the game's files, from their bytes to the slots that show them (`docs/PC_RENDER.md`, "The files' textures").
 //!
 //! The engine decides by itself which levels of a texture it wants, asks the storage queue for their bytes and writes the views. Where it kept
@@ -44,9 +46,18 @@ const UNTOLD: u64 = 1 << 30;
 /// Of textures nobody shows, no more than this is kept, however much room there is (`LARP_KEPT_TEXTURES_MB`). In a flight through the city the
 /// game was as fast with 128 MiB of them as with 2.4 GiB.
 const MOST_KEPT: u64 = 128;
+
+// Keep the original Native override and its saturating conversion. The launcher's
+// MiB limit follows Normal's checked conversion. Zero disables retention.
+pub(super) fn kept_cap(env: impl Fn(&str) -> Option<String>) -> Option<u64> {
+    let mib = |key| env(key)?.trim().parse::<u64>().ok();
+    mib("LARP_KEPT_TEXTURES_MB").map(|mb| mb.saturating_mul(1 << 20))
+        .or_else(|| mib("LARP_KEPT_MIPS_MB")?.checked_mul(1 << 20))
+}
+
 fn most_kept() -> u64 {
     static MOST: OnceLock<u64> = OnceLock::new();
-    *MOST.get_or_init(|| std::env::var("LARP_KEPT_TEXTURES_MB").ok().and_then(|v| v.trim().parse::<u64>().ok()).unwrap_or(MOST_KEPT).saturating_mul(1 << 20))
+    *MOST.get_or_init(|| kept_cap(|key| std::env::var(key).ok()).unwrap_or(MOST_KEPT << 20))
 }
 /// Bytes of loaded textures that wait for a thread to lay them out. (Past it whoever brings one does it himself.)
 const STAGED: usize = 256 << 20;
@@ -221,7 +232,7 @@ impl Landed {
 
 /// What a texture is called in the game's files, and its first level: the same name is the same picture.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-struct Name {
+pub(super) struct Name {
     path: u32,
     index: u32,
     first: u32,
@@ -244,12 +255,14 @@ struct Store {
     /// Those nobody has, the one that was let go first in front.
     kept: BTreeMap<u64, Name>,
     kept_bytes: u64,
+    /// Consecutive budget queries that found little room on the card.
+    short_readings: u8,
     times: u64,
 }
 
 impl Store {
-    fn find(&mut self, name: Name, key: &Key) -> Option<Arc<Tex>> {
-        let s = self.named.get_mut(&name).filter(|s| s.key == *key)?;
+    fn find(&mut self, name: Name, key: &Key, accept: impl FnOnce(&Tex) -> bool) -> Option<Arc<Tex>> {
+        let s = self.named.get_mut(&name).filter(|s| s.key == *key && accept(&s.tex))?;
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
@@ -283,14 +296,41 @@ impl Store {
         }
     }
 
-    /// There is nothing in this one, whoever has it: nobody finds it any more. (That happens too seldom to keep its name with it.)
-    fn forget(&mut self, tex: &Arc<Tex>) {
-        let Some((&name, s)) = self.named.iter().find(|(_, s)| Arc::ptr_eq(&s.tex, tex)) else { return };
+    /// A copy or allocation retry can finish after the last handle left. Its name may
+    /// already belong to a replacement. Charge only the original idle entry, once.
+    fn placed(&mut self, name: Name, tex: &Arc<Tex>) {
+        if let Some(s) = self.named.get_mut(&name)
+            && s.users == 0 && s.bytes == 0 && Arc::ptr_eq(&s.tex, tex)
+        {
+            s.bytes = tex.bytes();
+            self.kept_bytes += s.bytes;
+        }
+    }
+
+    /// A failed texture cannot serve a later request, even if its handle has gone.
+    fn forget(&mut self, name: Name, tex: &Arc<Tex>) {
+        let Some(s) = self.named.get(&name).filter(|s| Arc::ptr_eq(&s.tex, tex)) else { return };
         if s.users == 0 {
             self.kept.remove(&s.since);
             self.kept_bytes -= s.bytes;
         }
         self.named.remove(&name);
+    }
+
+    fn idle_limit(&mut self, budget: Option<(u64, u64)>, spare: u64, full: bool, maximum: u64) -> u64 {
+        let short = budget.is_some_and(|(room, used)| super::card::low_memory(used, room));
+        // The next tidy pass drains spares after checking for empty heaps. The pass after that
+        // can release those heaps. Only then discount the holes in heaps still in use.
+        self.short_readings = if short { self.short_readings.saturating_add(1) } else { 0 };
+        let spare = if self.short_readings >= 3 { 0 } else { spare };
+        if full {
+            return 0;
+        }
+        let room = budget.map_or(UNTOLD, |(budget, used)| {
+            let others = used.saturating_sub(spare).saturating_sub(self.kept_bytes);
+            budget.saturating_sub(RESERVE).saturating_sub(others)
+        });
+        room.min(maximum)
     }
 
     /// Lets go of those nobody has, but for so many bytes. How many went.
@@ -681,6 +721,16 @@ fn finer(words: Option<&[u32; 10]>, tex: &Tex) -> bool {
 }
 
 impl Files {
+    // VODKA Continued, 2026-12-28. Counters only. Do not contend with
+    // texture creation, eviction or the file worker for a panel refresh.
+    pub(super) fn local_bytes(&self) -> u64 {
+        self.card.counts.alive_bytes.load(Relaxed)
+    }
+
+    pub(super) fn uploaded_bytes(&self) -> u64 {
+        self.card.counts.payload.load(Relaxed)
+    }
+
     pub(crate) fn new(device: &ID3D12Device) -> Result<Arc<Files>, String> {
         Ok(Arc::new(Files {
             card: Card::new(device)?,
@@ -744,9 +794,9 @@ impl Files {
 
     fn open(&self, store: &mut Store, r: &mut Record, first: u32, new: (u32, u32)) {
         let name = r.content.filter(|_| !r.cpu_read && r.layout.is_some()).map(|c| Name { path: c.path, index: c.index, first });
-        let found = name.and_then(|n| store.find(n, &r.key));
+        let found = name.and_then(|n| store.find(n, &r.key, |_| true));
         self.counts.found.fetch_add(u64::from(found.is_some()), Relaxed);
-        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::new(&self.card, &r.key, l, first)));
+        let tex = found.clone().or_else(|| r.layout.as_ref().map(|l| Tex::with_name(&self.card, &r.key, l, first, name)));
         r.changed += 1;
         r.target = first;
         r.changes.push_back(Change {
@@ -775,18 +825,11 @@ impl Files {
     }
 
     fn complete(&self, store: &mut Store, handle: u64, r: &mut Record, c: Change) {
-        let (Some(l), Some(tex)) = (r.layout.clone(), c.tex) else { return };
+        let (Some(l), Some(mut tex)) = (r.layout.clone(), c.tex) else { return };
         let since = c.since.unwrap_or_else(Instant::now);
         let mut name = c.name;
         let (mut whole, mut uploads, mut kept) = (true, c.uploads, None);
-        if c.found {
-            // (It was sent to the card before this: nothing is to be done but to wait for its turn.)
-            if let (Some(n), Some(t)) = (c.name, &r.latest)
-                && Arc::ptr_eq(t, &tex)
-            {
-                return store.leave(n, &tex);
-            }
-        } else {
+        if !c.found {
             let (mips, slices, volume) = (l.desc.mips, tiles::slices(&l), tiles::volume(&l));
             let before = r.latest.as_ref().map(|t| t.held);
             let shrinks = c.new.0 == c.new.1;
@@ -828,8 +871,23 @@ impl Files {
                 self.counts.patched.fetch_add(1, Relaxed);
                 uploads.extend(self.card.blank(&tex, &l, &missing));
             }
-            name = name.filter(|&n| whole && store.enter(n, r.key, &tex));
             tex.whole.store(whole, Relaxed);
+            name = name.filter(|_| whole);
+            // Another handle may have sent the same whole texture while our reads were out.
+            // Never discard our upload for one still waiting for memory. A hit keeps our turn
+            // in the queue without copying into the shared texture again.
+            if let Some(shared) = name.and_then(|n| store.find(n, &r.key, |t| t.bytes() != 0)) {
+                tex = shared;
+                uploads.clear();
+                kept = None;
+            } else {
+                name = name.filter(|&n| store.enter(n, r.key, &tex));
+            }
+        }
+        if let (Some(n), Some(t)) = (name, &r.latest)
+            && Arc::ptr_eq(t, &tex)
+        {
+            return store.leave(n, &tex);
         }
         r.flying += 1;
         self.card.send(Job { handle, into: tex.clone(), uploads, kept, since });
@@ -882,12 +940,12 @@ impl Files {
             let mut books = self.books();
             let Some(r) = books.get(b.handle) else { return };
             let front = r.changes.front().map(|c| c.id);
-            let (cpu_read, shifted, kind, key, held) = (r.cpu_read, r.shifted, r.kind, r.key, r.latest.as_ref().map(|t| t.held));
+            let (cpu_read, shifted, kind, held) = (r.cpu_read, r.shifted, r.kind, r.latest.as_ref().map(|t| t.held));
             let Some(c) = r.changes.iter_mut().find(|c| Some(c.id) == b.change) else { return };
             c.since.get_or_insert_with(Instant::now);
             match (r.layout.clone(), c.tex.clone()) {
                 (Some(l), Some(tex)) if !failed => {
-                    let image = (shifted && c.first > 0).then(|| tiles::from_level(&key, c.first).map(|l| (l, c.first))).flatten();
+                    let image = (shifted && c.first > 0).then(|| tiles::from_level(&l, c.first).map(|l| (l, c.first))).flatten();
                     // A read of the whole texture for a few new levels: it also brings those an earlier change should have, if that came to nothing or may.
                     let all = b.offset == 0 && b.bytes as u64 >= l.size && kind == Kind::InPlace && !shifted && !tiles::volume(&l);
                     let more = all && c.new.0 < c.new.1 && c.new.1 < l.desc.mips && (held.is_none_or(|h| h > c.new.1) || front != Some(c.id));
@@ -1136,8 +1194,10 @@ impl Files {
         self.odd("a texture that came to nothing", || format!("{handle:#x} from {} on", tex.held));
         let mut books = self.books();
         let Books { all, store, .. } = &mut *books;
+        if let Some(name) = tex.name {
+            store.forget(name, tex);
+        }
         let Some(r) = record(all, handle) else { return };
-        store.forget(tex);
         if r.latest.as_ref().is_some_and(|t| Arc::ptr_eq(t, tex)) {
             r.latest = r.shown.clone();
             r.name = None;
@@ -1154,6 +1214,9 @@ impl Files {
         let told = {
             let mut books = self.books();
             if let Some(tex) = tex {
+                if let Some(name) = tex.name {
+                    books.store.placed(name, tex);
+                }
                 // (Those that show something else by now are forgotten from time to time.)
                 let mut by = lock(&tex.by);
                 if by.len() >= 16 && by.len().is_power_of_two() {
@@ -1266,13 +1329,7 @@ impl Files {
         let budget = self.card.budget();
         let (_, spare) = self.card.memory();
         let mut books = self.books();
-        let kept = books.store.kept_bytes;
-        let most = budget.map_or(UNTOLD, |(budget, used)| {
-            let others = used.saturating_sub(spare + kept);
-            budget.saturating_sub(RESERVE).saturating_sub(others)
-        });
-        // (Whatever Windows says: somebody has just got none.)
-        let most = if self.card.is_full() { 0 } else { most.min(most_kept()) };
+        let most = books.store.idle_limit(budget, spare, self.card.is_full(), most_kept());
         let gone = books.store.trim(most);
         self.counts.trimmed.fetch_add(gone, Relaxed);
     }
@@ -1686,3 +1743,35 @@ impl Files {
 #[cfg(test)]
 #[path = "files_tests.rs"]
 pub(super) mod tests;
+
+#[cfg(test)]
+#[test]
+#[ignore = "requires a D3D12 device"]
+fn shifted_cube_with_implicit_mips_reaches_every_face_on_the_card() {
+    use tiles::tests::{described, painted};
+
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let gpu = super::testgpu::Gpu::get().expect("a graphics device");
+    let files = Files::new(&gpu.device).unwrap();
+    let desc = described(3, 256, 256, 6, 0, 95);
+    let full = tiles::layout(&desc).unwrap();
+    let small = tiles::layout(&described(3, 64, 64, 6, 7, 95)).unwrap();
+    let (tiled, expected) = painted(&small, 6);
+    let handle = files.hand_out(&Range { kind: Kind::Whole, desc, first: 2, cpu_read: false, shifted: true, content: None });
+    let at = files.read_into(handle, 0, tiled.len() as u64);
+    let Landing::Texture(buffer, 0) = files.landing(at as usize, tiled.len()) else { panic!("a whole texture read") };
+    // SAFETY: the read owns the requested space until the bytes land.
+    unsafe { std::ptr::copy_nonoverlapping(tiled.as_ptr(), at, tiled.len()) };
+    files.bytes_landed(&buffer, 0, tiled.len(), true);
+    files.issued(handle);
+    files.settle();
+
+    let tex = files.books().get(handle).unwrap().shown.clone().expect("all six faces arrived");
+    for level in 0..small.desc.mips {
+        let want: Vec<u8> = (0..6).flat_map(|face| expected[&(level, face)].iter().copied()).collect();
+        let got = files.card.read(&tex, &full, level + 2).expect("read back the cube");
+        assert!(got == want, "cube level {level}");
+    }
+    files.release(handle);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}

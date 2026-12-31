@@ -1,7 +1,21 @@
+// VODKA Continued, 2026-12-29. Adapt skuza-oss's async compute setting (fb9c548d, 6d08b4de).
+// VODKA Continued, 2026-12-26. Register waits with the fence lookup and guard late memory polling.
+// VODKA Continued, 2026-12-26. Reuse an outstanding fence notification across late-word timeouts.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 use super::super::rays::own_buffer;
 use super::super::testgpu::Gpu;
 use super::*;
+
+#[test]
+fn async_compute_changes_only_the_dispatch_queue_and_list_type() {
+    let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    for value in [None, Some(""), Some("1"), Some("on"), Some("true"), Some("Off"), Some("unknown")] {
+        assert_eq!(command_types(value), [direct, D3D12_COMMAND_LIST_TYPE_COMPUTE], "{value:?}");
+    }
+    for value in ["0", "off", " false ", "no", "OFF", "FALSE", " NO "] {
+        assert_eq!(command_types(Some(value)), [direct, direct], "{value:?}");
+    }
+}
 
 /// Numbers in a buffer that lists copy from place to place: what is in the last says in which order they ran.
 struct Bench {
@@ -143,6 +157,51 @@ fn queues_wait_for_each_others_words_whichever_comes_first() {
     b.until("the second batch", || done[0].now() == 12);
     assert_eq!(words[0].load(Relaxed), 4 , "the whole word is written");
     b.quiet();
+}
+
+#[test]
+fn a_writer_that_arrives_during_a_wait_prevents_a_stale_poll() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let s = &b.s.signals;
+    let word = AtomicU64::new(0);
+    let address = word.as_ptr() as u64;
+    let before = s.first_writers.load(Relaxed);
+    let (fence, followed) = s.fence(address, FenceUse::Wait(2)).unwrap();
+    assert!(!followed);
+    // Between registering the wait and scheduling the poll, a writer starts signalling this fence.
+    word.store(1, Release);
+    s.told(address, 1);
+    s.is_late(address, 2, fence.clone(), Some(before));
+    assert!(!s.any_late());
+    assert!(lock(&s.late).is_empty());
+    // The next store alone must not advance the fence before the writer signals it.
+    word.store(2, Release);
+    s.look();
+    // SAFETY: the signal table owns the live fence.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 1);
+    s.told(address, 2);
+    // SAFETY: as above.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 2);
+    {
+        let all = lock(&s.all);
+        assert_eq!((all[&address].asked, all[&address].last), (2, 2));
+    }
+
+    // A first writer for a different word must not cancel this word's poll.
+    let polled = AtomicU64::new(0);
+    let other = AtomicU64::new(1);
+    let address = polled.as_ptr() as u64;
+    let before = s.first_writers.load(Relaxed);
+    let (fence, _) = s.fence(address, FenceUse::Wait(3)).unwrap();
+    s.told(other.as_ptr() as u64, 1);
+    s.is_late(address, 3, fence.clone(), Some(before));
+    assert!(s.any_late());
+    polled.store(3, Release);
+    s.look();
+    // SAFETY: as above.
+    assert_eq!(unsafe { fence.GetCompletedValue() }, 3);
+    assert!(!s.any_late());
 }
 
 #[test]
@@ -379,6 +438,46 @@ fn it_is_known_when_all_lists_of_a_time_are_through() {
     b.s.waste(open);
     assert!(b.s.through(Instant::now()));
     b.quiet();
+}
+
+#[test]
+fn only_an_unconsumed_fence_notification_survives_a_poll() {
+    use windows::Win32::Foundation::{WAIT_FAILED, WAIT_OBJECT_0};
+
+    let mut pending = None;
+    let mut arms = Vec::new();
+    let mut step = |done: [u64; QUEUES], success, late, limit, result| {
+        wait_for_queues(
+            &mut pending,
+            done,
+            |next| {
+                arms.push(next);
+                success
+            },
+            || late,
+            |ms| {
+                assert_eq!(ms, limit);
+                result
+            },
+        );
+        arms.len()
+    };
+    let a = [0; QUEUES];
+    let mut b = a;
+    b[QUEUES - 1] = 17;
+    for _ in 0..64 {
+        assert_eq!(step(a, true, true, LOOK, WAIT_TIMEOUT), 1);
+    }
+    // A different queue advanced just after the timeout. A late word then clears while this watch remains armed.
+    assert_eq!(step(b, true, true, LOOK, WAIT_TIMEOUT), 2);
+    assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 2);
+    // A wake can come from a new late word even if no queue advanced.
+    assert_eq!(step(b, true, true, LOOK, WAIT_OBJECT_0), 3);
+    assert_eq!(step(b, false, false, LOOK, WAIT_TIMEOUT), 4);
+    assert_eq!(step(b, true, true, LOOK, WAIT_FAILED), 5);
+    assert_eq!(step(b, true, false, INFINITE, WAIT_OBJECT_0), 6);
+    assert_eq!(arms[0], [1; QUEUES]);
+    assert!(arms[1..].iter().all(|&next| next == b.map(|n| n + 1)));
 }
 
 /// With the thread that follows them.

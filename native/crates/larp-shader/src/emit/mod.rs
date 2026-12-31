@@ -115,7 +115,7 @@ mod partial_wave_tests;
 #[cfg(test)]
 mod buffer_tests;
 pub(crate) mod by_hash;
-pub use by_hash::{classifier_uint, code_key, rules_for};
+pub use by_hash::{RR_RAW, RrRaw, classifier_uint, code_key, rr_raw, rules_for};
 pub mod sites;
 mod container;
 mod counted;
@@ -1035,6 +1035,15 @@ pub struct UserData {
     pub root: RootType,
     /// Dword within the parameter.
     pub dword: u32,
+}
+
+/// Scope only the five raw reflection programs to this translation on this worker.
+pub fn with_raw_reflections<R>(raw: RrRaw, f: impl FnOnce() -> R) -> R {
+    by_hash::with_rr_raw(raw, f)
+}
+
+pub fn translate_rr_raw(container: &[u8], raw: RrRaw) -> Result<HostShader, ShaderError> {
+    with_raw_reflections(raw, || translate(container))
 }
 
 /// Translates the vertex, pixel, compute or mesh program of a console

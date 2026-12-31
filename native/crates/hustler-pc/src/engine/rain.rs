@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Use the same rain fallback for the game and the menu.
 //! Restore missing free-roam rain on build 1.0.2.1.
 //!
 //! Adapted from @kGierek's rebase (#2326, originally #1652) of Enlil's
@@ -736,6 +737,10 @@ extern "system" fn hook_update_dynamic() {
     unsafe { tick() };
 }
 
+pub(crate) fn default_enabled() -> bool {
+    larp_game::normal::rain_fix_default(std::env::var("LARP_RAIN_FIX").ok().as_deref())
+}
+
 /// Before the engine starts, also when it is off (it can be switched on later). Shares the weather's hook if that is there.
 pub(super) fn install(base: usize, weather_hooked: bool) {
     let Some(w) = supported(crate::title::BUILD) else { return };
@@ -762,8 +767,7 @@ pub(super) fn install(base: usize, weather_hooked: bool) {
             return;
         }
     }
-    let default_on =
-        std::env::var("LARP_RAIN_FIX").is_ok_and(|v| matches!(v.trim(), "1" | "on" | "true"));
+    let default_on = default_enabled();
     let _ = SITE.set(Site {
         base,
         globals: w.globals,

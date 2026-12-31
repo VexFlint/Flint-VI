@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Share texture clears with the isolated reflection guide tests.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The contact sheet on the card: textures of known contents, and what the files say of them.
 use super::*;
@@ -6,6 +7,10 @@ use crate::render::textures::{Tex, as_desc};
 
 /// Fills a texture that is at home, and leaves it there.
 pub(super) fn fill(d: &Desk, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4]) {
+    fill_texture(&d.gpu.device, list, tex, value);
+}
+
+pub(super) fn fill_texture(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4]) {
     let deep = tex.flags & DEPTH != 0;
     let there = if deep { D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE } else { D3D12_BARRIER_LAYOUT_RENDER_TARGET };
     let turn = |before, after| {
@@ -41,13 +46,13 @@ pub(super) fn fill(d: &Desk, list: &ID3D12GraphicsCommandList7, tex: &Tex, value
     // SAFETY: plain creations; the card reads a target's descriptor while the command is recorded.
     unsafe {
         let heap: ID3D12DescriptorHeap =
-            d.gpu.device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() }).unwrap();
+            device.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() }).unwrap();
         let at = heap.GetCPUDescriptorHandleForHeapStart();
         if deep {
-            d.gpu.device.CreateDepthStencilView(&tex.resource, Some(&as_desc::<D3D12_DEPTH_STENCIL_VIEW_DESC, 6>(&view)), at);
+            device.CreateDepthStencilView(&tex.resource, Some(&as_desc::<D3D12_DEPTH_STENCIL_VIEW_DESC, 6>(&view)), at);
             list.ClearDepthStencilView(at, D3D12_CLEAR_FLAG_DEPTH, value[0], 0, None);
         } else {
-            d.gpu.device.CreateRenderTargetView(&tex.resource, Some(&as_desc::<D3D12_RENDER_TARGET_VIEW_DESC, 6>(&view)), at);
+            device.CreateRenderTargetView(&tex.resource, Some(&as_desc::<D3D12_RENDER_TARGET_VIEW_DESC, 6>(&view)), at);
             list.ClearRenderTargetView(at, &value, None);
         }
     }

@@ -47,10 +47,12 @@ fn marked_v3(mut reader: impl Read) -> io::Result<bool> {
     let mut buf = vec![0; 64 * 1024];
     let mut carry = 0;
     loop {
-        let n = reader.read(&mut buf[carry..])?;
-        if n == 0 {
-            return Ok(false);
-        }
+        let n = match reader.read(&mut buf[carry..]) {
+            Ok(0) => return Ok(false),
+            Ok(n) => n,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => return Err(err),
+        };
         let end = carry + n;
         if buf[..end]
             .windows(V3_MARKER.len())
@@ -124,6 +126,39 @@ fn raw_name() -> Option<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use io::ErrorKind::{Interrupted, PermissionDenied};
+
+    #[derive(Clone)]
+    struct ScriptedRead(std::vec::IntoIter<Result<&'static [u8], io::ErrorKind>>);
+
+    impl Read for ScriptedRead {
+        fn read(&mut self, buf: &mut [u8]) -> io::Result<usize> {
+            let bytes = self.0.next().unwrap_or(Ok(&[]))?;
+            buf[..bytes.len()].copy_from_slice(bytes);
+            Ok(bytes.len())
+        }
+    }
+
+    #[test]
+    fn interrupted_read_preserves_a_split_marker() {
+        let (prefix, suffix) = V3_MARKER.split_at(V3_MARKER.len() / 2);
+        let reader = ScriptedRead(vec![Ok(prefix), Err(Interrupted), Ok(suffix)].into_iter());
+        assert_eq!(
+            check(&["avx2"], || marked_v3(reader)).as_deref(),
+            Some("This build needs an x86-64-v3 CPU. Unavailable features: AVX2.")
+        );
+    }
+
+    #[test]
+    fn interrupted_reads_keep_eof_and_permanent_errors_distinct() {
+        let unmarked = ScriptedRead(vec![Ok(&b"v2"[..]), Err(Interrupted)].into_iter());
+        assert!(!marked_v3(unmarked.clone()).unwrap());
+        assert!(check(&["avx2"], || marked_v3(unmarked)).is_none());
+
+        let denied = ScriptedRead(vec![Err(Interrupted), Err(PermissionDenied)].into_iter());
+        assert_eq!(marked_v3(denied.clone()).unwrap_err().kind(), PermissionDenied);
+        assert!(check(&["avx2"], || marked_v3(denied)).is_none());
+    }
 
     #[test]
     fn a_processor_name_is_one_plain_line() {

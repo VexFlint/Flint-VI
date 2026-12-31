@@ -7,10 +7,15 @@ rust-version.workspace = true
 license.workspace = true
 publish.workspace = true
 
+[features]
+# Enable the shared controller speaker's routing diagnostics.
+diagnostics = []
+
 [dependencies]
 larp-core.workspace = true
 larp-game.workspace = true
 larp-loader.workspace = true
+opus-pure.workspace = true
 tracing.workspace = true
 # The sound device of a DualSense (`haptics.rs`).
 windows = { workspace = true, features = [
@@ -24,11 +29,13 @@ windows = { workspace = true, features = [
 windows-sys = { workspace = true, features = [
     "Win32_Devices_DeviceAndDriverInstallation",
     "Win32_Devices_HumanInterfaceDevice",
+    "Win32_Devices_Properties",
     "Win32_Foundation",
     "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_IO",
+    "Win32_System_Diagnostics_Debug",
     "Win32_System_LibraryLoader",
     "Win32_System_SystemInformation",
     "Win32_System_Threading",

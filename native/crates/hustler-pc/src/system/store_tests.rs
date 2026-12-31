@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-27. Cover exact fits and full cache queue behavior.
+// VODKA Continued, 2026-12-27. Check a smaller launch limit preserves valid texture records.
 use super::super::files::tests::{Folder, bytes};
 use super::*;
 
@@ -8,7 +10,7 @@ fn key(i: u32) -> Key {
 }
 
 fn new(i: u32, n: usize) -> New {
-    New { key: key(i), name: format!("g:\\{i}.x").into(), bytes: bytes(n, i) }
+    New::of(key(i), &format!("g:\\{i}.x"), &bytes(n, i))
 }
 
 fn there(store: &Store, i: u32, n: usize) -> bool {
@@ -44,6 +46,80 @@ fn what_is_kept_is_there_the_next_time() {
     // No more than it may have.
     store.write(&[new(5, 900_000), new(6, 100_000)]).unwrap();
     assert!(there(&store, 5, 900_000) && !there(&store, 6, 100_000));
+}
+
+#[test]
+fn a_lower_limit_preserves_existing_textures_and_stops_growth() {
+    let folder = Folder::new("lower-limit");
+    let files = || ["data.bin", "index.bin"].map(|name| std::fs::read(folder.0.join(name)).unwrap());
+    Store::open(&folder.0, 8192).unwrap().write(&[new(1, 2048)]).unwrap();
+    let saved = files();
+    {
+        let store = Store::open(&folder.0, 1024).unwrap();
+        assert!(there(&store, 1, 2048));
+        store.write(&[new(2, 64)]).unwrap();
+        assert!(!there(&store, 2, 64));
+    }
+    assert_eq!(files(), saved);
+    let store = Store::open(&folder.0, 8192).unwrap();
+    store.write(&[new(2, 64)]).unwrap();
+    assert!(there(&store, 1, 2048) && there(&store, 2, 64));
+}
+
+#[test]
+fn the_queued_record_is_the_data_on_disk_and_only_the_payload_is_counted() {
+    let folder = Folder::new("queued-record");
+    let store = Store::open(&folder.0, 8192).unwrap();
+    let name = "g:\\é.x";
+    let mut payload = [1, 2, 3, 4];
+    let place = Place { at: START as u64, name: 7, bytes: 4, sum: crc32(0, &payload) };
+    let expected = [b"LDSR\x07\x00\x00\x00".as_slice(), &key(1).0, name.as_bytes(), &payload].concat();
+    lock(&store.queue).bytes = WAITING - payload.len();
+    store.keep(key(1), name, &payload);
+    payload.fill(0);
+    store.keep(key(2), name, &payload);
+    let mut queue = lock(&store.queue);
+    assert_eq!(queue.bytes, WAITING);
+    assert_eq!(queue.new.len(), 1);
+    let item = queue.new.pop_front().unwrap();
+    drop(queue);
+    assert_eq!(item.record, expected);
+    assert_eq!(item.bytes(), &[1, 2, 3, 4]);
+    store.write(&[item, new(1, 16)]).unwrap();
+    store.write(&[new(1, 32)]).unwrap();
+    assert_eq!(std::fs::read(folder.0.join("data.bin")).unwrap()[START..], expected);
+    assert_eq!(std::fs::read(folder.0.join("index.bin")).unwrap()[START..], place.entry(&key(1)));
+    assert_eq!(store.new.load(Relaxed), 1);
+}
+
+#[test]
+fn full_cache_avoids_queue_copies_and_still_accepts_an_exact_fit() {
+    let folder = Folder::new("cache-queue");
+    let first = new(1, 128);
+    let limit = (START + first.record.len() + HEAD + "g:\\2.x".len() + 64) as u64;
+    let keep = |store: &Store, i, n| store.keep(key(i), &format!("g:\\{i}.x"), &bytes(n, i));
+    let store = Store::open(&folder.0, limit).unwrap();
+    store.write(&[first]).unwrap();
+    keep(&store, 3, 65);
+    keep(&store, 10, 64);
+    assert_eq!(lock(&store.queue).bytes, 0);
+    keep(&store, 2, 64);
+    assert_eq!(lock(&store.queue).bytes, 64);
+    // The writer must recheck space when two records would fit separately.
+    keep(&store, 5, 64);
+    let batch: Vec<_> = lock(&store.queue).new.drain(..).collect();
+    assert_eq!(batch.len(), 2);
+    store.write(&batch).unwrap();
+    assert!(there(&store, 2, 64));
+    assert_eq!(lock(&store.files).ends[0], limit);
+    assert_eq!(store.known.read().unwrap().len(), 2);
+    drop(store);
+    for cap in [limit, limit - 1] {
+        let store = Store::open(&folder.0, cap).unwrap();
+        keep(&store, 5, 64);
+        assert!(lock(&store.queue).new.is_empty());
+        assert!(there(&store, 1, 128) && there(&store, 2, 64));
+    }
 }
 
 /// However the last run ended, what was whole is there, and what comes next is whole.
@@ -140,7 +216,7 @@ fn earlier_versions_kept_the_same() {
         let mut all = vec![0; place.all()];
         data.seek_read(&mut all, place.at).unwrap();
         let name = String::from_utf8(all[HEAD..HEAD + place.name as usize].to_vec()).unwrap();
-        assert!(all.starts_with(&place.head(key, &name)));
+        assert!(all.starts_with(&record(key, &name, &[])));
         let file = files.entry(name.clone()).or_insert_with(|| {
             let path = game.join(name.strip_prefix("g:\\").unwrap());
             File::open(&path.as_os_str().encode_wide().chain([0]).collect::<Vec<_>>(), &name).unwrap()

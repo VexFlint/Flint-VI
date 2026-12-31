@@ -1,3 +1,9 @@
+// VODKA Continued, 2026-12-29. Close graphics provider admission before deciding on clean exit.
+// VODKA Continued, 2026-12-28. Separate cache activity from the F9 queue counts.
+// VODKA Continued, 2026-12-28. Keep Native image quality preferences editable and report the last recorded upscaling pass.
+// VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
+// VODKA Continued, 2026-12-27. Native performance advisor (main f71bf6b6).
+// VODKA Continued, 2026-12-26. Report unavailable NVIDIA settings in the Picture menu.
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 //! The renderer: what draws the game's frame (`docs/PC_RENDER.md`).
@@ -19,11 +25,12 @@
 //! * [`hooks`]: the engine's functions that all this takes the place of, [`on256`]: numbers changed in others; [`start`]: how it gets there. [`sheet`]: what is in our textures,
 //!   [`listing`]: what was drawn, [`crash`]: what the card was at when it stopped, [`driver`]: what the driver does about pipelines.
 mod ahead;
+pub(crate) mod antilag;
 pub mod bindings;
 mod required;
 pub(crate) mod buffers;
 mod cached;
-mod card;
+pub(crate) mod card;
 mod collect;
 pub(crate) mod clock;
 pub(crate) mod compiled;
@@ -53,13 +60,17 @@ pub(crate) mod files;
 mod files_card;
 mod files_tiles;
 pub mod frames;
+pub(crate) mod hdr;
 pub(crate) mod handles;
 mod hooks;
+pub(crate) use hooks::{frame_cap, shader_progress};
 pub(crate) mod kept;
+mod kin;
 pub(crate) mod labels;
 mod layouts;
 pub(crate) mod libraries;
 pub(crate) mod mapper;
+pub(crate) mod mip_bias;
 mod met;
 mod objects;
 mod on256;
@@ -71,14 +82,42 @@ mod framepace;
 pub mod pictures;
 mod present;
 pub(crate) mod dlss;
-mod framegen;
+pub(crate) use dlss::nr;
+mod fsr;
+mod xess;
+mod upscale;
+pub(crate) mod framegen;
+mod fsrfg;
+mod xefg;
+mod int8;
+mod rr;
+pub(crate) mod sharpen;
+pub(crate) mod framewarp;
 pub(crate) mod reflex;
 pub(crate) mod streamline;
 #[allow(dead_code)]
 mod streamline_abi;
 mod listing;
+
+mod teardown;
+pub(crate) use teardown::close as close_providers;
+
+/// Short, path-free reasons for settings that cannot take effect.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Unavailable {
+    NotRequested,
+    MissingRuntime,
+    Unsupported,
+    UpdateDriver,
+    UpdateWindows,
+    Scheduling,
+    InitFailed,
+    NotReady,
+    NoDlss,
+}
+
 mod looks;
-mod screen;
+pub(crate) mod screen;
 mod twins;
 mod sheet;
 pub(crate) mod places;
@@ -91,8 +130,9 @@ mod rectangles;
 pub(crate) mod records;
 pub(crate) mod resources;
 mod sampler_places;
-mod samplers;
+pub(crate) mod samplers;
 mod sizes;
+mod soon;
 pub(crate) mod slow;
 pub(crate) mod space;
 mod start;
@@ -113,6 +153,7 @@ pub(crate) use files::Landing;
 pub use collect::{Then, before_all, only_collects};
 pub(crate) use prepare::before_the_card;
 pub use prepare::{compile_everything, only_compiles};
+pub(crate) use start::CacheProbe;
 pub use start::{Places, install};
 
 /// Makes the device this renderer draws with. An error says what the PC's cards lack. Call once, before anything else asks for a device.
@@ -147,7 +188,12 @@ pub fn contact_sheet(path: &std::path::Path) {
 
 /// How many of the engine's pipelines are asked for and not made yet.
 pub fn pipelines_waiting() -> u64 {
-    hooks::pipelines_waiting()
+    pipeline_progress().1
+}
+
+/// Jobs processed (including failures), and jobs still pending.
+pub(crate) fn pipeline_progress() -> (u64, u64) {
+    hooks::pipeline_progress()
 }
 
 /// How many bytes of the card's memory are in pictures that the engine gave up and that are not gone yet.
@@ -169,9 +215,18 @@ pub(crate) fn card_memory_used() -> Option<[u64; 2]> {
     card::memory_used()
 }
 
+pub(crate) fn memory_short([used, budget]: [u64; 2]) -> bool {
+    card::low_memory(used, budget)
+}
+
+pub(crate) fn shared_memory_used() -> Option<[u64; 2]> {
+    card::shared_usage()
+}
+
 /// How busy the card is, in percent, if its driver says so.
 pub(crate) fn card_busy() -> Option<f32> {
-    driver_profile::busy()
+    // NVAPI must describe the active adapter, not another GPU in the PC.
+    card::get().filter(|c| c.nvidia).and_then(|_| driver_profile::busy())
 }
 
 /// Where so many bytes of the game's files go that somebody wants at this address.

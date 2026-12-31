@@ -19,14 +19,16 @@ use super::{Lower, Lowered, Parts, Why};
 impl Lower<'_> {
     /// Whether the count call and the culls wait for the plan's block
     /// (`LARP_MESH_EXACT=1` and a plan that holds). First drops a plan whose
-    /// block lies behind a branch a stripped form left out, or not every
-    /// lane runs.
+    /// block lies behind a stripped branch or can be skipped by a lane,
+    /// including a lane stopped by the iteration limit.
     pub(super) fn mesh_exact_live(&mut self) -> bool {
         if let Some(plan) = self.mesh_plan {
             let why = if self.inner.get(plan.block).copied().flatten().is_some() {
                 Some("gone region")
             } else if !self.all_lanes(plan.block) {
                 Some("not every lane")
+            } else if self.unfolded_loop_before(plan.block) {
+                Some("unfolded loop before counts")
             } else {
                 None
             };
@@ -36,6 +38,21 @@ impl Lower<'_> {
             }
         }
         self.mesh_mode == MeshExact::Live && self.mesh_plan.is_some()
+    }
+
+    /// A limit return is absent from the original graph checked by `plan`.
+    /// Test each back edge separately: a folded sibling cannot cover it.
+    fn unfolded_loop_before(&self, counts: usize) -> bool {
+        if counts == 0 || self.counters.is_empty() {
+            return false;
+        }
+        let before = meshexact::reached(self.x.p, 0, counts);
+        let folded: std::collections::HashSet<_> = self.latch_guards.values().map(|g| g.latch).collect();
+        self.counters.keys().any(|&header| {
+            self.x.p.blocks[header].preds.iter().any(|&b| {
+                self.rpo[b] != usize::MAX && self.rpo[b] >= self.rpo[header] && before[b] && !folded.contains(&b)
+            })
+        })
     }
 
     /// The count call was made in DXIL block `block`.
@@ -253,8 +270,8 @@ impl Lower<'_> {
 /// lowering): counted by class; in verify, with a plan, its exact form
 /// lowered too and compared (`shape_mismatch` when they differ: other
 /// outputs, maxima, wave size, a count call other than one, other numbers
-/// of output writes, or an exact call that does not dominate every write;
-/// or the exact form not lowered at all).
+/// of output writes, an exact call that misses a write or exit, or the
+/// exact form not lowered at all).
 pub(super) fn settled(parts: &Parts, l: &Lowered) {
     let Some(class) = l.mesh_class else { return };
     meshexact::tally(class);

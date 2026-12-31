@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Port twinsticks' touchpad controls via skuzadev (9cc2bd79).
 //! Xbox pads and PlayStation pads as one: which of them gives what the game reads, and whose motors turn.
 //!
 //! A PlayStation pad may be there twice, once as itself and once as the Xbox pad a remapping program makes of it. Its presses therefore wait
@@ -65,9 +66,11 @@ struct HidPresses {
     down: u32,
     held: u32,
     /// The presses that wait, the oldest first, and since when.
-    pending: VecDeque<(u64, u32)>,
+    /// Last field marks edges present only because of a gesture.
+    pending: VecDeque<(u64, u32, u32)>,
     tap: u32,
     peaks: [f32; 2],
+    physical_peaks: [f32; 2],
     output: [f32; 2],
 }
 
@@ -77,11 +80,11 @@ impl HidPresses {
     const R2: u32 = 1 << 15;
 
     fn waiting(&self) -> u32 {
-        self.pending.iter().fold(0, |all, (_, bits)| all | bits)
+        self.pending.iter().fold(0, |all, (_, bits, _)| all | bits)
     }
 
     fn forget(&mut self, bits: u32) {
-        for (_, waiting) in &mut self.pending {
+        for (_, waiting, _) in &mut self.pending {
             *waiting &= !bits;
         }
     }
@@ -90,7 +93,21 @@ impl HidPresses {
         self.down & (Self::L2 | Self::R2) & !(self.held | self.waiting()) != 0
     }
 
-    fn sample(&mut self, pad: &mut PadState, host: bool, overlap: bool, now: u64) {
+    fn cancel_gestures(&mut self) {
+        for (_, waiting, gestures) in &mut self.pending {
+            self.down &= !(*waiting & *gestures);
+            *waiting &= !*gestures;
+        }
+        // A virtual full pull can coincide with a real partial squeeze.
+        self.peaks = self.physical_peaks;
+        // A pending slow squeeze can reuse the previous output. It must
+        // never inherit a full pull supplied only by the cancelled swipe.
+        for (level, peak) in self.output.iter_mut().zip(self.physical_peaks) {
+            *level = level.min(peak);
+        }
+    }
+
+    fn sample(&mut self, pad: &mut PadState, host: bool, overlap: bool, now: u64, physical: Option<PadState>) {
         let down = pad.buttons
             | if pad.left_trigger > 0.0 { Self::L2 } else { 0 }
             | if pad.right_trigger > 0.0 { Self::R2 } else { 0 };
@@ -114,7 +131,7 @@ impl HidPresses {
             self.pending.clear();
         }
         let mut ready = 0;
-        while let Some(&(at, bits)) = self.pending.front()
+        while let Some(&(at, bits, _)) = self.pending.front()
             // A button's second press needs a reading of its own.
             && ready & bits == 0
             && now.saturating_sub(at) >= WAIT
@@ -124,7 +141,13 @@ impl HidPresses {
         }
         let waiting = self.waiting();
         if !overlap && rising | activated != 0 {
-            self.pending.push_back((now, rising | activated));
+            let gestures = physical.map_or(0, |real| {
+                (pad.buttons & !real.buttons)
+                    | if real.left_trigger == 0.0 { Self::L2 } else { 0 }
+                    | if real.right_trigger == 0.0 { Self::R2 } else { 0 }
+            });
+            let hits = rising | activated;
+            self.pending.push_back((now, hits, hits & gestures));
         }
         self.held = (self.held | (ready & previous)) & down;
         if !host {
@@ -137,9 +160,12 @@ impl HidPresses {
         }
         self.tap = ready & !self.held;
         pad.buttons = (self.held | self.tap) & !(Self::L2 | Self::R2);
+        let physical = physical.unwrap_or(*pad);
+        let levels = [physical.left_trigger, physical.right_trigger];
         let triggers = [(Self::L2, &mut pad.left_trigger), (Self::R2, &mut pad.right_trigger)];
         for (i, (bit, level)) in triggers.into_iter().enumerate() {
             let last = self.peaks[i];
+            self.physical_peaks[i] = if rising & bit != 0 { levels[i] } else { self.physical_peaks[i].max(levels[i]) };
             self.peaks[i] = if rising & bit != 0 { *level } else { last.max(*level) };
             // Publish the pending peak once even if a fast release is
             // still partway down. Subsequent held samples stay live.
@@ -163,6 +189,7 @@ impl HidPresses {
 /// The PlayStation pads beside the Windows pads.
 #[derive(Default)]
 pub(crate) struct AutoHid {
+    touch: crate::touchpad::Poll,
     /// The presses of each PlayStation pad that reports, by its number.
     hids: Vec<(u64, HidPresses)>,
     slots: [HostOverlap; PADS],
@@ -173,6 +200,13 @@ pub(crate) struct AutoHid {
 }
 
 impl AutoHid {
+    pub(super) fn forget_host(&mut self, slot: usize) {
+        self.slots[slot] = HostOverlap::default();
+        if self.host == Some(slot) {
+            self.host = None;
+        }
+    }
+
     /// What the PlayStation pads read (`reports`, by pad) beside the Windows pads `pads` at `now` (microseconds).
     pub(crate) fn sample(
         &mut self,
@@ -180,11 +214,20 @@ impl AutoHid {
         pads: &[Option<PadState>; PADS],
         now: u64,
         reports: &mut Vec<(u64, PadState)>,
-        read: impl FnOnce(&mut Vec<(u64, PadState)>),
+        read: impl FnOnce(&mut Vec<(u64, PadState)>, &mut crate::touchpad::Poll),
     ) {
         reports.clear();
+        self.touch.before.clear();
+        self.touch.track = mode == playstation::Mode::Auto && pads.iter().any(Option::is_some);
+        let current = crate::touchpad::context();
+        if self.touch.context != current {
+            self.touch.context = current;
+            for (_, presses) in &mut self.hids {
+                presses.cancel_gestures();
+            }
+        }
         if mode != playstation::Mode::Off {
-            read(reports);
+            read(reports, &mut self.touch);
         }
         if mode == playstation::Mode::Auto {
             self.route(pads, reports, now);
@@ -233,7 +276,8 @@ impl AutoHid {
                 self.hids.len() - 1
             });
             let presses = &mut self.hids[at].1;
-            presses.sample(hid, host, overlap, now);
+            let physical = self.touch.before.iter().find(|(pad, _)| pad == id).map(|(_, state)| *state);
+            presses.sample(hid, host, overlap, now, physical);
             if pressed.is_none()
                 && !presses.host_owns_trigger()
                 && (hid.buttons != 0 || (!overlap && hid.pressed()))
@@ -255,18 +299,14 @@ pub(crate) fn joined_input(mode: playstation::Mode, pads: &[Option<PadState>; PA
     }
 }
 
-/// Whether one of the pads has something pressed.
-pub(crate) fn any_pressed(pads: &[Option<PadState>; PADS]) -> bool {
-    pads.iter().flatten().any(PadState::pressed)
-}
 
 /// Select both state and activity. An idle HID pad still owns input in
 /// Native mode, so a virtual counterpart cannot take over the menu cursor.
-/// `active`: a Windows pad has something pressed.
+/// `active` names the family of the active host controller.
 pub(crate) fn select_host_pads(
     mode: playstation::Mode,
     pads: &mut [Option<PadState>; PADS],
-    active: bool,
+    active: Option<LastInput>,
     hid: Option<PadState>,
 ) -> Option<LastInput> {
     let native = mode == playstation::Mode::Native && hid.is_some();
@@ -276,13 +316,14 @@ pub(crate) fn select_host_pads(
     if hid.is_some_and(|pad| pad.pressed()) {
         return Some(LastInput::PlayStationPad);
     }
-    (active && !native).then_some(LastInput::Pad)
+    if native { None } else { active }
 }
 
 /// A pad whose motors turn: a Windows pad by its place, a PlayStation pad by its number.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum MotorTarget {
     Host(usize),
+    Sdl(usize, u32),
     Hid(u64),
 }
 
@@ -338,6 +379,51 @@ mod tests {
     use crate::pad::{A, B, X, Y};
     use crate::playstation::Mode;
 
+    #[test]
+    fn a_pending_swipe_cannot_enter_the_next_menu_but_physical_taps_survive() {
+        let _guard = crate::touchpad::tests::swipes();
+        let host = [Some(PadState::default()), None, None, None];
+        for change in [false, true] {
+            let mut auto = AutoHid::default();
+            let mut reports = Vec::new();
+            auto.sample(Mode::Auto, &host, 0, &mut reports, |out, touch| {
+                let physical = PadState { buttons: B, left_trigger: 0.5, ..PadState::REST };
+                touch.before.push((1, physical));
+                out.push((1, PadState { buttons: A | B, left_trigger: 1.0, right_trigger: 1.0, ..physical }));
+            });
+            assert_eq!(reports[0].1, PadState::REST);
+            if change {
+                auto.touch.context = auto.touch.context.wrapping_add(4);
+            }
+            auto.sample(Mode::Auto, &host, 16_000, &mut reports, |out, _| out.push((1, PadState::REST)));
+            assert_eq!(reports[0].1.buttons, if change { B } else { A | B });
+            assert_eq!(reports[0].1.right_trigger, if change { 0.0 } else { 1.0 });
+            assert_eq!(reports[0].1.left_trigger, if change { 0.5 } else { 1.0 });
+        }
+    }
+
+    #[test]
+    fn a_virtual_full_pull_cannot_supply_the_level_of_a_new_physical_squeeze() {
+        let _guard = crate::touchpad::tests::swipes();
+        let host = [Some(PadState::default()), None, None, None];
+        let mut auto = AutoHid::default();
+        let mut reports = Vec::new();
+        for now in [0, 16_000] {
+            auto.sample(Mode::Auto, &host, now, &mut reports, |out, touch| {
+                touch.before.push((1, PadState::REST));
+                out.push((1, PadState { right_trigger: 1.0, ..PadState::REST }));
+            });
+        }
+        assert_eq!(reports[0].1.right_trigger, 1.0);
+        auto.touch.context = auto.touch.context.wrapping_add(4);
+        for (now, expected) in [(32_000, 0.0), (48_000, 0.4)] {
+            auto.sample(Mode::Auto, &host, now, &mut reports, |out, _| {
+                out.push((1, PadState { right_trigger: 0.4, ..PadState::REST }));
+            });
+            assert_eq!(reports[0].1.right_trigger, expected);
+        }
+    }
+
     /// The pads looked at every 8 ms.
     #[derive(Default)]
     struct Clocked {
@@ -354,7 +440,7 @@ mod tests {
         ) -> Vec<(u64, PadState)> {
             self.now += 8_000;
             let mut reports = Vec::new();
-            self.auto.sample(mode, pads, self.now, &mut reports, read);
+            self.auto.sample(mode, pads, self.now, &mut reports, |out, _| read(out));
             reports
         }
     }
@@ -689,7 +775,7 @@ mod tests {
             let mut pads = [None; PADS];
             pads[0] = Some(pad(host));
             let mut reports = Vec::new();
-            auto.sample(Mode::Auto, &pads, now, &mut reports, |out| out.push((1, pad(hid))));
+            auto.sample(Mode::Auto, &pads, now, &mut reports, |out, _| out.push((1, pad(hid))));
             reports[0].1.buttons
         };
         for frame in [4_167, 6_944, 16_667, 33_333, 100_000] {
@@ -853,7 +939,7 @@ mod tests {
         host[2] = Some(PadState { buttons: B, ..Default::default() });
         let read = |mode, hid| {
             let mut pads = host;
-            let active = any_pressed(&pads);
+            let active = pads.iter().flatten().any(PadState::pressed).then_some(LastInput::Pad);
             let selected = select_host_pads(mode, &mut pads, active, hid);
             let input = joined_input(mode, &pads, hid);
             (input.buttons, selected)

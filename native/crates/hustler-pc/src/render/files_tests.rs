@@ -1,9 +1,10 @@
+// VODKA Continued, 2026-12-26. Account for file textures released before placement.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! What the engine, the storage queue and the slots see of the files' textures, with the card's own bytes read back.
 
 use std::sync::atomic::AtomicBool;
 
-use windows::Win32::Graphics::Direct3D12::ID3D12Resource;
+use windows::Win32::Graphics::Direct3D12::{D3D12_RESIDENCY_PRIORITY_LOW, ID3D12Resource};
 
 use super::super::files_tiles::tests::{described, painted};
 use super::super::testgpu::Gpu;
@@ -184,6 +185,19 @@ fn a_large_release_keeps_all_its_slots() {
 }
 
 #[test]
+fn files_have_low_priority_once_per_heap() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(gpu) = Gpu::get() else { return };
+    let card = Card::new(&gpu.device).expect("a card");
+    let key = described(3, 256, 256, 1, 1, 28);
+    let layout = tiles::layout(&key).unwrap();
+    let textures = [(); 2].map(|_| Tex::new(&card, &key, &layout, 0));
+    assert!(textures.iter().all(|t| t.there().is_some()));
+    assert_eq!(super::super::card::PRIORITIES.take(), [D3D12_RESIDENCY_PRIORITY_LOW]);
+    assert_eq!(gpu.complaints(), Vec::<String>::new());
+}
+
+#[test]
 fn a_texture_is_shown_when_its_last_byte_is_there() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some(b) = Bench::new() else { return };
@@ -274,6 +288,196 @@ fn a_texture_gets_finer_and_coarser_in_its_place() {
     let (all, free) = f.card.memory();
     assert_eq!(all, free);
     println!("{}", f.line());
+    b.quiet();
+}
+
+#[test]
+fn idle_limit_discounts_heap_holes_only_after_consecutive_short_readings() {
+    let mut store = Store::default();
+    let mib = 1_u64 << 20;
+    // Headroom, free stretches, idle textures, allocation failure, configured maximum, allowed idle MiB.
+    for (free, spare, idle, full, max, expected) in [
+        // Draining spares leaves empty heaps until the next pass. Releasing them ends pressure.
+        (Some(700), 512, 128, false, 128, 128),
+        (Some(700), 512, 128, false, 128, 128),
+        (Some(1212), 0, 128, false, 128, 128),
+        // If the free bytes remain in partial heaps, the third short reading discounts them.
+        (Some(700), 512, 128, false, 128, 128),
+        (Some(700), 512, 128, false, 128, 128),
+        (Some(700), 512, 128, false, 128, 0),
+        (Some(700), 512, 384, false, 512, 60),
+        (Some(768), 512, 128, false, 128, 128),
+        (Some(700), 512, 128, false, 128, 128),
+        (Some(700), 512, 128, false, 128, 128),
+        (None, 512, 128, false, 2048, 1024),
+        (Some(700), 512, 128, false, 128, 128),
+        (None, 0, 0, false, 32, 32),
+        (None, 0, 0, true, 128, 0),
+        (Some(2048), 512, 128, true, 128, 0),
+        (Some(2048), 512, 128, false, 0, 0),
+    ] {
+        let budget = free.map(|free| (8192 * mib, (8192 - free) * mib));
+        store.kept_bytes = idle * mib;
+        assert_eq!(store.idle_limit(budget, spare * mib, full, max * mib), expected * mib, "headroom {free:?}, idle {idle}");
+    }
+    assert_eq!(store.idle_limit(Some((0, u64::MAX)), u64::MAX, false, u64::MAX), 0);
+}
+
+#[test]
+fn overlapping_misses_share_one_upload_and_publish_in_order() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    // Different paint makes any accidental overwrite by the later job visible on readback.
+    let later = File::new(file.key, 10);
+    let range = file.range(Kind::Whole, 0, Some(1));
+    let [pending, winner, last] = std::array::from_fn(|_| f.hand_out(&range));
+    for (slot, h) in [(1, pending), (2, winner), (3, last)] {
+        assert!(f.wants_reads(h));
+        assert!(matches!(f.view(h, slot, 1, None), Seen::Nothing));
+    }
+    // All readers miss before any can enter the store. The second reader finishes first.
+    let at = f.read_into(pending, 0, later.tiled.len() as u64);
+    f.issued(pending);
+    read_all_from(&b, winner, &file, 0);
+    b.land(at as usize, &later.tiled, true);
+    let name = Name { path: 7, index: 1, first: 0 };
+    assert_eq!(f.books().store.named[&name].users, 2);
+    assert!(b.said().is_empty());
+    f.settle();
+    assert_eq!(lock(&b.slots.said).iter().map(|s| s.0).collect::<Vec<_>>(), [2, 1]);
+    let tex = b.texture(winner).unwrap();
+    assert!(Arc::ptr_eq(&tex, &b.texture(pending).unwrap()));
+    b.holds(pending, &file, 0);
+    f.release(pending);
+    f.release(winner);
+    assert_eq!(f.books().store.kept_bytes, tex.bytes());
+
+    // A third outstanding miss takes the now idle entry out of the eviction queue.
+    read_all_from(&b, last, &later, 0);
+    assert_eq!(f.books().store.kept_bytes, 0);
+    assert_eq!(f.books().store.trim(0), 0);
+    f.settle();
+    assert!(Arc::ptr_eq(&tex, &b.texture(last).unwrap()));
+    b.holds(last, &file, 0);
+    f.release(last);
+    assert_eq!(f.books().store.trim(0), 1);
+    b.quiet();
+}
+
+#[test]
+fn a_late_hit_waiting_for_memory_does_not_replace_a_placed_upload() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let range = file.range(Kind::Whole, 0, Some(1));
+    let placed = f.hand_out(&range);
+    let waiting = f.hand_out(&range);
+    b.read(placed, 0, &file.tiled, true);
+    f.card.has_none(true, Duration::ZERO);
+    read_all_from(&b, waiting, &file, 0);
+    f.issued(placed);
+    let name = Name { path: 7, index: 1, first: 0 };
+    {
+        let books = f.books();
+        let entry = &books.store.named[&name];
+        assert_eq!(entry.tex.bytes(), 0);
+        assert_eq!(entry.users, 1);
+    }
+    f.settle();
+    f.card.has_none(false, Duration::ZERO);
+    assert!(b.texture(waiting).is_none());
+    b.holds(placed, &file, 0);
+    f.release(waiting);
+    f.release(placed);
+    assert!(!f.books().store.named.contains_key(&name));
+    assert_eq!(f.books().store.kept_bytes, 0);
+    b.quiet();
+}
+
+#[test]
+fn late_hits_exclude_incomplete_cpu_and_different_textures() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let f = &b.port;
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let other = File::new(described(3, 256, 256, 1, 9, 71), 10);
+    let range = file.range(Kind::Whole, 0, Some(1));
+    let original = f.hand_out(&range);
+    let partial = f.hand_out(&range);
+    let cpu = f.hand_out(&Range { cpu_read: true, ..file.range(Kind::Whole, 0, Some(1)) });
+    let coarser = f.hand_out(&file.range(Kind::Whole, 2, Some(1)));
+    let different = f.hand_out(&other.range(Kind::Whole, 0, Some(1)));
+    read_all_from(&b, original, &file, 0);
+    read_all_from(&b, partial, &file, 2);
+    read_all_from(&b, cpu, &file, 0);
+    read_all_from(&b, coarser, &file, 2);
+    read_all_from(&b, different, &other, 0);
+    f.settle();
+    let tex = b.texture(original).unwrap();
+    for h in [partial, cpu, coarser, different] {
+        assert!(!Arc::ptr_eq(&tex, &b.texture(h).unwrap()));
+    }
+    assert!(!f.books().get(partial).unwrap().whole);
+    assert!(f.books().get(cpu).unwrap().image.is_some());
+    assert_eq!(f.books().store.named[&Name { path: 7, index: 1, first: 0 }].users, 1);
+    b.holds(original, &file, 0);
+    b.holds(coarser, &file, 2);
+    b.holds(different, &other, 0);
+    b.quiet();
+}
+
+#[test]
+fn a_texture_released_before_placement_counts_toward_the_idle_budget() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let f = &b.port;
+    let handle = f.hand_out(&file.range(Kind::InPlace, 0, Some(1)));
+    read_all_from(&b, handle, &file, 0);
+    f.settle();
+    b.holds(handle, &file, 0);
+
+    // Coarser levels arrive by copy, without a read to place the new texture first.
+    f.set_levels(handle, 2);
+    f.issued(handle);
+    let name = Name { path: 7, index: 1, first: 2 };
+    let tex = f.books().store.named[&name].tex.clone();
+    assert_eq!(tex.bytes(), 0);
+    f.release(handle);
+    f.settle();
+    assert!(tex.bytes() > 0);
+    {
+        let mut books = f.books();
+        let store = &mut books.store;
+        let expected = store.named.values().map(|s| s.tex.bytes()).sum::<u64>();
+        assert_eq!(store.kept_bytes, expected);
+        assert_eq!(store.trim(tex.bytes()), 1);
+        assert_eq!(store.kept_bytes, tex.bytes());
+        assert!(Arc::ptr_eq(&store.named[&name].tex, &tex));
+        assert_eq!(store.trim(0), 1);
+        assert_eq!(store.kept_bytes, 0);
+    }
+    assert!(f.wants_reads(f.hand_out(&file.range(Kind::InPlace, 2, Some(1)))));
+    b.quiet();
+}
+
+#[test]
+fn a_failed_texture_is_forgotten_even_after_release() {
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let Some(b) = Bench::new() else { return };
+    let file = File::new(described(3, 512, 512, 1, 10, 71), 9);
+    let f = &b.port;
+    let range = file.range(Kind::InPlace, 4, Some(1));
+    f.card.has_none(true, Duration::ZERO);
+    let handle = f.hand_out(&range);
+    read_all_from(&b, handle, &file, 4);
+    f.release(handle);
+    f.settle();
+    f.card.has_none(false, Duration::ZERO);
+    assert!(f.wants_reads(f.hand_out(&range)));
     b.quiet();
 }
 

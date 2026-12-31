@@ -15,9 +15,14 @@ larp-core.workspace = true
 larp-deflate.workspace = true
 larp-formats.workspace = true
 larp-game.workspace = true
+larp-ultrawide.workspace = true
 larp-loader.workspace = true
+larp-overlay = { path = "../../../crates/larp-overlay" }
 larp-pe.workspace = true
+larp-tracy.workspace = true
 memchr.workspace = true
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
 tracing.workspace = true
 zlib-rs.workspace = true
 windows-sys = { workspace = true, features = [
@@ -33,6 +38,7 @@ windows-sys = { workspace = true, features = [
     "Win32_System_Diagnostics_Debug",
     "Win32_System_IO",
     "Win32_System_Kernel",
+    "Win32_System_ProcessStatus",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
     "Win32_System_Power",
@@ -45,11 +51,13 @@ windows-sys = { workspace = true, features = [
     "Win32_UI_WindowsAndMessaging",
 ] }
 windows = { workspace = true, features = [
+    "Win32_Devices_Display",
     "Win32_Foundation",
     "Win32_Graphics_Direct3D",
     "Win32_Graphics_Direct3D12",
     "Win32_Graphics_Dxgi",
     "Win32_Graphics_Dxgi_Common",
+    "Win32_Graphics_Gdi",
     "Win32_Security",
     "Win32_Storage_FileSystem",
     "Win32_System_Console",
@@ -58,10 +66,11 @@ windows = { workspace = true, features = [
     "Win32_System_Memory",
     "Win32_System_ProcessStatus",
     "Win32_System_Threading",
+    "Win32_UI_WindowsAndMessaging",
 ] }
 
 [dev-dependencies]
-windows = { workspace = true, features = ["Win32_UI_WindowsAndMessaging"] }
+iced-x86.workspace = true
 
 [lints]
 workspace = true

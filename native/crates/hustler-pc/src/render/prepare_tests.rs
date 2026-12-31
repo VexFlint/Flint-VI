@@ -1,14 +1,32 @@
+// VODKA Continued, 2026-12-28. Exercise the Native startup worker limit and shared warning.
+// VODKA Continued, 2026-12-28. Check the startup stage against actual worker counts.
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's smooth lamp shadows (83340ca1, e4df26cc) to Native.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Learned pipeline warmup inspired by Nyutt, Hustler PR 2 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/2 at 5bf114b3874421cdaf37449dabb40c0758f8686b
 // VODKA Continued, 2026-12-26. Adapted AMD preparation from cryptical1864, Hustler #7 (GPL-3.0-or-later).
 // https://git.gtahub.st/skodar/CoinTosser/pulls/7 at 9db0484506c152a78df407e1802ec41949fca086
 use super::*;
+use std::sync::atomic::{AtomicBool, AtomicUsize};
 use crate::render::compiled::Compiled;
 use crate::render::compiled::tests::folder as test_folder;
 use crate::render::desc::Stage;
 use crate::render::pack::{name, tests::real};
 use crate::render::testgpu::Gpu;
+
+#[test]
+fn shadows_change_offline_readiness_even_with_the_same_pack() {
+    let dir = test_folder("ready-lamps");
+    std::fs::create_dir_all(&dir).unwrap();
+    std::fs::write(dir.join(compiled::LIST), [1; 64]).unwrap();
+    let ready = |on| Ready::new(&dir, Path::new("larp.exe"), b"driver", &[]).with_shadows(on);
+    for on in [true, false, true] {
+        assert!(ready(on).is().is_none());
+        ready(on).say(None).unwrap();
+        assert!(ready(on).is().is_some());
+        assert!(ready(!on).is().is_none());
+    }
+}
 
 #[test]
 fn warmup_learned_rechecks_changed_lists_and_keeps_default_readiness() {
@@ -170,11 +188,16 @@ fn both_see_the_same_sheet() {
     }
     let other = Shared::of(Owned(same)).unwrap();
     assert_eq!((other.far(), other.names()), (Far::default(), Vec::new()));
-    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500 };
+    let far = Far { looked: 20, missing: 9, made: 3, work: 700, done: 500, pressure: None };
     other.is(far);
     let names = [r"NVIDIA\DXCache\0002a91ab3aa6b95.nvph", r"D3DSCache\c20a976f3ebf293a\A.dxcache-shm"].map(str::to_owned);
     other.write(&names);
     assert_eq!((one.far(), one.names()), (far, names.to_vec()));
+    for limit in [None, Some((0, 4 << 30)), Some((4 << 30, 1 << 30)), Some((1 << 30, 2 << 30)), Some((1, 0)), None] {
+        let step = Far { pressure: pressure(12, limit), ..far };
+        other.is(step);
+        assert_eq!(one.far(), step);
+    }
     // More than there is room for: whole names, as many as fit.
     let many: Vec<String> = (0..1000).map(|i| format!("a file with number {i:04}")).collect();
     other.write(&many);
@@ -184,9 +207,25 @@ fn both_see_the_same_sheet() {
 }
 
 #[test]
+fn startup_stages_follow_outstanding_jobs_even_when_the_estimate_runs_out() {
+    use waiting::Stage::{Checking, Finishing, Preparing};
+    let elapsed = Duration::from_secs(67);
+    let left = Some(Duration::from_secs(10));
+    let mut far = Far { looked: 25, ..Far::default() };
+    assert_eq!(far.stage(elapsed, 0.0, None), Checking(67, None));
+    far.missing = 3;
+    assert_eq!(far.stage(elapsed, 0.0, None), Preparing { part: 0.0, left: None, pressure: None });
+    far.made = 2;
+    assert_eq!(far.stage(elapsed, 0.75, left), Preparing { part: 0.75, left, pressure: None });
+    assert_eq!(far.stage(elapsed, 1.0, left), Preparing { part: 0.99, left, pressure: None });
+    far.made = 3;
+    assert_eq!(far.stage(elapsed, 1.0, left), Finishing);
+}
+
+#[test]
 fn how_long_it_takes_follows_the_last_half_minute() {
     let (mut speed, began) = (Speed::default(), Instant::now());
-    let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done };
+    let far = |done, work| Far { looked: 7, missing: 5, made: 1, work, done, pressure: None };
     let mut at = |s: u64, done| speed.left(began + Duration::from_secs(s), far(done, 10_000)).map(|l| l.as_secs());
     assert_eq!((at(0, 0), at(3, 300)), (None, None), "too early to say");
     assert_eq!(at(10, 1000), Some(90));
@@ -202,10 +241,106 @@ fn how_long_it_takes_follows_the_last_half_minute() {
 }
 
 #[test]
+fn offline_worker_limits_match_normal_at_both_thresholds() {
+    let gib = 1 << 30;
+    assert_eq!(pressure(8, None), None);
+    assert_eq!(pressure(8, Some((2 * gib, 2 * gib))), None);
+    assert_eq!(pressure(2, Some((gib, 2 * gib))), None);
+    assert_eq!(pressure(1, Some((0, 0))), None);
+    for (free, slots) in [(0, 1), (gib - 1, 1), (gib, 2), (2 * gib - 1, 2)] {
+        for (commit, ram) in [(free, 3 * gib), (3 * gib, free), (free, free)] {
+            let limit = Some(Pressure { commit: commit < ram, slots, workers: 8 });
+            assert_eq!(pressure(8, Some((commit, ram))), limit);
+            let far = Far { pressure: limit, ..Far::default() };
+            assert_eq!(far.stage(Duration::ZERO, 0.0, None), waiting::Stage::Checking(0, limit));
+            let far = Far { missing: 1, ..far };
+            assert_eq!(far.stage(Duration::ZERO, 0.5, None), waiting::Stage::Preparing { part: 0.5, left: None, pressure: limit });
+        }
+    }
+}
+
+#[test]
+fn offline_missing_reading_is_retried_on_the_next_admission() {
+    let mut batch = Batch::default();
+    assert!(batch.admits(8, &|| None));
+    assert!(batch.sampled.is_none());
+    batch.next = 1;
+    assert!(!batch.admits(8, &|| Some((0, 3 << 30))));
+    assert_eq!(batch.pressure, Some(Pressure { commit: true, slots: 1, workers: 8 }));
+    assert!(batch.sampled.is_some());
+}
+
+#[test]
+fn offline_stop_between_batches_prevents_new_driver_calls() {
+    let count = AtomicUsize::new(0);
+    let work = |_| {
+        count.fetch_add(1, Relaxed);
+    };
+    assert!(each(1, 4, &mut |done, _| done == 0, &work));
+    assert!(!each(8, 4, &mut |_, _| false, &work));
+    assert!(each(0, 4, &mut |_, _| false, &work));
+    assert_eq!(count.load(Relaxed), 1);
+}
+
+#[test]
+fn offline_workers_resume_before_a_stalled_job_finishes() {
+    let (started, recovering) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let mut reported = false;
+    let mut last = None;
+    let began = Instant::now();
+    let sample = || (!recovering.load(Acquire)).then_some((0, 3 << 30));
+    let work = |i| {
+        started.fetch_add(1, Relaxed);
+        if i == 0 {
+            while started.load(Relaxed) < 2 && began.elapsed() < Duration::from_secs(5) {
+                std::thread::sleep(Duration::from_millis(2));
+            }
+            assert!(started.load(Relaxed) >= 2 && recovering.load(Acquire));
+        }
+    };
+    let mut progress = |done, limit| {
+        last = Some((done, limit));
+        if !reported && limit == Some(Pressure { commit: true, slots: 1, workers: 4 }) {
+            assert_eq!(done, 0);
+            assert!(started.load(Relaxed) <= 1);
+            reported = true;
+            recovering.store(true, Release);
+        }
+        true
+    };
+    assert!(run_batch(20, 4, &mut progress, &work, &sample));
+    assert!(reported);
+    assert_eq!((last, started.load(Relaxed)), (Some((20, None)), 20));
+}
+
+#[test]
+fn offline_cancellation_does_not_start_parked_work() {
+    let (started, release) = (AtomicUsize::new(0), AtomicBool::new(false));
+    let began = Instant::now();
+    let mut stopped = false;
+    let mut progress = |_, limit| {
+        if stopped {
+            release.store(true, Release);
+        }
+        stopped |= started.load(Relaxed) == 2 && limit == Some(Pressure { commit: false, slots: 2, workers: 4 });
+        !stopped
+    };
+    let work = |_| {
+        started.fetch_add(1, Relaxed);
+        while !release.load(Acquire) && began.elapsed() < Duration::from_secs(5) {
+            std::thread::sleep(Duration::from_millis(2));
+        }
+    };
+    assert!(!run_batch(12, 4, &mut progress, &work, &|| Some((4 << 30, 1 << 30))));
+    assert!(stopped);
+    assert_eq!(started.load(Relaxed), 2);
+}
+
+#[test]
 fn work_is_shared_and_can_be_broken_off() {
     let done = Mutex::new(Vec::new());
     let mut looked = 0;
-    let whole = each(100, 4, &mut |n| {
+    let whole = each(100, 4, &mut |n, _| {
         looked = n;
         true
     }, &|i| lock(&done).push(i));
@@ -214,12 +349,12 @@ fn work_is_shared_and_can_be_broken_off() {
     assert_eq!((whole, all, looked), (true, (0..100).collect(), 100));
     // What is begun is brought to its end, and no more is begun.
     let count = AtomicUsize::new(0);
-    let whole = each(1_000_000, 4, &mut |_| false, &|_| {
+    let whole = each(1_000_000, 4, &mut |_, _| false, &|_| {
         std::thread::sleep(Duration::from_millis(1));
         count.fetch_add(1, Relaxed);
     });
     assert!(!whole && count.load(Relaxed) < 1000, "{}", count.load(Relaxed));
-    assert!(each(0, 4, &mut |_| true, &|_| unreachable!()));
+    assert!(each(0, 4, &mut |_, _| true, &|_| unreachable!()));
 }
 
 #[test]
@@ -389,7 +524,7 @@ fn what_a_pipeline_costs() {
     let lines = Mutex::new(vec!["group,place,index,kind,first,pixel,first_bytes,pixel_bytes,ms".to_owned()]);
     let threads = std::thread::available_parallelism().map_or(4, |n| n.get() - 2);
     let began = Instant::now();
-    each(groups.len(), threads, &mut |_| true, &|g| {
+    each(groups.len(), threads, &mut |_, _| true, &|g| {
         for (place, &i) in groups[g].iter().enumerate() {
             let p = &all[i];
             let (first, stage) = if let Some(c) = p.compute { (c, Stage::Compute) } else if let Some(m) = p.mesh { (m, Stage::Mesh) } else { (p.vertex.unwrap_or(0), Stage::Vertex) };

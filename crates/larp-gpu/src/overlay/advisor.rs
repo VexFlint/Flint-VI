@@ -402,49 +402,9 @@ fn gb(bytes: u64) -> f64 {
     bytes as f64 / f64::from(1u32 << 30)
 }
 
-fn architecture(adapter: &str) -> &'static str {
-    let lower = adapter.trim_end_matches('\0').to_ascii_lowercase();
-    // Workstation model numbers overlap multiple GeForce generations.
-    if lower.contains("rtx") {
-        for word in lower.split_ascii_whitespace() {
-            match word {
-                "blackwell" => return "blackwell",
-                "ada" => return "ada",
-                "quadro" => return "turing",
-                _ => {}
-            }
-        }
-    }
-    if let Some((_, suffix)) = lower.split_once("rx") {
-        let model = suffix.trim_start().as_bytes();
-        if model.iter().take_while(|b| b.is_ascii_digit()).count() == 4 {
-            return match model[0] {
-                b'6' => "rdna2",
-                b'7' => "rdna3",
-                b'9' => "rdna4",
-                _ => "unknown",
-            };
-        }
-    }
-    let name = lower.replace(' ', "");
-    for (model, arch) in [
-        ("titanrtx", "turing"),
-        ("rtxa", "ampere"),
-        ("rtx2050", "ampere"),
-        ("rtx20", "turing"),
-        ("gtx16", "turing"),
-        ("rtx30", "ampere"),
-        ("rtx40", "ada"),
-        ("rtx50", "blackwell"),
-        ("intel(r)arc", "arc"),
-        ("intelarc", "arc"),
-    ] {
-        if name.contains(model) {
-            return arch;
-        }
-    }
-    "unknown"
-}
+#[path = "adapter.rs"]
+mod adapter;
+use adapter::architecture;
 
 // Keep both classifications and the logged numbers on a single sample.
 #[derive(Debug, PartialEq)]
@@ -592,7 +552,7 @@ fn current_arch() -> &'static str {
 /// Whether the card is not one known to have FP8, which DLSS presets L and M are made for: an RTX
 /// 20 or 30 has none.
 pub(crate) fn without_fp8() -> bool {
-    !matches!(current_arch(), "ada" | "blackwell")
+    adapter::without_fp8(current_arch())
 }
 
 // Let frame generation, neural rendering and the in-world budget settle.

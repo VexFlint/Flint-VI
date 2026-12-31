@@ -107,7 +107,8 @@ impl Evidence {
             }
         } else if wait {
             if self.waits.len() < 3 {
-                self.waits.push(text[..text.floor_char_boundary(WAIT_BYTES)].to_owned());
+                // Reserve one byte for the newline added by append.
+                self.waits.push(text[..text.floor_char_boundary(WAIT_BYTES - 1)].to_owned());
             }
         } else if let Some((part, between)) = self.open.filter(|_| attempt == self.attempt) {
             let line = text.trim();
@@ -161,6 +162,33 @@ mod tests {
         let mut text = String::new();
         evidence.append(&mut text, str::to_owned);
         text
+    }
+
+    fn check_full_stalls(suffix: &str) {
+        let mut kept = Evidence::default();
+        let mut expected = String::new();
+        for id in 1..=4 {
+            let prefix = format!("WARN larp_gpu::stall: stall: {id} ");
+            let payload = format!("{prefix:x<width$}", width = 1024 - suffix.len());
+            kept.record(1, &format!("{payload}{suffix}"));
+            if id <= 3 {
+                writeln!(expected, "{payload}").unwrap();
+            }
+        }
+        let report = shown(&kept);
+        let waits = report.strip_prefix("\nFailure details (attempt #1)\n").unwrap();
+        assert!(waits.len() <= 3072);
+        assert_eq!(waits, expected);
+    }
+
+    #[test]
+    fn three_full_stalls_fit_with_their_newlines() {
+        check_full_stalls("x");
+    }
+
+    #[test]
+    fn full_stalls_drop_a_character_crossing_the_newline_cutoff() {
+        check_full_stalls("é");
     }
 
     #[test]

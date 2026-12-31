@@ -7,6 +7,15 @@
 use super::hooks;
 use crate::title::{get, put};
 
+mod photo;
+
+/// A drawn item's rows start on the D3D12 placement boundary.
+const ALIGNMENT: usize = 512;
+
+fn blocks_of_four(format: u8) -> bool {
+    matches!(format, 70..=84 | 94..=99 | 121..=124)
+}
+
 mod at {
     /// A description: width, height, depth, dimension, format (as a texture has it from [`TEXTURE_LOOKS`] on).
     pub const LOOKS: usize = 0x8;
@@ -92,8 +101,6 @@ impl Calls {
     /// # Safety
     /// `item` is one of the engine's, with its texture, and this call's.
     unsafe fn place(&self, item: usize) {
-        /// The rows of an item's own begin on this.
-        const ROWS: usize = 512;
         // SAFETY (all of it): the caller's, at the places the engine has these.
         unsafe {
             let mut format = get::<u8>(item + at::FORMAT);
@@ -103,7 +110,7 @@ impl Calls {
                 put(item + at::FORMAT, format);
             }
             // A row of blocks is four rows of pixels.
-            let four = matches!(format, 70..=84 | 94..=99 | 121..=124);
+            let four = blocks_of_four(format);
             let [width, height] = [at::WIDTH, at::HEIGHT].map(|at| (self.whole)(u32::from(get::<u16>(item + at)), u32::from(format), 0));
             let bits = (self.bits)(u32::from(format)).wrapping_mul(width);
             let pitch = (if four { bits >> 1 } else { bits >> 3 }).next_multiple_of(256).max(256);
@@ -133,12 +140,12 @@ impl Calls {
 
             let (rows, bytes) = if drawn {
                 let size = if layout == 0 { 0 } else { method::<extern "system" fn(usize) -> u64>(layout, 7)(layout) as u32 };
-                let room = size.max(bytes) as usize + ROWS;
+                let room = size.max(bytes) as usize + ALIGNMENT;
                 let own = (self.allocate)(room as u64);
                 // (Black, for whoever reads before the card has written.)
                 (own as *mut u8).write_bytes(0, room);
                 put(item + at::OWN, own);
-                (own.next_multiple_of(ROWS), size)
+                (own.next_multiple_of(ALIGNMENT), size)
             } else {
                 let memory = match get::<usize>(texture + at::MEMORY) {
                     0 => method::<extern "system" fn(usize) -> usize>(object, 11)(object),
@@ -178,7 +185,9 @@ pub(crate) unsafe fn install(base: usize) -> Result<(), String> {
     const ENTRY: &[u8] = &[0x41, 0x57, 0x41, 0x56, 0x56, 0x57, 0x55, 0x53];
     let _ = CALLS.set(Calls::of(base));
     // SAFETY: the engine's function, compared with how it begins; ours takes what it takes.
-    unsafe { larp_loader::replace(base + 0x97_99E0, ENTRY, item_placed as *const () as usize) }.map_err(|e| format!("the memory of what the processor reads: {e}"))
+    unsafe { larp_loader::replace(base + 0x97_99E0, ENTRY, item_placed as *const () as usize) }.map_err(|e| format!("the memory of what the processor reads: {e}"))?;
+    // SAFETY: the same verified image before startup.
+    unsafe { photo::install(base) }
 }
 
 #[cfg(test)]
@@ -291,6 +300,39 @@ mod tests {
         // SAFETY: as above.
         unsafe { CALLS.place(item.as_ptr() as usize) };
         assert_eq!(ROOM.get(), 256 * 16 + 512);
+        ASKED.take();
+    }
+
+    #[test]
+    fn phone_photo_reads_every_padded_row_from_the_items_own_memory() {
+        LAYOUT.set(0);
+        let (item, _texture) = item([864, 536], 28, DRAWN, 0, 0);
+        let at = item.as_ptr() as usize;
+        let mut layout = [0u32; 12];
+        layout[6] = 3456;
+        layout[8] = 536;
+        // SAFETY: a complete test item, its allocated rows and a private reader layout.
+        unsafe {
+            CALLS.place(at);
+            let rows = get::<usize>(at + at::ROWS);
+            let pitch = get::<u32>(at + at::PITCH);
+            assert_eq!((pitch, ROOM.get()), (3584, 3584 * 536 + 512));
+            for y in 0..536u32 {
+                put(rows + (y * pitch) as usize, y + 1);
+            }
+            let result = photo::init(
+                layout.as_mut_ptr() as usize, at + at::LOOKS, |_, _| 73, true,
+            );
+            assert_eq!(result, 73);
+            assert_eq!((layout[2], layout[3], layout[6], layout[7]), (3584, 1_921_024, 3584, 1_921_024));
+            for y in 0..536u32 {
+                assert_eq!(get::<u32>(rows + (y * layout[6]) as usize), y + 1);
+            }
+            let own = get::<usize>(at + at::OWN);
+            drop(Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                own as *mut [u64; 2], ROOM.get().div_ceil(16) as usize,
+            )));
+        }
         ASKED.take();
     }
 

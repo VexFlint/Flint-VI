@@ -30,20 +30,30 @@ pub(super) fn read_lines(stream: impl Read, source: &'static str, output: mpsc::
     let mut bytes = Vec::new();
     loop {
         bytes.clear();
-        const LIMIT: u64 = 16 * 1024;
-        match (&mut reader).take(LIMIT).read_until(b'\n', &mut bytes) {
+        const LIMIT: usize = 16 * 1024;
+        // Allow a full payload plus CRLF. read_until stops at the first LF.
+        match (&mut reader)
+            .take((LIMIT + 2) as u64)
+            .read_until(b'\n', &mut bytes)
+        {
             Ok(0) => break,
             Ok(_) => {
-                if bytes.len() == LIMIT as usize && bytes.last() != Some(&b'\n') {
-                    // Drain a single oversized record without parsing its suffix as evidence.
-                    if reader.skip_until(b'\n').is_err() {
+                let ended = bytes.ends_with(b"\n");
+                if ended {
+                    bytes.pop();
+                    if bytes.ends_with(b"\r") {
+                        bytes.pop();
+                    }
+                }
+                if bytes.len() > LIMIT {
+                    // The lookahead may already have consumed the newline.
+                    if !ended && reader.skip_until(b'\n').is_err() {
                         break;
                     }
+                    bytes.truncate(LIMIT);
                     bytes.extend_from_slice(TRUNCATED.as_bytes());
                 }
-                let text = String::from_utf8_lossy(&bytes)
-                    .trim_end_matches(['\n', '\r'])
-                    .to_owned();
+                let text = String::from_utf8_lossy(&bytes).into_owned();
                 if output.send(Line { source, text }).is_err() {
                     break;
                 }
@@ -78,7 +88,8 @@ impl Output {
     pub(super) fn lines(&mut self, lines: &[Line]) {
         let lines = plain_logs(lines);
         for line in lines.iter() {
-            let _ = writeln!(self.log, "[{}] {}", line.source, line.text);
+            // Players post this file as it is.
+            let _ = writeln!(self.log, "[{}] {}", line.source, crate::diagnostics::without_user(&line.text));
         }
         let events: Vec<_> = lines
             .iter()
@@ -104,6 +115,32 @@ impl Output {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn read_texts(input: &str) -> Vec<String> {
+        let (tx, rx) = mpsc::sync_channel(4);
+        read_lines(std::io::Cursor::new(input.as_bytes()), "stdout", tx);
+        rx.into_iter().map(|line| line.text).collect()
+    }
+
+    #[test]
+    fn complete_lines_at_the_byte_limit_are_preserved() {
+        for (len, ending) in [(16383, "\r\n"), (16384, "\n"), (16384, "\r\n"), (16384, "")] {
+            let payload = "x".repeat(len);
+            assert_eq!(read_texts(&format!("{payload}{ending}")), [payload]);
+        }
+    }
+
+    #[test]
+    fn oversized_lines_are_truncated_without_losing_the_next_line() {
+        let payload = "x".repeat(16384);
+        for tail in ["y\r\n", "y\n", "extra bytes\r\n"] {
+            let input = format!("{payload}{tail}next line\r\n");
+            assert_eq!(
+                read_texts(&input),
+                [format!("{payload} [truncated]"), "next line".to_owned()]
+            );
+        }
+    }
 
     fn line(text: &str) -> Line {
         Line {

@@ -1,3 +1,8 @@
+// VODKA Continued, 2026-12-27. Port twinsticks' touchpad controls via skuzadev (9cc2bd79).
+// VODKA Continued, 2026-12-27. Native performance advisor (main f71bf6b6).
+// VODKA Continued, 2026-12-27. Route the active settings menu key.
+// VODKA Continued, 2026-12-27. Reserve live shortcuts in keyboard and flight input.
+// VODKA Continued, 2026-12-27. Port the desktop controller-only switch (main 91e3fde5).
 //! The keyboard and the mouse's buttons, read once a frame.
 //!
 //! Windows says at any moment what is down, and that is what a frame gets, read for that frame. A key pressed and let go between two frames
@@ -15,13 +20,12 @@ use windows_sys::Win32::UI::WindowsAndMessaging as wm;
 
 /// The mouse's buttons, as virtual keys.
 pub(crate) const MOUSE: Keys = Keys([1 << 1 | 1 << 2 | 1 << 4 | 1 << 5 | 1 << 6, 0, 0, 0]);
-/// The keys the game may be given: of Shift, Ctrl and Alt the side, never the key without one. F7, F9 and F10 are not among them, which are the
-/// program's own (first person, the figures' panel, the settings).
+/// Of Shift, Ctrl and Alt only the side goes to the game. The three live shortcuts are removed separately, including from asynchronous polling.
 const GAME_KEYS: Keys = {
     let mut keys = MOUSE;
     let mut vk = 0x08;
     while vk < 0xFF {
-        if !matches!(vk, 0x10..=0x12 | 0x76 | 0x78 | 0x79) {
+        if !matches!(vk, 0x10..=0x12) {
             keys.insert(vk);
         }
         vk += 1;
@@ -29,9 +33,28 @@ const GAME_KEYS: Keys = {
     keys
 };
 
-/// Whether a key does something of the program's: F5 to F10. An action that is given one of them would not hear of it, or both would happen.
-pub(crate) const fn is_the_programs(vk: u8) -> bool {
-    matches!(vk, 0x74..=0x79)
+fn available(menu: u8, panel: u8, first_person: u8) -> Keys {
+    let mut keys = GAME_KEYS;
+    keys.remove(menu);
+    keys.remove(panel);
+    keys.remove(first_person);
+    keys
+}
+
+fn game_keys() -> Keys {
+    let mut keys = available(crate::mnk::menu_key(), crate::mnk::panel_key(), crate::mnk::first_person_key());
+    if crate::mnk::ALERT_KEY.reserved() {
+        keys.remove(0x7a);
+    }
+    keys
+}
+
+pub(crate) fn shortcut(vk: u8) -> bool {
+    vk != 0 && (vk == crate::mnk::menu_key() || vk == crate::mnk::panel_key() || vk == crate::mnk::first_person_key())
+}
+
+pub(crate) fn is_the_programs(vk: u8) -> bool {
+    matches!(vk, 0x74 | 0x75 | 0x77) || shortcut(vk)
 }
 
 /// Some of the virtual keys, a bit each.
@@ -194,7 +217,7 @@ impl Asked {
         let mut ask = self.known;
         ask.0[usize::from(self.turn / 64)] |= 0xFFFF << (self.turn % 64);
         self.turn = self.turn.wrapping_add(16);
-        let down = ask.and(GAME_KEYS).iter().filter(|&vk| is_down(vk)).collect();
+        let down = ask.and(game_keys()).iter().filter(|&vk| is_down(vk)).collect();
         self.known = self.known.or(down);
         down
     }
@@ -248,7 +271,8 @@ pub(crate) fn down() -> Keys {
 pub(crate) fn frame(down: Keys, keep: Keep) -> Keys {
     // SAFETY: a plain query. After `down` was read, so that no press in it is younger than this.
     let now = unsafe { GetTickCount() };
-    let held = latch().frame(down, now, keep);
+    // A live edit may have reserved a key between polling and this frame.
+    let held = latch().frame(down, now, keep).and(game_keys());
     for (word, bits) in HELD.iter().zip(held.0) {
         word.store(bits, Relaxed);
     }
@@ -295,9 +319,9 @@ fn key(vk: u8, lparam: isize) -> u8 {
 /// The window's messages about keys. The buttons' go through [`crate::mnk`], which knows the clicks that are not the game's.
 pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
     match message {
-        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN => {
+        wm::WM_KEYDOWN | wm::WM_SYSKEYDOWN if !crate::mnk::controller_only() => {
             let vk = key(wparam as u8, lparam);
-            if GAME_KEYS.has(vk) {
+            if game_keys().has(vk) {
                 asked().known.insert(vk);
                 // Only a key that was up before: one held down repeats itself.
                 if lparam & 1 << 30 == 0 && !crate::held_out() {
@@ -306,6 +330,9 @@ pub(crate) fn window_message(message: u32, wparam: usize, lparam: isize) {
             }
         }
         wm::WM_KILLFOCUS => {
+            // The window can lose focus and return between game frames.
+            crate::touchpad::block();
+            crate::mnk::ALERT_KEY.release();
             forget_all();
             UNFOCUSED.store(true, Relaxed);
         }
@@ -523,11 +550,31 @@ mod tests {
             });
             assert!(count.get() <= 16 + 5);
         }
-        assert_eq!(seen.get(), GAME_KEYS);
-        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x76, 0x78, 0x79, 0xFF] {
-            assert!(!GAME_KEYS.has(vk));
+        assert_eq!(seen.get(), game_keys());
+        for vk in [0x74, 0x75, 0x76, 0x77, 0x78, 0x79] {
+            assert_eq!(shortcut(vk), !game_keys().has(vk));
         }
-        assert_eq!(GAME_KEYS.iter().count(), 5 + 247 - 6);
+        for vk in [0, 3, 7, 0x10, 0x11, 0x12, 0x76, 0x78, 0x79, 0xFF] {
+            assert!(!game_keys().has(vk));
+        }
+        assert_eq!(game_keys().iter().count(), 5 + 247 - 6);
+    }
+
+    #[test]
+    fn shortcuts_leave_released_keys_available_to_the_game() {
+        for key in [0x70, 0x71, 0x72, 0x73] {
+            let allowed = available(key, 0x78, 0);
+            assert!(allowed.has(0x79) && !allowed.has(key));
+        }
+        for panel in [0, 0x21, 0x2c, 0x70, 0x76, 0x78, 0x91] {
+            for first in [0, 0x76] {
+                let allowed = available(0x79, panel, first);
+                for key in [0x21, 0x2c, 0x70, 0x76, 0x78, 0x91] {
+                    assert_eq!(allowed.has(key), key != panel && key != first);
+                }
+                assert!(!allowed.has(0) && !allowed.has(0x79));
+            }
+        }
     }
 
     /// Windows' messages say which button it is by what it does, [`GetAsyncKeyState`] by where it is.

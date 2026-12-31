@@ -63,14 +63,17 @@ impl Placement {
     }
 
     fn fit(self, monitors: impl Iterator<Item = WorkArea>, minimum: (f64, f64)) -> Option<Self> {
-        if self.width < minimum.0 as u32
-            || self.height < minimum.1 as u32
-            || self.width > u16::MAX.into()
-            || self.height > u16::MAX.into()
+        if self.width > u16::MAX.into() || self.height > u16::MAX.into() {
+            return None;
+        }
+        let monitor = self.monitor(monitors)?;
+        // A maximized move can clip the saved normal bounds to the work area.
+        if self.width < (minimum.0 as u32).min(monitor.size.width)
+            || self.height < (minimum.1 as u32).min(monitor.size.height)
         {
             return None;
         }
-        Some(self.clamp_to(self.monitor(monitors)?, minimum))
+        Some(self.clamp_to(monitor, minimum))
     }
 
     fn clamp_to(self, monitor: WorkArea, minimum: (f64, f64)) -> Self {
@@ -1300,6 +1303,45 @@ mod tests {
                 ..NORMAL
             }
         );
+    }
+
+    #[test]
+    fn maximized_move_restores_on_a_narrow_work_area() {
+        let source = monitor(0, 1920);
+        let dest = monitor(1920, 800);
+        let saved = NORMAL.maximized_on(Some(source), dest);
+        assert!(saved.maximized);
+        assert_eq!(saved.width, 800);
+        assert_eq!(saved.fit([source, dest].into_iter(), MIN), Some(saved));
+    }
+
+    #[test]
+    fn maximized_move_restores_on_a_short_work_area() {
+        let source = monitor(0, 1920);
+        let mut dest = monitor(1920, 1920);
+        dest.size.height = 540;
+        let saved = NORMAL.maximized_on(Some(source), dest);
+        assert!(saved.maximized);
+        assert_eq!(saved.height, 540);
+        assert_eq!(saved.fit([source, dest].into_iter(), MIN), Some(saved));
+    }
+
+    #[test]
+    fn fit_rejects_width_below_the_target_work_area_minimum() {
+        let source = monitor(0, 1920);
+        let dest = monitor(1920, 800);
+        let saved = NORMAL.maximized_on(Some(source), dest);
+        let too_narrow = Placement {
+            width: 799,
+            ..saved
+        };
+        let on_source = Placement {
+            x: NORMAL.x,
+            ..saved
+        };
+        for p in [too_narrow, on_source] {
+            assert_eq!(p.fit([source, dest].into_iter(), MIN), None);
+        }
     }
 
     #[test]

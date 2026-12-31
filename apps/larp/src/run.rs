@@ -438,6 +438,8 @@ pub fn run(
     crate::hooks::turn_limit(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
     unsafe { crate::batch_contexts::install(&hash, image.base()) };
+    // SAFETY: as above.
+    unsafe { larp_loader::install_title_guards(&hash, image.base()) };
     crate::hooks::population(&hash, image.base());
     crate::hooks::aim_vignette(&hash, image.base());
     // SAFETY: this image is mapped for the original hash, before any title thread starts.
@@ -445,7 +447,8 @@ pub fn run(
     crate::hooks::letterbox(&hash, image.base(), image.info().size_of_image as usize);
     crate::hooks::rain_height_range(&hash, image.base());
     crate::hooks::install_instance_list_guard(&hash, image.base(), image.info().size_of_image as usize);
-    crate::record_room::install(&hash, image.base());
+    // SAFETY: the hash is of this mapped image and the title has not started.
+    unsafe { crate::record_room::install(&hash, image.base()) }.map_err(anyhow::Error::msg)?;
     crate::weather::install(&hash, image.base());
     crate::rain::install(&hash, image.base(), image.info().size_of_image as usize, crate::weather::installed());
     crate::copyback::install(&hash, image.base()).map_err(anyhow::Error::msg)?;

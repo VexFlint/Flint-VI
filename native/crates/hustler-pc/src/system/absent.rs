@@ -1,6 +1,7 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
 //! What stands where the game's program asks for functions that nobody has here (docs/PC_SYSTEM.md, "What nobody has"): the console's library for
-//! requests over the network, AMD's for its upscaler on the console, and single functions of others. Whoever calls one gets an error, and the
-//! log says once which it was.
+//! requests over the network, AMD's for its upscaler on the console, and single functions of others. Optional XMem imports have their own
+//! return types and are answered separately.
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering::Relaxed};
 
@@ -17,20 +18,8 @@ const FUNCTIONS: [(&str, &str); 4] = [
     ("XboxBvhBuilder.dll", "?CopyRaytracingAccelerationStructure@"),
     ("XboxBvhBuilder.dll", "?RehydrateRaytracingAccelerationStructureBatched2X@"),
 ];
-/// The console's memory by its pages, for tools and reports.
-const PAGES: [&str; 7] = [
-    "XMemAllocatePhysicalPages",
-    "XMemFreePhysicalPages",
-    "XMemGetWorkingSetStatistics",
-    "XMemIsToolsMemAvailable",
-    "XMemMapPhysicalPages",
-    "XMemMapPhysicalPagesScatter",
-    "XMemTransferMemory",
-];
-/// (It would open files and addresses by their names, past the engine's own files, and from anywhere.)
-const MEDIA: (&str, &str) = ("MFPlat.DLL", "MFCreateSourceResolver");
 
-/// The slots of AMD's upscaler, where DLSS answers in its place.
+/// The slots of AMD's upscaler, answered by the selected PC backend.
 pub(super) fn upscaler(info: &ImageInfo) -> Vec<(u32, usize)> {
     let ours = |(slot, symbol): (u32, _)| Some((slot, crate::render::dlss::instead(&format!("{symbol}"))?));
     imports::of_library(info, LIBRARIES[1]).filter_map(|(slot, symbol)| ours((slot, symbol.to_string()))).collect()
@@ -49,11 +38,17 @@ pub(super) fn places(info: &ImageInfo) -> Result<Vec<(u32, usize)>, String> {
     for library in LIBRARIES {
         take(library, &|name| crate::render::dlss::instead(name).is_none());
     }
-    for (library, begins) in FUNCTIONS.into_iter().chain([MEDIA]) {
+    for (library, begins) in FUNCTIONS {
         take(library, &|name| name.starts_with(begins));
     }
-    take("xmem.dll", &|name| PAGES.contains(&name));
-    Ok(slots.into_iter().zip(instead(names)?).collect())
+    let mut places: Vec<_> = slots.into_iter().zip(instead(names)?).collect();
+    places.extend(super::media::places(info));
+    for (slot, symbol) in imports::of_library(info, "xmem.dll") {
+        if let Some(address) = super::xmem::optional(&symbol.to_string()) {
+            places.push((slot, address));
+        }
+    }
+    Ok(places)
 }
 
 /// How many there can be.
@@ -94,6 +89,42 @@ fn instead(names: Vec<String>) -> Result<Vec<usize>, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use larp_pe::{ImportEntry, ImportModule, ImportSymbol};
+
+    fn memory_imports(names: &[&str]) -> ImageInfo {
+        let entries = names.iter().enumerate().map(|(i, &name)| ImportEntry {
+            symbol: ImportSymbol::Name { hint: 0, name: name.into() },
+            iat_slot_rva: i as u32 * 8,
+        }).collect();
+        ImageInfo {
+            imports: vec![ImportModule { dll: "XMem.DLL".into(), entries }],
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn the_media_import_uses_the_typed_local_resolver() {
+        let mut info = memory_imports(&["MFCreateSourceResolver", "MFCreateSourceResolverOther", "MFStartup"]);
+        info.imports[0].dll = "MFPlat.DLL".into();
+        let slots = places(&info).unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].0, 0);
+        assert_eq!(slots[0].1, super::super::media::factory());
+        // SAFETY: the exact source resolver import takes an output pointer. Null must fail before any host access.
+        let create: extern "system" fn(*mut *mut super::super::media::Resolver) -> i32 = unsafe { std::mem::transmute(slots[0].1) };
+        assert_eq!(create(std::ptr::null_mut()), 0x8000_4003_u32 as i32);
+    }
+
+    #[test]
+    fn retail_memory_has_no_tools_even_when_only_that_query_is_imported() {
+        let slots = places(&memory_imports(&["XMemNothing", "XMemIsToolsMemAvailable", "XMemAlloc"])).unwrap();
+        assert_eq!(slots.len(), 1);
+        assert_eq!(slots[0].0, 8);
+        // SAFETY: XMemIsToolsMemAvailable takes no arguments and returns a BOOL.
+        let tools: extern "system" fn() -> i32 = unsafe { std::mem::transmute(slots[0].1) };
+        assert_eq!(tools(), 0);
+        assert!(places(&ImageInfo::default()).unwrap().is_empty());
+    }
 
     #[test]
     fn each_has_one_of_its_own_that_fails() {

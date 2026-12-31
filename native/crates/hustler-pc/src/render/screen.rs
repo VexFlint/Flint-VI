@@ -1,3 +1,14 @@
+// VODKA Continued, 2026-12-28. Apply skuzadev's XeLL wait and recovery handling (0e53bc94) to Native.
+// VODKA Continued, 2026-12-28. Port Neural Rendering controls by amazedturnip via skuzadev to Sinkleberg's #445.
+// VODKA Continued, 2026-12-28. Make Sinkleberg's Reflex Frame Warp (#452) switchable in Native F10.
+// VODKA Continued, 2026-12-28. Use Normal's seven F10 tabs, layout and controls in Native.
+// VODKA Continued, 2026-12-28. Adapt Sanjxz's DLSS-G extent checks (626106f7) and pause on missing inputs.
+// VODKA Continued, 2026-12-28. Report Sinkleberg's FSR and XeSS generators (#440) alongside DLSS-G in F10.
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's shared F9 panel and advice (a0c9b4d9, 0f4c4eb4).
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
+// VODKA Continued, 2026-12-26. Qualify the generation sample with the host present result.
+// VODKA Continued, 2026-12-26. Apply frame generation Off at present.
+// VODKA Continued, 2026-12-26. Skip the monitor lookup when waiting for a refresh.
 //! The screen: what the engine shows goes into the buffer its window shows next (`docs/PC_RENDER.md`, "Present").
 //!
 //! The engine presents its picture and, in most modes, a second one over it: the interface, in a size of its own, its colours multiplied by how
@@ -10,8 +21,9 @@
 //! The window is the engine's own ([`crate::system`] makes it); [`frames`] counts what it shows, and [`pictures`] of it are for whoever asks.
 use std::collections::BTreeMap;
 use std::mem::ManuallyDrop;
+use std::sync::atomic::{AtomicU32, Ordering::Relaxed};
 use std::sync::{Arc, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use windows::Win32::Foundation::{HWND, RECT};
 use windows::Win32::Graphics::Direct3D::D3D_PRIMITIVE_TOPOLOGY_TRIANGLELIST;
@@ -23,7 +35,8 @@ use windows::core::{BOOL, Interface};
 use super::slow::{self, On};
 use super::submit::lock;
 use super::textures::{Tex, Textures};
-use super::{framegen, frames, pictures, reflex, streamline};
+use super::framegen::{Generator, Owner};
+use super::{framegen, frames, framewarp, nr, fsrfg, hdr, pictures, reflex, streamline, xefg};
 use crate::d3d::err;
 use crate::panels::Pane;
 use crate::system::{self, window};
@@ -36,6 +49,21 @@ const IN_THE_AIR: usize = 8;
 const CORNER: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_corner.dxil"));
 const TEXEL: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_texel.dxil"));
 const PANE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/screen_pane.dxil"));
+
+static REDUCTION: AtomicU32 = AtomicU32::new(0.0_f32.to_bits());
+static EXPOSURE_SCALE: AtomicU32 = AtomicU32::new(1.0_f32.to_bits());
+
+/// A fraction up to one, or a percentage above one.
+pub(crate) fn set_color_filter(percent_or_part: Option<f64>) {
+    let value = percent_or_part.filter(|v| v.is_finite()).unwrap_or(0.0);
+    let reduction = if value > 1.0 { value / 100.0 } else { value };
+    REDUCTION.store((reduction.clamp(0.0, 1.0) as f32).to_bits(), Relaxed);
+}
+
+pub(crate) fn set_exposure_ev(ev: Option<f64>) {
+    let ev = ev.filter(|v| v.is_finite()).unwrap_or(0.0).clamp(-2.0, 2.0);
+    EXPOSURE_SCALE.store(2.0_f32.powf(ev as f32).to_bits(), Relaxed);
+}
 
 /// One of the pictures of a present, as the engine describes it. (Each covers the whole screen: it asks for nothing else.)
 #[repr(C)]
@@ -58,6 +86,7 @@ pub(crate) trait Shots: Send {
 }
 
 /// What the window showed.
+#[derive(Clone)]
 pub(crate) struct Shot {
     pub(crate) size: [u32; 2],
     pub(crate) format: DXGI_FORMAT,
@@ -82,8 +111,10 @@ struct State {
     sheets: Vec<Sheet>,
     pass: Pass,
     air: Air,
+    nr: nr::State,
     /// For frame generation.
     bare: Option<framegen::Bare>,
+    fsr: fsrfg::Generator,
     chain: Option<Chain>,
     /// The window is gone, and the run ends.
     lost: bool,
@@ -113,7 +144,9 @@ impl Screen {
             sheets: Vec::new(),
             pass: Pass::new(device)?,
             air: Air::new(device)?,
+            nr: nr::State::default(),
             bare: None,
+            fsr: fsrfg::Generator::default(),
             chain: None,
             lost: false,
             shown: 0,
@@ -130,6 +163,10 @@ impl Screen {
     pub(crate) unsafe fn show(&self, count: u32, first: *const Plane) {
         let mut s = lock(&self.0);
         if s.lost || count == 0 || first.is_null() {
+            drop(framegen::take());
+            s.fsr.reset();
+            framegen::missed();
+            framewarp::missed_present();
             return;
         }
         let began = Instant::now();
@@ -138,6 +175,10 @@ impl Screen {
         s.microseconds += began.elapsed().as_micros() as u64;
         slow::spent(On::Screen, began.elapsed());
         if let Err(why) = done {
+            s.fsr.reset();
+            framegen::missed();
+            s.nr.discard();
+            framewarp::missed_present();
             // (A device that is gone does not come back.)
             // SAFETY: a plain query.
             if unsafe { s.device.GetDeviceRemovedReason() }.is_err() {
@@ -183,8 +224,30 @@ fn shown_as(format: u32) -> Option<DXGI_FORMAT> {
     })
 }
 
+// A zero dimension would ask DXGI to infer a size from the window.
+// Reject it before creating or resizing the swap chain.
+fn picture_size(width: u64, height: u32) -> Option<[u32; 2]> {
+    let size = [u32::try_from(width).ok()?, height];
+    (!size.contains(&0)).then_some(size)
+}
+
+#[test]
+fn picture_size_rejects_empty_or_truncated_surfaces() {
+    assert_eq!(picture_size(5120, 1440), Some([5120, 1440]));
+    assert_eq!(picture_size(0, 1440), None);
+    assert_eq!(picture_size(3840, 0), None);
+    assert_eq!(picture_size((1 << 32) + 3840, 1080), None);
+}
+
 impl State {
     fn show(&mut self, planes: &[Plane]) -> Result<(), String> {
+        super::sharpen::trim_disabled();
+        let ((generator, owner), _pair) = reflex::nvapi::plan();
+        self.show_with(planes, generator, framegen::take(), owner)
+    }
+
+    fn show_with(&mut self, planes: &[Plane], generator: Option<Generator>, inputs: Option<framegen::Inputs>, owner: Owner) -> Result<(), String> {
+        let inputs = framegen::checked(inputs, generator);
         let frame = frames::so_far() + 1;
         // The picture is the one for a bright screen, if there is one (it comes second then); else the first.
         let under = planes.iter().position(|p| p.colours == BRIGHT).unwrap_or(0);
@@ -198,19 +261,36 @@ impl State {
             let format = shown_as(tex.format).ok_or_else(|| format!("no window shows format {}", tex.format))?;
             Ok((tex, format))
         };
-        let (picture, format) = texture(&planes[under])?;
+        let (picture, source) = texture(&planes[under])?;
+        let bright = planes[under].colours == BRIGHT;
+        let format = if bright { DXGI_FORMAT_R10G10B10A2_UNORM } else { source };
         // (More than one over the picture never comes.)
         let over = planes.iter().enumerate().find(|&(i, _)| i != under).map(|(_, p)| texture(p).map(|(t, f)| (t, f, p.colours == BRIGHT))).transpose()?;
-        let size = [picture.title.width as u32, picture.title.height];
+        let size = picture_size(picture.title.width, picture.title.height).ok_or("invalid picture size for presentation")?;
+        // A Streamline proxy owns its factory and queue for the run. Never put a
+        // second proxy on it. Native chains may change owner after the queue drains.
+        debug_assert!(owner == Owner::Plain || !streamline::ready());
         let window = match &self.chain {
             Some(chain) => chain.window,
-            None => {
-                let window = (self.window)(size).ok_or("there is no window")?;
-                self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format)?);
-                window
-            }
+            None => (self.window)(size).ok_or("there is no window")?,
         };
+        if self.chain.as_ref().is_some_and(|c| c.asked != owner) {
+            framegen::missed();
+            self.air.settle(&self.queue)?;
+            if let Some(x) = self.chain.as_mut().and_then(|c| c.intel.as_mut()) {
+                x.disable()?;
+            }
+            if let Some(amd) = self.chain.as_mut().and_then(|c| c.amd.as_mut()) {
+                amd.quiet()?;
+            }
+            self.chain = None;
+            self.fsr.reset();
+        }
+        if self.chain.is_none() {
+            self.chain = Some(Chain::new(&self.device, &self.queue, window, size, format, owner)?);
+        }
         if !window::lives(window) {
+            framegen::missed();
             self.lost = true;
             system::end("its window is gone");
             return Ok(());
@@ -218,82 +298,320 @@ impl State {
         let chain = self.chain.as_mut().ok_or("there is no window")?;
         if (chain.size, chain.format) != (size, format) {
             self.air.settle(&self.queue)?;
+            for flight in &mut self.air.all {
+                flight.warp = None;
+            }
+            framewarp::resized();
             chain.change(&self.device, size, format)?;
+            self.fsr.reset();
         }
-        let n = self.air.open(&self.device)?;
-        let flight = &mut self.air.all[n];
-        let list = flight.list.clone();
-        // SAFETY: a plain query.
-        let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
-        let (buffer, view) = &chain.targets[turn];
+        chain.white = chain.colour.update(&chain.swap, window, format)?;
         let panes = (self.over)(size);
-        let number = reflex::present();
-        let inputs = framegen::take();
-        // (Without an interface the picture is as good as one without it.)
-        let bare = if framegen::on() && inputs.is_some() && over.is_some() {
+        let number = reflex::prepare_present();
+        let dlss = match generator {
+            Some(Generator::Dlss(count)) if streamline::ready() && window::drawable(window) => count,
+            _ => 0,
+        };
+        // Shut down the previous generator before even the first of a manual pair.
+        let mut sample = dlss == 0 && framegen::present(number, 0, None, None, None, size, BUFFERS);
+        let fsr = generator == Some(Generator::Fsr) && streamline::generating() == 0;
+        // (By hand where AMD's swap chain does not have the window.)
+        let by_hand = fsr && chain.amd.is_none();
+        let wants_bare = fsr || (chain.intel.is_some() && generator.is_some()) || (dlss != 0 && over.is_some());
+        let bare = if wants_bare && inputs.is_some() {
             framegen::Bare::next(&mut self.bare, &self.device, size, format).map_err(|why| note(&mut self.whys, why)).ok()
         } else {
             None
         };
-        // SAFETY: an open list of ours; the buffer, the pictures (kept with the list) and the panels' sheets live until it has run.
-        let read = unsafe {
-            if let Some((bare, view)) = &bare {
-                framegen::Bare::begins(&list, bare);
-                let under = Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT };
-                self.pass.draw(&self.device, &list, n as u32, *view, size, format, &Laid { under, over: None, white: chain.white })?;
-                framegen::Bare::ends(&list, bare);
+        if !by_hand {
+            // In-flight lists still hold their own context, including all UAVs.
+            self.fsr = fsrfg::Generator::default();
+        } else if bare.is_none() {
+            self.fsr.reset();
+        }
+        // Both flips share a single snapshot. The generated image already has the scene adjustments.
+        let original = Laid::new(Part { texture: &picture.resource, format: source, bright: planes[under].colours == BRIGHT }, chain.white);
+        let mut enhanced = None;
+        let mut second_nr = None;
+        let mut due = None;
+        let mut shown = 1;
+        let mut warped = framewarp::Picture::default();
+        let n = loop {
+            let n = self.air.open(&self.device)?;
+            let flight = &mut self.air.all[n];
+            let list = flight.list.clone();
+            // SAFETY: a plain query, repeated after each flip.
+            let turn = unsafe { chain.swap.GetCurrentBackBufferIndex() } as usize;
+            let (buffer, view) = &chain.targets[turn];
+            let bright = planes[under].colours == BRIGHT;
+            if due.is_none() {
+                enhanced = self.nr.present(&self.device, &list, &picture.resource, size, source, bright, inputs.as_ref(), &mut flight.nr);
+            } else {
+                flight.nr = second_nr.take();
             }
-            barrier(&list, buffer, Use::Shown, Use::Target);
-            let laid = Laid {
-                under: Part { texture: &picture.resource, format, bright: planes[under].colours == BRIGHT },
-                over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
-                white: chain.white,
-            };
-            self.pass.draw(&self.device, &list, n as u32, *view, size, format, &laid)?;
-            for pane in &panes {
-                let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
-                let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
-                // (The picture is shown without it, then.)
-                if let Err(why) = laid {
-                    note(&mut self.whys, format!("a panel: {why}"));
+            let (texture, format_in) = enhanced.as_ref().map_or((&picture.resource, source), |(t, f)| (t, *f));
+            if due.is_none() {
+                if framewarp::wants_inputs() {
+                    flight.copies = inputs.as_ref().map(|i| i.copies.clone());
+                    warped = flight.warp.get_or_insert_with(Default::default).record(
+                        &self.device, &self.queue, &list, texture,
+                        if enhanced.is_some() { D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE } else { D3D12_RESOURCE_STATE_COMMON },
+                        format_in, size, over.is_some(), inputs.as_ref(),
+                        // A rejected Off request leaves the previous DLSS-G options active.
+                        generator.is_some() || streamline::generating() != 0, dlss != 0 && bare.is_some(),
+                    );
+                } else {
+                    flight.warp = None;
                 }
             }
-            let mut now = Use::Target;
-            let read = if self.shots.wants(frame) {
-                barrier(&list, buffer, now, Use::CopiedFrom);
-                now = Use::CopiedFrom;
-                Some(read_back(&self.device, &list, buffer)?)
-            } else {
-                None
+            let texture = warped.scene.as_ref().unwrap_or(texture);
+            let scene = Laid { under: Part { texture, format: format_in, bright }, over: None, ..original };
+            let mut generated = None;
+            if due.is_none() && let (Some((target, rtv)), Some(input)) = (&bare, &inputs) {
+                // Use a typed, separate picture even with no interface. The title's own
+                // texture can be typeless and rests in COMMON, outside our barriers.
+                flight.inputs = Some((input.copies.clone(), target.clone()));
+                unsafe {
+                    framegen::Bare::begins(&list, target);
+                    self.pass.draw(&self.device, &list, 2 * n as u32, *rtv, size, format, &scene)?;
+                    framegen::Bare::ends(&list, target);
+                }
+                if by_hand {
+                    generated = self.fsr.record(&self.device, &list, &chain.swap, input, target, size, format, chain.white > 0.0);
+                    // A failed dispatch can already have recorded work.
+                    flight.fsr = self.fsr.context.clone();
+                }
+            }
+            let scene_shot = generated.is_none() && self.shots.wants(frame);
+            let photo = if generated.is_none() { pictures::claim_photo() } else { None };
+            let [before_panels, after_panels] = readback_passes(photo.is_some(), scene_shot, !panes.is_empty());
+            // SAFETY: the submitter holds both engine planes through the two submissions.
+            // Each flight retains its resources, sheets and private descriptor slots.
+            let reads = unsafe {
+                if let Some(t) = &generated {
+                    framegen::turn(&list, t, D3D12_RESOURCE_STATE_UNORDERED_ACCESS, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE);
+                }
+                barrier(&list, buffer, Use::Shown, Use::Target);
+                let laid = Laid {
+                    under: match &generated {
+                        Some(texture) => Part { texture, format, bright: chain.white > 0.0 },
+                        None => Part { texture, format: format_in, bright },
+                    },
+                    over: over.as_ref().map(|(t, f, bright)| Part { texture: &t.resource, format: *f, bright: *bright }),
+                    white: chain.white,
+                    reduction: if generated.is_some() { 0.0 } else { scene.reduction },
+                    exposure_scale: if generated.is_some() { 1.0 } else { scene.exposure_scale },
+                };
+                self.pass.draw(&self.device, &list, 2 * n as u32 + 1, *view, size, format, &laid)?;
+                if let Some(t) = &generated {
+                    framegen::turn(&list, t, D3D12_RESOURCE_STATE_PIXEL_SHADER_RESOURCE, D3D12_RESOURCE_STATE_UNORDERED_ACCESS);
+                }
+                let before = if before_panels {
+                    barrier(&list, buffer, Use::Target, Use::CopiedFrom);
+                    let read = read_back(&self.device, &list, buffer).ok();
+                    barrier(&list, buffer, Use::CopiedFrom, Use::Target);
+                    read
+                } else {
+                    None
+                };
+                for pane in &panes {
+                    let sheet = Sheet::of(&mut self.sheets, &self.device, pane, self.air.fence.GetCompletedValue());
+                    let laid = sheet.and_then(|at| self.pass.lay(&self.device, &list, format, pane, at, chain.white));
+                    if let Err(why) = laid { note(&mut self.whys, format!("a panel: {why}")); }
+                }
+                let mut now = Use::Target;
+                let after = if after_panels {
+                    barrier(&list, buffer, now, Use::CopiedFrom);
+                    now = Use::CopiedFrom;
+                    match read_back(&self.device, &list, buffer) {
+                        Ok(read) => Some(read),
+                        Err(why) if scene_shot => return Err(why),
+                        Err(_) => None,
+                    }
+                } else {
+                    None
+                };
+                barrier(&list, buffer, now, Use::Shown);
+                [before, after]
             };
-            barrier(&list, buffer, now, Use::Shown);
-            read
+            if let Some(amd) = &mut chain.amd {
+                let given = match (&inputs, &bare) {
+                    (Some(i), Some((t, _))) if fsr => Some((i, t)),
+                    _ => None,
+                };
+                amd.record(&self.device, &list, given, size, format, chain.white > 0.0);
+            }
+            let reading = reads.iter().any(Option::is_some);
+            // A failed Signal or wait can leave submitted copies in progress.
+            // Their destinations stay with this list until fence completion.
+            flight.readbacks = reads;
+            if let Some(intel) = &mut chain.intel {
+                let tags = match (generator, &inputs, &bare) {
+                    (Some(Generator::Xess(n)), Some(i), Some((t, _))) => Some((i, t, n)),
+                    _ => None,
+                };
+                if let Err(why) = intel.tag(&list, tags, size) {
+                    intel.warn(why);
+                    intel.disable()?;
+                }
+            }
+            // FSR draws the real picture on a second list. Air::open can
+            // retire the first flight before that list has even been recorded.
+            if generated.is_some() && enhanced.is_some() {
+                second_nr = flight.nr.clone();
+            }
+            flight.pictures.push(picture.clone());
+            flight.pictures.extend(over.as_ref().map(|(t, ..)| t.clone()));
+            if generated.is_none() && crate::settings::raw_running()
+                && let Some(passes) = super::dlss::raw::passes()
+            {
+                passes.next_frame(&list);
+            }
+            self.air.fly(n, &self.queue)?;
+            self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
+            if generated.is_some() {
+                let first = Instant::now();
+                chain.present(number)?;
+                // Queue the real draw before sleeping. No other frame can be submitted
+                // on this thread in between, and a blocking flip consumes the wait.
+                let ms = inputs.as_ref().unwrap().said.frame_ms.clamp(1.0, 100.0);
+                due = Some(first + Duration::from_secs_f32(ms * 0.0005));
+                shown = 2;
+                continue;
+            }
+            if reading {
+                self.air.settle(&self.queue)?;
+                let [before, after] = std::mem::take(&mut self.air.all[n].readbacks);
+                let shot = |(bytes, footprint): Readback| {
+                    mapped(&bytes).map(|rows| Shot { size, format, pitch: footprint.RowPitch as usize, rows, white: chain.white })
+                };
+                let mut composed = after.map(shot);
+                if let Some(send) = photo {
+                    let result = if before_panels {
+                        before.map(shot)
+                    } else if scene_shot {
+                        composed.clone()
+                    } else {
+                        composed.take()
+                    };
+                    if let Some(Ok(picture)) = result {
+                        let _ = send.send(picture);
+                    }
+                }
+                if let Some(picture) = composed {
+                    self.shots.take(frame, picture?);
+                }
+            }
+            if let Some(deadline) = due {
+                std::thread::sleep(deadline.saturating_duration_since(Instant::now()));
+            }
+            break n;
         };
-        flight.pictures.push(picture);
-        self.covered += u64::from(over.is_some());
-        flight.pictures.extend(over.map(|(t, ..)| t));
-        self.air.fly(n, &self.queue)?;
-        self.sheets.iter_mut().filter(|s| s.until == u64::MAX).for_each(|s| s.until = self.air.n);
-        if let Some((bytes, footprint)) = read {
-            self.air.settle(&self.queue)?;
-            let shot = Shot { size, format, pitch: footprint.RowPitch as usize, rows: mapped(&bytes)?, white: chain.white };
-            self.shots.take(frame, shot);
+        // A later F10 edit cannot revoke this frame's loan to the proxy.
+        let tagged_field = warped.field.is_some();
+        if dlss != 0 {
+            sample = framegen::present(number, dlss, inputs, bare.map(|(t, _)| t), warped.field, size, BUFFERS);
         }
-        framegen::present(number, inputs, bare.map(|(bare, _)| bare), size, BUFFERS);
-        let done = chain.present();
-        streamline::presented();
-        reflex::presented(number);
+        if let Some(intel) = &mut chain.intel {
+            intel.before_present()?;
+        }
+        if let Some(amd) = &chain.amd {
+            amd.before_present();
+        }
+        super::antilag::end_of_frame();
+        let done = chain.present(number);
+        if let Some(amd) = &mut chain.amd {
+            shown = amd.after_present();
+        }
+        // A tagged field can be consumed by the proxy during Present, after
+        // the drawing list's signal. Retire that flight behind both uses.
+        let retired = if tagged_field {
+            self.air.n += 1;
+            self.air.all[n].until = self.air.n;
+            // SAFETY: the same queue, monotonically increasing Air fence.
+            unsafe { self.queue.Signal(&self.air.fence, self.air.n) }.map_err(err("warp present"))
+        } else { Ok(()) };
+        // Present was attempted. Close its markers even if the fence signal failed.
+        if let Some(intel) = &mut chain.intel {
+            match intel.after_present(done.is_ok()) {
+                Ok(each) if intel.enabled => shown = each,
+                Ok(_) => {}
+                Err(why) => {
+                    intel.warn(why);
+                    intel.disable()?;
+                }
+            }
+        }
+        if sample {
+            streamline::presented(done.is_ok());
+        }
+        super::dlss::raw::presented(done.is_ok());
+        retired?;
         done?;
+        reflex::nvapi::presented(number, generator.is_some());
+        self.covered += u64::from(over.is_some());
         self.shown += 1;
-        frames::shown();
+        // Use the same completed frame for both overlays. Read the accepted
+        // counts before another frame can change options or take ownership.
+        let dlss = sample.then(streamline::generation);
+        let intel = chain.intel.as_ref().filter(|i| i.enabled).map(|i| i.generation(shown));
+        let counts = dlss.map(|g| (g.accepted.saturating_sub(1), g.shown));
+        // A failed FSR dispatch or missing inputs break the sample window.
+        // A primed context is accepted even when it only showed the base frame.
+        let accepted = fsr && chain.amd.as_ref().map_or_else(|| self.fsr.accepted(), |amd| amd.enabled);
+        let (each, source) = displayed(counts, generator, accepted, intel.map(|g| g.accepted), shown);
+        framegen::observed(framegen::Output::completed(source, dlss, accepted, intel, each));
+        frames::shown(each, source);
         Ok(())
     }
 }
 
+/// A failed Off leaves DLSS in control of this present, even if the
+/// requested generator has already changed. Never estimate the frame count.
+fn displayed(dlss: Option<(u32, u32)>, wanted: Option<Generator>, fsr: bool, intel: Option<u32>, shown: u32) -> (u32, Option<Generator>) {
+    if let Some((applied, count)) = dlss && applied != 0 {
+        return (count.max(1), Some(Generator::Dlss(applied)));
+    }
+    let source = match wanted {
+        Some(Generator::Fsr) if fsr => wanted,
+        Some(Generator::Xess(_)) => intel.filter(|&rate| rate > 1).map(|rate| Generator::Xess(rate - 1)),
+        _ => None,
+    };
+    // The real picture counts for frame pacing. Preserve a missing driver
+    // report as zero in the F10 snapshot taken before this adjustment.
+    (shown.max(1), source)
+}
+
+#[test]
+fn the_generator_that_actually_presented_wins_when_off_is_refused() {
+    use Generator::*;
+    assert_eq!(displayed(Some((3, 4)), Some(Fsr), false, None, 1), (4, Some(Dlss(3))));
+    assert_eq!(displayed(Some((3, 0)), None, false, None, 1), (1, Some(Dlss(3))));
+    assert_eq!(displayed(Some((0, 0)), Some(Fsr), true, None, 2), (2, Some(Fsr)));
+    assert_eq!(displayed(None, Some(Fsr), false, None, 1), (1, None));
+    assert_eq!(displayed(None, Some(Fsr), true, None, 1), (1, Some(Fsr)));
+    assert_eq!(displayed(None, Some(Xess(3)), false, Some(4), 0), (1, Some(Xess(3))));
+    assert_eq!(displayed(None, Some(Xess(3)), false, Some(4), 3), (3, Some(Xess(3))));
+    assert_eq!(displayed(None, Some(Xess(3)), false, Some(2), 1), (1, Some(Xess(1))));
+    assert_eq!(displayed(None, Some(Xess(3)), false, Some(0), 1), (1, None));
+    assert_eq!(displayed(None, Some(Xess(3)), false, None, 1), (1, None));
+    assert_eq!(displayed(Some((0, 0)), None, false, None, 1), (1, None));
+}
+
 impl Drop for State {
     fn drop(&mut self) {
-        // (Nothing goes while the card has it. Of a device that is gone nobody has anything.)
-        let _ = self.air.settle(&self.queue);
+        if self.air.settle(&self.queue).is_err() {
+            // A failed signal or wait does not prove completion. On a live
+            // device retain any outstanding lists and their NGX leases until
+            // process exit. A removed device reports u64::MAX.
+            // SAFETY: the fence belongs to this Air.
+            let done = unsafe { self.air.fence.GetCompletedValue() };
+            for flight in self.air.all.drain(..) {
+                if flight.until > done {
+                    std::mem::forget(flight);
+                }
+            }
+        }
     }
 }
 
@@ -340,11 +658,29 @@ unsafe fn barrier(list: &ID3D12GraphicsCommandList7, buffer: &ID3D12Resource, fr
     unsafe { list.Barrier(&group) };
 }
 
+// Title photos exclude Native panels. Scene captures include them. Without
+// panels a single readback serves both callers.
+fn readback_passes(photo: bool, scene: bool, panels: bool) -> [bool; 2] {
+    [photo && panels, scene || (photo && !panels)]
+}
+
+#[test]
+fn photo_and_scene_share_only_when_no_panels_intervene() {
+    for panels in [false, true] {
+        assert_eq!(readback_passes(false, false, panels), [false, false]);
+        assert_eq!(readback_passes(false, true, panels), [false, true]);
+        assert_eq!(readback_passes(true, false, panels), [panels, !panels]);
+        assert_eq!(readback_passes(true, true, panels), [panels, true]);
+    }
+}
+
+type Readback = (ID3D12Resource, D3D12_SUBRESOURCE_FOOTPRINT);
+
 /// Records a copy of `buffer`, which is to be copied from, into memory of the processor's.
 ///
 /// # Safety
 /// As [`barrier`].
-unsafe fn read_back(
+pub(super) unsafe fn read_back(
     device: &ID3D12Device,
     list: &ID3D12GraphicsCommandList7,
     buffer: &ID3D12Resource,
@@ -382,7 +718,7 @@ unsafe fn read_back(
 }
 
 /// What is in memory of the processor's that the card wrote.
-fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
+pub(super) fn mapped(from: &ID3D12Resource) -> Result<Vec<u8>, String> {
     let mut p = std::ptr::null_mut();
     // SAFETY: the card is through with it (the caller waited); read within its size.
     unsafe {
@@ -481,6 +817,12 @@ struct Flight {
     open: bool,
     until: u64,
     pictures: Vec<Arc<Tex>>,
+    readbacks: [Option<Readback>; 2],
+    inputs: Option<(Arc<framegen::Copies>, ID3D12Resource)>,
+    fsr: Option<fsrfg::Held>,
+    nr: Option<nr::Held>,
+    warp: Option<framewarp::Slot>,
+    copies: Option<Arc<framegen::Copies>>,
 }
 
 /// The present's lists.
@@ -488,6 +830,23 @@ struct Air {
     fence: ID3D12Fence,
     n: u64,
     all: Vec<Flight>,
+}
+
+// A successful wait can also mean that the device was removed. Never
+// recycle a slot or read its timestamps without a completed fence value.
+fn wait_for_present(n: u64, mut completed: impl FnMut() -> u64, wait: impl FnOnce() -> Result<(), String>) -> Result<(), String> {
+    let mut done = completed();
+    if done < n {
+        wait()?;
+        done = completed();
+    }
+    if done == u64::MAX {
+        return Err("device lost at present".into());
+    }
+    if done < n {
+        return Err("presentation fence did not complete".into());
+    }
+    Ok(())
 }
 
 impl Air {
@@ -501,11 +860,13 @@ impl Air {
     fn wait(&self, n: u64) -> Result<(), String> {
         // SAFETY: a fence of ours. (Without an event the call itself waits.)
         unsafe {
-            if self.fence.GetCompletedValue() < n {
+            wait_for_present(n, || self.fence.GetCompletedValue(), || {
+                let since = Instant::now();
                 self.fence.SetEventOnCompletion(n, Default::default()).map_err(err("a present"))?;
-            }
+                reflex::nvapi::waited(since.elapsed().as_micros() as u64);
+                Ok(())
+            })
         }
-        Ok(())
     }
 
     /// Until the card is through with all, the last present as well: it comes after its list, and has the window's buffer until it is done.
@@ -520,6 +881,14 @@ impl Air {
     fn open(&mut self, device: &ID3D12Device) -> Result<usize, String> {
         // SAFETY: a plain query.
         let done = unsafe { self.fence.GetCompletedValue() };
+        if done == u64::MAX {
+            return Err("device lost at present".into());
+        }
+        for flight in &mut self.all {
+            if flight.until <= done {
+                flight.nr = None;
+            }
+        }
         let oldest = (0..self.all.len()).min_by_key(|&i| self.all[i].until);
         let i = match oldest {
             Some(i) if self.all[i].until <= done || self.all.len() >= IN_THE_AIR => i,
@@ -533,18 +902,30 @@ impl Air {
                     list.Close().map_err(err("the present's list"))?;
                     (allocator, list.cast::<ID3D12GraphicsCommandList7>().map_err(err("a list that knows barriers"))?)
                 };
-                self.all.push(Flight { allocator, list, open: false, until: 0, pictures: Vec::new() });
+                self.all.push(Flight { warp: None, copies: None, nr: None, allocator, list, open: false, until: 0, pictures: Vec::new(),
+                    readbacks: [None, None], inputs: None, fsr: None });
                 self.all.len() - 1
             }
         };
         self.wait(self.all[i].until)?;
         let f = &mut self.all[i];
+        f.copies = None;
         f.pictures.clear();
+        f.readbacks = [None, None];
+        f.inputs = None;
+        f.fsr = None;
+        f.nr = None;
         // SAFETY: the card is through with both.
         unsafe {
             // (A present that failed left it open, and one that is open does not begin anew. What is in it goes nowhere.)
             if std::mem::take(&mut f.open) {
                 let _ = f.list.Close();
+                // Feature creation on an abandoned list was never executed.
+                f.warp = None;
+            } else if let Some(warp) = &mut f.warp {
+                // VODKA Continued, 2026-12-28. Only this slot's completed
+                // presentation may supply the GPU time for F9.
+                warp.completed();
             }
             f.allocator.Reset().map_err(err("the present's list again"))?;
             f.list.Reset(&f.allocator, None).map_err(err("the present's list again"))?;
@@ -556,7 +937,6 @@ impl Air {
     /// The list at `i` goes to the card.
     fn fly(&mut self, i: usize, queue: &ID3D12CommandQueue) -> Result<(), String> {
         let f = &mut self.all[i];
-        f.open = false;
         // SAFETY: a list of ours, closed here; what it uses is kept with it.
         unsafe {
             f.list.Close().map_err(err("the present's list closes"))?;
@@ -565,6 +945,7 @@ impl Air {
             self.n += 1;
             f.until = self.n;
             queue.ExecuteCommandLists(&[Some(list)]);
+            f.open = false;
             queue.Signal(&self.fence, self.n).map_err(err("a present"))
         }
     }
@@ -575,7 +956,6 @@ impl Air {
 // ---------------------------------------------------------------------------
 
 struct Chain {
-    swap: IDXGISwapChain3,
     window: usize,
     size: [u32; 2],
     format: DXGI_FORMAT,
@@ -585,10 +965,31 @@ struct Chain {
     targets: Vec<(ID3D12Resource, D3D12_CPU_DESCRIPTOR_HANDLE)>,
     /// As [`Laid::white`].
     white: f32,
+    asked: Owner,
+    // Drop order: back buffers, proxy, then what made it (AMD; XeFG, XeLL).
+    swap: IDXGISwapChain3,
+    amd: Option<fsrfg::swap::Running>,
+    intel: Option<xefg::Running>,
+    colour: hdr::Colour,
+}
+
+impl Drop for Chain {
+    fn drop(&mut self) {
+        if let Some(mut amd) = self.amd.take() {
+            match amd.quiet() {
+                Ok(()) => self.amd = Some(amd),
+                // Its threads may still use all of it, and nobody is left to ask again: it stays for the rest of the run.
+                Err(why) => {
+                    tracing::warn!(why, "AMD's swap chain is left alone, not destroyed");
+                    std::mem::forget((self.swap.clone(), amd));
+                }
+            }
+        }
+    }
 }
 
 impl Chain {
-    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT) -> Result<Chain, String> {
+    fn new(device: &ID3D12Device, queue: &ID3D12CommandQueue, window: usize, size: [u32; 2], format: DXGI_FORMAT, owner: Owner) -> Result<Chain, String> {
         let hwnd = HWND(window as *mut _);
         // SAFETY: plain creations for a window of this process.
         let mut chain = unsafe {
@@ -609,15 +1010,40 @@ impl Chain {
                 Flags: flags(tears).0 as u32,
                 ..Default::default()
             };
-            // (Frame generation shows the frames: the buffers are its proxy then.)
-            let through = factory.cast::<IDXGIFactory2>().ok().and_then(|f| streamline::swap_chain_factory(&f)).and_then(|(proxy, on)| {
-                let made = proxy.CreateSwapChainForHwnd(&on, hwnd, &desc, None, None);
-                streamline::swap_chain_made(made.is_ok(), made.as_ref().err());
-                made.ok()
-            });
+            let (mut amd, mut intel) = (None, None);
+            let through = if owner == Owner::Amd {
+                match fsrfg::swap::swap_chain(&factory, queue, hwnd, &desc) {
+                    Ok((proxy, running)) => {
+                        amd = Some(running);
+                        Some(proxy)
+                    }
+                    Err(why) => {
+                        tracing::warn!(why, "FSR frame generation: plain DXGI instead of AMD's swap chain");
+                        None
+                    }
+                }
+            } else if owner == Owner::Intel {
+                match xefg::swap_chain(&factory, device, queue, hwnd, &desc) {
+                    Ok((proxy, running)) => {
+                        intel = Some(running);
+                        Some(proxy)
+                    }
+                    Err(why) => {
+                        xefg::declined();
+                        tracing::warn!(why, "XeSS declined the swap chain, using plain DXGI");
+                        None
+                    }
+                }
+            } else {
+                streamline::swap_chain_factory(&factory).and_then(|(proxy, on)| {
+                    let made = proxy.CreateSwapChainForHwnd(&on, hwnd, &desc, None, None).and_then(|c| c.cast());
+                    streamline::swap_chain_made(made.is_ok(), made.as_ref().err());
+                    made.ok()
+                })
+            };
             let swap = match through {
                 Some(swap) => swap,
-                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).map_err(err("a window's buffers"))?,
+                None => factory.CreateSwapChainForHwnd(queue, hwnd, &desc, None, None).and_then(|c| c.cast()).map_err(err("a window's buffers"))?,
             };
             // (Alt+Enter is the window's own affair: what DXGI makes of it shows nothing of a chain like this.)
             if let Err(e) = factory.MakeWindowAssociation(hwnd, DXGI_MWA_NO_ALT_ENTER) {
@@ -625,8 +1051,7 @@ impl Chain {
             }
             let desc = D3D12_DESCRIPTOR_HEAP_DESC { Type: D3D12_DESCRIPTOR_HEAP_TYPE_RTV, NumDescriptors: BUFFERS, ..Default::default() };
             let views = device.CreateDescriptorHeap(&desc).map_err(err("views of a window's buffers"))?;
-            let swap = swap.cast::<IDXGISwapChain3>().map_err(err("a window's buffers"))?;
-            Chain { swap, window, size, format, tears, views, targets: Vec::new(), white: 0.0 }
+            Chain { swap, amd, intel, asked: owner, window, size, format, tears, views, targets: Vec::new(), white: 0.0, colour: hdr::Colour::default() }
         };
         chain.take(device)?;
         window::shows(window, size);
@@ -659,12 +1084,16 @@ impl Chain {
 
     /// The engine's picture has another size or format. (The card is through with every present.)
     fn change(&mut self, device: &ID3D12Device, size: [u32; 2], format: DXGI_FORMAT) -> Result<(), String> {
+        if let Some(intel) = &mut self.intel { intel.disable()?; }
+        framegen::missed();
+        if let Some(amd) = &mut self.amd { amd.quiet()?; }
         streamline::resizing();
         self.targets.clear();
         // (It has no size before it has all its buffers: if one cannot be had, the next present asks again.)
         self.size = [0; 2];
         // SAFETY: nobody has a buffer any more.
         unsafe { self.swap.ResizeBuffers(BUFFERS, size[0], size[1], format, flags(self.tears)) }.map_err(err("a window's buffers in another size"))?;
+        self.colour = hdr::Colour::default();
         self.format = format;
         self.take(device)?;
         self.size = size;
@@ -679,10 +1108,10 @@ impl Chain {
         self.tears && !window::larger_than_screen(self.size)
     }
 
-    fn present(&self) -> Result<(), String> {
-        let (interval, how) = presented(super::frames::refreshes(), self.past_refresh());
+    fn present(&self, number: u64) -> Result<(), String> {
+        let (interval, how) = presented(super::frames::refreshes(), || self.past_refresh());
         // SAFETY: the window's own buffers, which nothing draws into now but what was sent.
-        unsafe { self.swap.Present(interval, how) }.ok().map_err(err("a present"))
+        reflex::present_call(number, || unsafe { self.swap.Present(interval, how) }).ok().map_err(err("a present"))
     }
 }
 
@@ -690,10 +1119,10 @@ fn on(name: &str) -> bool {
     std::env::var(name).is_ok_and(|v| matches!(v.trim().to_ascii_lowercase().as_str(), "1" | "on" | "true"))
 }
 
-/// How a picture that waits for so many refreshes is presented; `past`: one that waits for none may go past the refresh. (Windows refuses a present
-/// that does both.)
-fn presented(refreshes: u32, past: bool) -> (u32, DXGI_PRESENT) {
-    (refreshes, if refreshes == 0 && past { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
+/// Windows refuses a present that both waits and allows tearing. Only query the current
+/// monitor when the interval permits tearing, so moving the window still takes effect immediately.
+fn presented(refreshes: u32, past: impl FnOnce() -> bool) -> (u32, DXGI_PRESENT) {
+    (refreshes, if refreshes == 0 && past() { DXGI_PRESENT_ALLOW_TEARING } else { DXGI_PRESENT(0) })
 }
 
 fn flags(tears: bool) -> DXGI_SWAP_CHAIN_FLAG {
@@ -719,11 +1148,25 @@ struct Laid<'a> {
     over: Option<Part<'a>>,
     /// On a screen in HDR: how bright white is that nobody made for it (nits). 0: the screen is none.
     white: f32,
+    reduction: f32,
+    exposure_scale: f32,
+}
+
+impl<'a> Laid<'a> {
+    fn new(under: Part<'a>, white: f32) -> Self {
+        Self {
+            under,
+            over: None,
+            white,
+            reduction: f32::from_bits(REDUCTION.load(Relaxed)),
+            exposure_scale: f32::from_bits(EXPOSURE_SCALE.load(Relaxed)),
+        }
+    }
 }
 
 struct Pass {
     signature: ID3D12RootSignature,
-    /// Two views for each list.
+    /// Separate view pairs for the HUD-less and composited draws on each list.
     views: ID3D12DescriptorHeap,
     /// The pipelines for each format of a window: for the pictures, for a panel (true).
     made: Vec<((DXGI_FORMAT, bool), ID3D12PipelineState)>,
@@ -734,7 +1177,7 @@ impl Pass {
         let parameters = [
             D3D12_ROOT_PARAMETER1 {
                 ParameterType: D3D12_ROOT_PARAMETER_TYPE_32BIT_CONSTANTS,
-                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 6, ..Default::default() } },
+                Anonymous: D3D12_ROOT_PARAMETER1_0 { Constants: D3D12_ROOT_CONSTANTS { Num32BitValues: 8, ..Default::default() } },
                 ShaderVisibility: D3D12_SHADER_VISIBILITY_PIXEL,
             },
             // A panel's texels.
@@ -773,7 +1216,7 @@ impl Pass {
             let bytes = std::slice::from_raw_parts(blob.GetBufferPointer().cast::<u8>(), blob.GetBufferSize());
             let heap = D3D12_DESCRIPTOR_HEAP_DESC {
                 Type: D3D12_DESCRIPTOR_HEAP_TYPE_CBV_SRV_UAV,
-                NumDescriptors: 2 * IN_THE_AIR as u32,
+                NumDescriptors: 4 * IN_THE_AIR as u32,
                 Flags: D3D12_DESCRIPTOR_HEAP_FLAG_SHADER_VISIBLE,
                 ..Default::default()
             };
@@ -865,8 +1308,11 @@ impl Pass {
         const COVERED: u32 = 1;
         const UNDER_IS_PLAIN: u32 = 2;
         const OVER_IS_PLAIN: u32 = 4;
+        const UNDER_IS_PQ: u32 = 8;
+        const OVER_IS_PQ: u32 = 16;
+        const UNDER_IS_LINEAR: u32 = 32;
         let pipeline = self.pipeline(device, format, false)?;
-        let slot = 2 * (n % IN_THE_AIR as u32);
+        let slot = 2 * n;
         // SAFETY: the caller's; the slots are this list's alone.
         unsafe {
             let first = self.views.GetCPUDescriptorHandleForHeapStart().ptr;
@@ -886,11 +1332,29 @@ impl Pass {
             let mut what = 0;
             if bright && !laid.under.bright {
                 what |= UNDER_IS_PLAIN;
+            } else if !bright && laid.under.bright {
+                what |= UNDER_IS_PQ;
+            } else if !bright && !laid.under.bright && laid.under.format == DXGI_FORMAT_R16G16B16A16_FLOAT {
+                what |= UNDER_IS_LINEAR;
             }
             if let Some(over) = &laid.over {
-                what |= COVERED | if bright && !over.bright { OVER_IS_PLAIN } else { 0 };
+                what |= COVERED;
+                if bright && !over.bright {
+                    what |= OVER_IS_PLAIN;
+                } else if !bright && over.bright {
+                    what |= OVER_IS_PQ;
+                }
             }
-            let constants = [slot, slot + 1, what, laid.white.to_bits(), (size[0] as f32).to_bits(), (size[1] as f32).to_bits()];
+            let constants = [
+                slot,
+                slot + 1,
+                what,
+                laid.white.to_bits(),
+                (size[0] as f32).to_bits(),
+                (size[1] as f32).to_bits(),
+                laid.reduction.to_bits(),
+                laid.exposure_scale.to_bits(),
+            ];
             list.SetDescriptorHeaps(&[Some(self.views.clone())]);
             list.SetGraphicsRootSignature(&self.signature);
             list.SetPipelineState(&pipeline);
@@ -959,4 +1423,4 @@ fn dimmed(c: [f64; 3], white: f64) -> [f64; 3] {
 
 #[cfg(test)]
 #[path = "screen_tests.rs"]
-mod tests;
+pub(super) mod tests;

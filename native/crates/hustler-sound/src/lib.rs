@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-28. Reuse S3RAPH-1M's shared-mode stereo bridge (086ac7e1).
+// VODKA Continued, 2026-12-28. Adapt skuzadev's Steadier sound controls (d0a59948, 5935fb30).
 //! The game's sound on a PC.
 //!
 //! The engine mixes on the processor and plays through Windows by itself; that stays as it is. Three things it had left to sound hardware of the
@@ -30,43 +32,88 @@ mod opus;
 mod program;
 mod record;
 mod reverb;
+#[path = "../../../../crates/larp-hle/src/modules/spatial.rs"]
+mod spatial;
+#[path = "../../../../crates/larp-hle/src/modules/spatial_core.rs"]
+mod spatial_core;
+#[path = "../../../../crates/larp-hle/src/modules/apu/workers/timing.rs"]
+mod timing;
 mod xma;
 
+pub use crew::ProAudio;
 pub use imports::imports;
+pub use timing::{timed_sleep, timing_enabled};
 
 /// What the library needs from the program around it.
 #[derive(Default)]
 pub struct Host {
     /// Where recordings of the first voices go, for listening to what the decoder gives; `None` for none.
     pub record: Option<PathBuf>,
+    /// Optional setup on each shared decoder worker before it starts receiving jobs.
+    pub decoder_thread: Option<fn()>,
 }
 
 impl Host {
     /// As the environment says: `LARP_PC_SOUND_RECORD=<folder>`.
     pub fn from_env() -> Host {
-        Host { record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from) }
+        Host { record: std::env::var_os("LARP_PC_SOUND_RECORD").filter(|folder| !folder.is_empty()).map(PathBuf::from), ..Host::default() }
+    }
+}
+
+#[derive(Default)]
+struct Tuning {
+    lead_ms: Option<u32>,
+    mmcss: bool,
+    decoder_priority_off: bool,
+}
+
+impl Tuning {
+    // Match Normal's duration and switch words. With no duration override
+    // Native keeps its original four-frame queue.
+    fn parse(buffer: Option<&str>, mmcss: Option<&str>, priority: Option<&str>) -> Self {
+        let lead_ms = buffer.map(|value| match value.trim() {
+            "off" => 0,
+            "on" | "1" => 60,
+            ms => ms.parse::<u32>().unwrap_or(60).min(500),
+        });
+        let mmcss = mmcss.is_some_and(|value| {
+            ["1", "on", "true", "yes"].iter().any(|word| value.trim().eq_ignore_ascii_case(word))
+        });
+        // Normal's XMA opt-out applies to both priority and Pro Audio on decoder workers.
+        let decoder_priority_off = matches!(priority.map(str::trim), Some("0" | "off"));
+        Self { lead_ms, mmcss, decoder_priority_off }
     }
 }
 
 /// Everything there is one of.
 struct Sound {
     crew: crew::Crew,
+    mmcss: bool,
+    decoder_priority_off: bool,
     voices: xma::Voices,
     streams: opus::Streams,
     rooms: reverb::Rooms,
     counts: counts::Counts,
     record: Option<record::Recorder>,
+    decoder_thread: Option<fn()>,
 }
 
 impl Sound {
     fn new(record: Option<PathBuf>) -> Sound {
+        Self::with_tuning(record, Tuning::default())
+    }
+
+    fn with_tuning(record: Option<PathBuf>, tuning: Tuning) -> Sound {
         Sound {
             crew: crew::Crew::new(),
-            voices: xma::Voices::new(),
+            mmcss: tuning.mmcss,
+            decoder_priority_off: tuning.decoder_priority_off,
+            voices: xma::Voices::new(tuning.lead_ms),
             streams: opus::Streams::new(),
             rooms: reverb::Rooms::new(),
             counts: counts::Counts::default(),
             record: record.map(record::Recorder::new),
+            decoder_thread: None,
         }
     }
 }
@@ -89,7 +136,15 @@ pub unsafe fn install(base: usize, host: Host) -> Result<(), String> {
     if let Some(folder) = &host.record {
         tracing::info!("sound: the first voices are recorded in {}", folder.display());
     }
-    SOUND.set(Sound::new(host.record)).map_err(|_| "the sound is installed already")?;
+    let tuning = Tuning::parse(
+        std::env::var("LARP_AUDIO_BUFFER_MS").ok().as_deref(),
+        std::env::var("LARP_AUDIO_MMCSS").ok().as_deref(),
+        std::env::var("LARP_AUDIO_PRIORITY").ok().as_deref(),
+    );
+    tracing::info!(lead_ms = ?tuning.lead_ms, mmcss_requested = tuning.mmcss, decoder_priority_off = tuning.decoder_priority_off, "sound: decoder settings");
+    let mut sound = Sound::with_tuning(host.record, tuning);
+    sound.decoder_thread = host.decoder_thread;
+    SOUND.set(sound).map_err(|_| "the sound is installed already")?;
     // SAFETY: by contract.
     let count = unsafe { program::install(base) }?;
     tracing::info!("sound: {count} places of the game's program are ours");
@@ -119,6 +174,34 @@ mod tests {
     use std::time::{Duration, Instant};
 
     use super::*;
+
+    #[test]
+    fn decoder_settings_are_optional_and_bounded() {
+        for (value, expected) in [
+            (None, None), (Some("off"), Some(0)), (Some("0"), Some(0)),
+            (Some("1"), Some(60)), (Some("on"), Some(60)), (Some(" 150 "), Some(150)),
+            (Some("501"), Some(500)), (Some("4294967295"), Some(500)), (Some("-8"), Some(60)),
+        ] {
+            let settings = Tuning::parse(value, None, None);
+            assert_eq!(settings.lead_ms, expected);
+            assert!(!settings.mmcss);
+        }
+        for enabled in ["1", "ON ", "true", " Yes"] {
+            assert!(Tuning::parse(None, Some(enabled), None).mmcss);
+        }
+        for disabled in ["", "0", "off", "no", "false", "2", "maybe"] {
+            assert!(!Tuning::parse(None, Some(disabled), None).mmcss);
+        }
+        for (priority, off) in [
+            (None, false), (Some("1"), false), (Some("other"), false),
+            (Some(" 0 "), true), (Some(" off "), true),
+        ] {
+            let settings = Tuning::parse(Some("150"), Some("on"), priority);
+            assert_eq!(settings.decoder_priority_off, off);
+            assert!(settings.mmcss, "game threads keep their own Pro Audio choice");
+            assert_eq!(settings.lead_ms, Some(150));
+        }
+    }
 
     #[test]
     fn a_folder_for_recordings_is_there_only_if_it_is_named() {

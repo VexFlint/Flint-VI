@@ -1,8 +1,9 @@
+// VODKA Continued, 2026-12-29. Keep incomplete groups at the original density (skuza-oss, 225e47f8).
 //! How many people and cars there are: five functions of the engine's say how full its streets are to be, and each answers with its number times the
 //! player's now.
 use std::sync::atomic::{AtomicU32, AtomicUsize, Ordering::Release};
 
-use larp_game::hooks::Hooks;
+use larp_game::hooks::{Function, Hooks, Population};
 
 /// So much more than the engine would have at the most.
 const MOST: f32 = 1.5;
@@ -13,20 +14,20 @@ static PEOPLE: AtomicU32 = AtomicU32::new(AS_IT_IS);
 static ROOM: AtomicU32 = AtomicU32::new(AS_IT_IS);
 static CARS: AtomicU32 = AtomicU32::new(AS_IT_IS);
 
-fn share(asked: Option<f32>) -> f32 {
-    asked.filter(|s| s.is_finite()).map_or(1.0, |s| s.clamp(0.0, MOST))
+fn share(asked: Option<f32>, available: bool) -> f32 {
+    asked.filter(|s| available && s.is_finite()).map_or(1.0, |s| s.clamp(0.0, MOST))
 }
 
 /// People, as a share of what the engine would have.
 pub fn set_people(asked: Option<f32>) {
-    let share = share(asked);
+    let share = share(asked, super::gameplay().crowd);
     PEOPLE.store(share.to_bits(), Release);
     ROOM.store(share.min(1.0).to_bits(), Release);
 }
 
 /// Cars, on the road and parked.
 pub fn set_cars(asked: Option<f32>) {
-    CARS.store(share(asked).to_bits(), Release);
+    CARS.store(share(asked, super::gameplay().traffic).to_bits(), Release);
 }
 
 /// `$ours`: the engine's function (what it is given goes through untouched), and its number times `$by`.
@@ -59,25 +60,72 @@ times! {
 
 /// # Safety
 /// See [`super::install`].
-pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(), String> {
-    const WHAT: &str = "how full the streets are";
-    let p = super::known(hooks.population.as_ref(), WHAT)?;
+pub(super) unsafe fn install(base: usize, hooks: &'static Hooks) -> Result<(bool, bool), String> {
+    groups(hooks.population.as_ref(), |f, ours, engines| {
+        // SAFETY: by contract.
+        unsafe { super::optional_before(base, f, ours, engines, "how full the streets are") }
+    })
+}
+
+fn groups(
+    population: Option<&Population>,
+    mut place: impl FnMut(&Function, usize, &AtomicUsize) -> Result<bool, String>,
+) -> Result<(bool, bool), String> {
+    let Some(p) = population else { return Ok((false, false)) };
+    let mut crowd = true;
     for (f, ours, engines) in [
         (&p.ped_desired_scale, people_at_once as *const () as usize, &PEOPLE_AT_ONCE),
         (&p.ped_density, people as *const () as usize, &PEOPLE_THERE),
         (&p.ped_scenario_density, people_busy as *const () as usize, &PEOPLE_BUSY),
+    ] {
+        crowd &= place(f, ours, engines)?;
+    }
+    let mut traffic = true;
+    for (f, ours, engines) in [
         (&p.vehicle_density, cars as *const () as usize, &CARS_THERE),
         (&p.vehicle_parked_density, cars_parked as *const () as usize, &CARS_PARKED),
     ] {
-        // SAFETY: by contract.
-        unsafe { super::before(base, f, ours, engines, WHAT) }?;
+        traffic &= place(f, ours, engines)?;
     }
-    Ok(())
+    Ok((crowd, traffic))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn incomplete_groups_stay_at_stock_independently_for_every_combination() {
+        assert_eq!(groups(None, |_, _, _| panic!("no table")), Ok((false, false)));
+        let p = super::super::places().unwrap().population.as_ref().unwrap();
+        let order = [
+            p.ped_desired_scale.rva, p.ped_density.rva, p.ped_scenario_density.rva,
+            p.vehicle_density.rva, p.vehicle_parked_density.rva,
+        ];
+        for mask in 0..32 {
+            let mut calls = 0;
+            let (crowd, traffic) = groups(Some(p), |f, _, _| {
+                assert_eq!(f.rva, order[calls]);
+                let active = mask & (1 << calls) != 0;
+                calls += 1;
+                Ok(active)
+            }).unwrap();
+            assert_eq!(calls, 5);
+            assert_eq!(crowd, mask & 7 == 7);
+            assert_eq!(traffic, mask & 24 == 24);
+            for value in [0.0, 0.75, 1.5] {
+                assert_eq!(share(Some(value), crowd), if crowd { value } else { 1.0 });
+                assert_eq!(share(Some(value), traffic), if traffic { value } else { 1.0 });
+            }
+        }
+        let mut calls = 0;
+        let failed = groups(Some(p), |_, _, _| {
+            calls += 1;
+            if calls == 2 { Err("invalid image".into()) } else { Ok(false) }
+        });
+        assert!(failed.is_err());
+        assert_eq!(calls, 2);
+    }
 
     #[test]
     fn the_engines_numbers_are_multiplied() {

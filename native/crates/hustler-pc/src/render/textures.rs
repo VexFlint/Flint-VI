@@ -19,6 +19,12 @@ use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
 use windows::core::{HSTRING, Interface};
 
+#[path = "stale.rs"]
+mod stale;
+#[path = "strayed.rs"]
+mod strayed;
+
+use super::card;
 use super::decode::{self, Part, family, members, pc_format, typeless};
 use super::fast::Map;
 use super::resources::{self, What};
@@ -149,9 +155,13 @@ pub(crate) struct Tex {
     pub(crate) twins: [Option<ID3D12Resource>; 2],
     /// Memory of the card behind all of that.
     pub(crate) bytes: u64,
+    // VODKA Continued, 2026-12-28. A retired texture still occupies memory
+    // while a presentation or command list owns its last reference.
+    _local: super::card::local::Allocation,
     pub(crate) in_place: Option<InPlace>,
     /// How the title lays it out in its memory (`D3D12_TEXTURE_LAYOUT`, its own numbers and all).
     pub(crate) laid: u32,
+    idle: stale::Activity,
 }
 
 // SAFETY: D3D12 resources are free-threaded.
@@ -436,6 +446,7 @@ pub(crate) struct Textures {
     /// The frame in which it did not come to that. (Held by whoever makes room.)
     in_vain: Mutex<Option<u64>>,
     frame: AtomicU64,
+    idle: Option<stale::Moves>,
     /// Is told the objects of textures just made.
     born: OnceLock<Box<dyn Fn(usize) + Send + Sync>>,
     /// Is told the bytes of the title's memory that were shown for a texture ([`InPlace::show`]) when it is given up.
@@ -444,6 +455,7 @@ pub(crate) struct Textures {
 
 #[derive(Default)]
 pub(crate) struct Counts {
+    pub(super) local: super::card::local::Counter,
     pub(crate) made: AtomicU64,
     pub(crate) again: AtomicU64,
     pub(crate) failed: AtomicU64,
@@ -486,6 +498,7 @@ impl Textures {
             room: OnceLock::new(),
             in_vain: Mutex::default(),
             frame: AtomicU64::new(0),
+            idle: stale::enabled().then(stale::Moves::default),
             born: OnceLock::new(),
             left: OnceLock::new(),
         })
@@ -537,7 +550,24 @@ impl Textures {
 
     /// Makes a texture for a description.
     pub(crate) fn make(&self, title: Shape) -> Result<Tex, String> {
+        if card::short() && self.waiting.load(Relaxed) != 0 {
+            self.free_passed(self.frame.load(Relaxed));
+        }
+        self.make_there(title, false)
+    }
+
+    fn make_there(&self, title: Shape, beside: bool) -> Result<Tex, String> {
         let (format, mut casts, flags) = self.plan(&title);
+        let heap = if beside {
+            D3D12_HEAP_PROPERTIES {
+                Type: D3D12_HEAP_TYPE_CUSTOM,
+                CPUPageProperty: D3D12_CPU_PAGE_PROPERTY_NOT_AVAILABLE,
+                MemoryPoolPreference: D3D12_MEMORY_POOL_L0,
+                ..Default::default()
+            }
+        } else {
+            D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() }
+        };
         let desc = |format: u32, flags: u32| D3D12_RESOURCE_DESC1 {
             Dimension: D3D12_RESOURCE_DIMENSION(title.dimension as i32),
             Width: title.width,
@@ -556,7 +586,7 @@ impl Textures {
             // SAFETY: a plain creation; the descriptions and the list live for the call.
             unsafe {
                 self.cards.device.CreateCommittedResource3(
-                    &D3D12_HEAP_PROPERTIES { Type: D3D12_HEAP_TYPE_DEFAULT, ..Default::default() },
+                    &heap,
                     D3D12_HEAP_FLAG_NONE,
                     &desc(format, flags),
                     D3D12_BARRIER_LAYOUT_COMMON,
@@ -565,6 +595,9 @@ impl Textures {
                     if list.is_empty() { None } else { Some(&list) },
                     &mut r,
                 )?;
+            }
+            if !beside && title.drawn() && let Some(resource) = &r {
+                card::priority(&self.cards.device, resource, D3D12_RESIDENCY_PRIORITY_HIGH);
             }
             Ok(r)
         };
@@ -608,7 +641,12 @@ impl Textures {
                 let _ = unsafe { r.SetName(&name) };
             }
         }
-        Ok(Tex { resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all, in_place: None, laid: 0 })
+        Ok(Tex {
+            resource, id, title: Shape { mips, ..title }, format: used, casts, flags, planes, twins, bytes: all,
+            // What lies beside the card's memory is not counted as the card's.
+            _local: self.counts.local.allocate(if beside { 0 } else { all }), in_place: None, laid: 0,
+            idle: stale::Activity::new(self.frame.load(Relaxed), beside, 0),
+        })
     }
 
     /// Whether the title's processor reads the texture in place, and where: the title lays those out in plain rows (which begin on 256 bytes, as a
@@ -649,7 +687,7 @@ impl Textures {
     /// the same one at the same time, the one that is there first stays.
     pub(crate) fn of(&self, object: usize, words: &[u32; 14]) -> Option<Arc<Tex>> {
         let shape = Shape::of(words);
-        let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).cloned();
+        let there = |all: &Map<usize, Arc<Tex>>| all.get(&object).filter(|t| t.fits(&shape)).map(|t| self.touch(t));
         let known = there(&self.by_object.read().unwrap_or_else(|e| e.into_inner()));
         if known.is_some() {
             return known;
@@ -828,7 +866,7 @@ impl Textures {
     /// The texture of an object, if it has one.
     #[inline]
     pub(crate) fn get(&self, object: usize) -> Option<Arc<Tex>> {
-        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).cloned()
+        self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object).map(|t| self.touch(t))
     }
 
     /// A texture in memory at `address` is ours because something is copied into it.
@@ -846,6 +884,14 @@ impl Textures {
     /// A frame ended: what was released [`FRAMES`] ago is used by no list.
     pub(crate) fn frame(&self) {
         let now = self.frame.fetch_add(1, Relaxed) + 1;
+        if now == 1 && let Some(card) = card::get() {
+            strayed::begin(&card.device);
+        }
+        self.tell_of_many(self.free_passed(now));
+    }
+
+    /// An allocation can see the new frame before the thread that ended it has taken these out.
+    fn free_passed(&self, now: u64) -> u64 {
         let mut done = Vec::new();
         {
             let mut gone = self.gone.lock().unwrap_or_else(|e| e.into_inner());
@@ -853,10 +899,12 @@ impl Textures {
                 done.extend(gone.pop_front());
             }
         }
+        if done.is_empty() {
+            return 0;
+        }
         self.waiting.fetch_sub(done.iter().filter(|g| !g.held).map(|g| g.tex.bytes).sum(), Relaxed);
-        self.tell_of_many(done.iter().map(|g| g.tex.bytes).sum());
         // (Freed outside the lock.)
-        drop(done);
+        done.iter().map(|g| g.tex.bytes).sum()
     }
 
     /// The log hears of a frame in which the game made its pictures anew (after some of its settings changed): both the old and the new ones take
@@ -867,7 +915,7 @@ impl Textures {
         let [made, given_up] = [made - c.before[0].swap(made, Relaxed), given_up - c.before[1].swap(given_up, Relaxed)].map(|n| n >> 20);
         let freed = freed >> 20;
         if made.max(given_up).max(freed) >= MANY {
-            let memory = super::card::memory().map(super::card::memory_line).unwrap_or_default();
+            let memory = card::memory().map(card::memory_line).unwrap_or_default();
             tracing::info!("PC renderer: pictures anew in frame {}: {made} MiB made, {given_up} given up, {freed} freed; {memory}", self.frame.load(Relaxed));
         }
     }
@@ -882,7 +930,7 @@ impl Textures {
         let (there, bytes) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).values().fold((0, 0), |(n, all), t| (n + 1, all + t.bytes));
         format!(
             "textures: {there} there with {} MiB; {} made ({} at a used address, {} released, {} failed, {} depth ones with another for shaders to write, {} in place of a file's), {} MiB asked for in all; {} the title's processor \
-             reads, for which {} copies carried {} MiB",
+             reads, for which {} copies carried {} MiB{}{}",
             bytes >> 20,
             c.made.load(Relaxed),
             c.again.load(Relaxed),
@@ -893,7 +941,9 @@ impl Textures {
             c.bytes.load(Relaxed) >> 20,
             c.in_place.load(Relaxed),
             c.rows.load(Relaxed),
-            c.row_bytes.load(Relaxed) >> 20
+            c.row_bytes.load(Relaxed) >> 20,
+            self.idle_line(),
+            strayed::line(),
         )
     }
 }
@@ -938,6 +988,47 @@ mod tests {
         let s = Shape::of(&w);
         assert_eq!((s.dimension, s.width, s.height, s.depth, s.mips, s.format, s.samples, s.flags), (4, 64, 32, 16, 3, 10, 1, 4));
         assert!(s.volume() && s.slices() == 1 && s.drawn());
+    }
+
+    #[test]
+    fn drawn_textures_and_their_twins_have_high_priority() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        for (format, flags, count) in [(28, TARGET, 1), (40, DEPTH, 1), (28, UNORDERED, 1), (40, DEPTH | UNORDERED, 2), (28, 0, 0)] {
+            let shape = Shape::of(&words(3, 64, 64, 1, 1, format, 1, flags));
+            all.make(shape).expect("a texture");
+            assert_eq!(card::PRIORITIES.take(), vec![D3D12_RESIDENCY_PRIORITY_HIGH; count], "{shape:?}");
+        }
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
+    }
+
+    #[test]
+    fn a_short_card_takes_back_only_textures_whose_frames_have_passed() {
+        let _card_test = crate::d3d::tests::one_at_a_time();
+        let Some(gpu) = Gpu::get() else { return };
+        let all = Textures::new(&gpu.device).expect("textures");
+        let shape = words(3, 64, 64, 1, 1, 28, 1, TARGET);
+        let give_up = |object| {
+            let t = all.of(object, &shape).unwrap();
+            all.let_go(object, 0);
+            (Arc::downgrade(&t), t.bytes)
+        };
+        let (old, a) = give_up(0x1000);
+        all.frame();
+        let (next, b) = give_up(0x2000);
+        assert!(a + b < WAITING);
+        // The frame has counted, but the thread that ended it has yet to take the old one out.
+        all.frame.store(FRAMES, Relaxed);
+        all.make(Shape::of(&shape)).unwrap();
+        assert_eq!(all.waiting.load(Relaxed), a + b);
+        card::PRETEND_SHORT.set(true);
+        all.make(Shape::of(&shape)).unwrap();
+        assert_eq!((old.strong_count(), next.strong_count(), all.waiting.load(Relaxed), all.given_up()), (0, 1, b, b));
+        all.frame();
+        card::PRETEND_SHORT.set(false);
+        assert_eq!((next.strong_count(), all.waiting.load(Relaxed), all.given_up()), (0, 0, 0));
+        assert_eq!(gpu.complaints(), Vec::<String>::new());
     }
 
     /// While one thread makes a texture others find theirs, and the same one if they want it: the first in stays.

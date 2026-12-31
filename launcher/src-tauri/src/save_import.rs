@@ -229,15 +229,28 @@ fn add_slots(title: &Path, result: &mut Inventory) {
     }
 }
 
+// The game must be able to create its own configuration even when it
+// starts from the old one. Only a missing or empty directory permits fallback.
+fn playable_configuration(saves: &Path) -> Result<PathBuf> {
+    let profile = saves.join(PROFILE);
+    let title = profile.join(CONFIGURATION);
+    if regular_directory(&profile)?
+        && regular_directory(&title)?
+        && fs::read_dir(&title)?.next().transpose()?.is_some()
+    {
+        Ok(title)
+    } else {
+        Ok(profile.join(OLD_CONFIGURATION))
+    }
+}
+
 /// The part of the inventory that the game shows.
 fn playable(saves: &Path) -> Inventory {
     let mut result = Inventory::default();
-    let profile = saves.join(PROFILE);
-    let mut title = profile.join(CONFIGURATION);
-    if entries(&title).next().is_none() {
-        title = profile.join(OLD_CONFIGURATION);
-    }
-    if [saves, &profile, &title].into_iter().all(plain_dir) {
+    if plain_dir(saves)
+        && let Ok(title) = playable_configuration(saves)
+        && plain_dir(&title)
+    {
         add_slots(&title, &mut result);
     }
     result
@@ -341,6 +354,8 @@ fn validate_legacy(title: &Path, dir: &Path, name: &str) -> io::Result<()> {
 }
 
 fn validate_staged_saves(saves: &Path) -> Result<()> {
+    // The directory scan below skips files blocking the provider path.
+    playable_configuration(saves)?;
     let mut unusable = Vec::new();
     for profile in staged_dirs(saves)? {
         for title in staged_dirs(&profile)? {
@@ -1296,6 +1311,49 @@ mod tests {
             mode(0o755);
             assert_eq!(result.is_err(), refused, "{}", dir.display());
         }
+    }
+
+    fn block_configuration(saves: &Path) -> PathBuf {
+        let profile = saves.join(PROFILE);
+        let old = profile.join(OLD_CONFIGURATION);
+        let config = profile.join(CONFIGURATION);
+        write(&old.join("SARC0001/save"), b"old");
+        write(&config, b"blocked");
+        assert!(fs::create_dir_all(&config).is_err());
+        config
+    }
+
+    #[test]
+    fn blocked_configuration_cannot_use_old_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let source = temp.path().join("source");
+        let current = temp.path().join("current");
+        let saves = source.join(TITLE).join("saves");
+        let config = block_configuration(&saves);
+        assert!(check_usable(&source, &current).is_err());
+        assert_eq!(shown_slots(&saves).0, 0);
+        assert!(import_saves(&source, &current).is_err());
+        assert!(!current.join(TITLE).join("saves").exists());
+
+        fs::remove_file(&config).unwrap();
+        check_usable(&source, &current).unwrap();
+        fs::create_dir(&config).unwrap();
+        check_usable(&source, &current).unwrap();
+        import_saves(&source, &current).unwrap();
+        assert_eq!(current_saves(&current).unwrap().slots, 1);
+    }
+
+    #[test]
+    fn blocked_configuration_cannot_replace_active_saves() {
+        let temp = tempfile::tempdir().unwrap();
+        let current = temp.path().join("current");
+        let title = current.join(TITLE);
+        let id = "saves-backup-1234567890000000000";
+        block_configuration(&title.join(id));
+        write(&title.join(PLAYED).join("SARC0002/save"), b"current");
+        let before = snapshot(&title);
+        assert!(backup::restore(&title, id).is_err());
+        assert_eq!(snapshot(&title), before);
     }
 
     #[test]

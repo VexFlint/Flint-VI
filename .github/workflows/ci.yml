@@ -669,6 +669,10 @@ jobs:
             modules::dstorage::store::tests::legacy_zlib_first_reclaims_ranges_and_preserves_interleaved_bcpack
             modules::dstorage::store::tests::startup_retires_oldest_records_and_segments_before_publication
             modules::dstorage::store::tests::streaming_index_load_spans_multiple_chunks
+            # Windows refuses to rename a folder with an open file in it; Wine
+            # does it. The Windows job runs both.
+            modules::xgamesave::held::tests::a_new_file_that_stays_open_fails_the_save_and_keeps_the_last_one
+            modules::xgamesave::held::tests::a_rename_waits_only_for_a_folder_in_use_and_only_for_a_moment
           )
           # crates/larp-loader:
           loader_skips=(

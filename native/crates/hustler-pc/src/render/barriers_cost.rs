@@ -1,6 +1,6 @@
 // VODKA Continued, 2026-12-26. Remove the unnecessary mutable binding in the barrier test.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
-//! Times for people: what the kinds of barriers cost on this card (a measurement, not a test of anything).
+//! Optional GPU timings and CPU checks for the graphics barrier pairs.
 use windows::Win32::Graphics::Direct3D::ID3DBlob;
 use windows::Win32::Graphics::Direct3D12::*;
 use windows::Win32::Graphics::Dxgi::Common::*;
@@ -383,6 +383,124 @@ fn what_barriers_cost() {
     }
     let said = gpu.complaints();
     println!("{} complaints{}", said.len(), said.first().map_or(String::new(), |s| format!(": {s}")));
+}
+
+const COLOR_WRITE: Way = (D3D12_BARRIER_SYNC_RENDER_TARGET, D3D12_BARRIER_ACCESS_RENDER_TARGET, D3D12_BARRIER_LAYOUT_RENDER_TARGET);
+const DEPTH_WRITE: Way = (D3D12_BARRIER_SYNC_DEPTH_STENCIL, D3D12_BARRIER_ACCESS_DEPTH_STENCIL_WRITE, D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE);
+const HOMES: [(&str, D3D12_BARRIER_LAYOUT); 2] = [("COMMON", D3D12_BARRIER_LAYOUT_COMMON), ("DIRECT_QUEUE_COMMON", D3D12_BARRIER_LAYOUT_DIRECT_QUEUE_COMMON)];
+
+/// Both halves clear on a direct list. A queue handoff would need a different experiment.
+fn graphics_pair(layout: D3D12_BARRIER_LAYOUT, write: Way, lists: [D3D12_COMMAND_LIST_TYPE; 2]) -> Option<[(Way, Way); 2]> {
+    if lists != [D3D12_COMMAND_LIST_TYPE_DIRECT; 2] {
+        return None;
+    }
+    let home = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout);
+    Some([(home, write), (write, home)])
+}
+
+#[test]
+fn graphics_pairs_match_across_direct_lists() {
+    for write in [COLOR_WRITE, DEPTH_WRITE] {
+        for (_, layout) in HOMES {
+            let [(start, clear), (after_clear, end)] = graphics_pair(layout, write, [D3D12_COMMAND_LIST_TYPE_DIRECT; 2]).unwrap();
+            assert_eq!(start, (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, layout));
+            assert_eq!(clear, write);
+            assert_eq!(after_clear, clear);
+            assert_eq!(end, start, "the next list must start in the layout left by the first");
+        }
+    }
+}
+
+#[test]
+fn graphics_pairs_reject_compute_and_copy_handoffs() {
+    let direct = D3D12_COMMAND_LIST_TYPE_DIRECT;
+    for other in [D3D12_COMMAND_LIST_TYPE_COMPUTE, D3D12_COMMAND_LIST_TYPE_COPY] {
+        for write in [COLOR_WRITE, DEPTH_WRITE] {
+            for (_, layout) in HOMES {
+                assert!(graphics_pair(layout, write, [direct, other]).is_none());
+                assert!(graphics_pair(layout, write, [other, direct]).is_none());
+            }
+        }
+    }
+}
+
+/// Time the same number of clear cycles on one list and on two in the same submission.
+#[test]
+#[ignore = "a graphics-only GPU measurement"]
+fn graphics_common_layouts() {
+    use windows::core::Interface;
+    let _card_test = crate::d3d::tests::one_at_a_time();
+    let gpu = Gpu::get().expect("a direct queue for GPU timings");
+    let d = &gpu.device;
+    // SAFETY: views and allocators stay alive until read_buffer waits for the submission.
+    unsafe {
+        let heap = |kind| -> ID3D12DescriptorHeap { d.CreateDescriptorHeap(&D3D12_DESCRIPTOR_HEAP_DESC { Type: kind, NumDescriptors: 1, ..Default::default() }).unwrap() };
+        let (rtv, dsv) = (heap(D3D12_DESCRIPTOR_HEAP_TYPE_RTV), heap(D3D12_DESCRIPTOR_HEAP_TYPE_DSV));
+        let color = texture(d, DXGI_FORMAT_R16G16B16A16_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_RENDER_TARGET);
+        let depth = texture(d, DXGI_FORMAT_D32_FLOAT, D3D12_RESOURCE_FLAG_ALLOW_DEPTH_STENCIL);
+        let (rt, ds) = (rtv.GetCPUDescriptorHandleForHeapStart(), dsv.GetCPUDescriptorHandleForHeapStart());
+        d.CreateRenderTargetView(&color, None, rt);
+        d.CreateDepthStencilView(&depth, None, ds);
+        let mut queries: Option<ID3D12QueryHeap> = None;
+        d.CreateQueryHeap(&D3D12_QUERY_HEAP_DESC { Type: D3D12_QUERY_HEAP_TYPE_TIMESTAMP, Count: 2, NodeMask: 0 }, &mut queries).unwrap();
+        let queries = queries.unwrap();
+        let times = committed(d, D3D12_HEAP_TYPE_DEFAULT, 16, D3D12_RESOURCE_FLAG_NONE);
+        let rate = gpu.queue.GetTimestampFrequency().unwrap() as f64;
+        let new_list = || {
+            let a: ID3D12CommandAllocator = d.CreateCommandAllocator(D3D12_COMMAND_LIST_TYPE_DIRECT).unwrap();
+            let l: ID3D12GraphicsCommandList = d.CreateCommandList(0, D3D12_COMMAND_LIST_TYPE_DIRECT, &a, None).unwrap();
+            (a, l.cast::<ID3D12GraphicsCommandList7>().unwrap())
+        };
+        let common = (D3D12_BARRIER_SYNC_ALL, D3D12_BARRIER_ACCESS_COMMON, D3D12_BARRIER_LAYOUT_COMMON);
+        for (kind, resource, write) in [("RT", &color, COLOR_WRITE), ("depth", &depth, DEPTH_WRITE)] {
+            for count in [1, 2] {
+                for (name, layout) in HOMES {
+                    let mut samples = Vec::new();
+                    for run in 0..8 {
+                        let lists: Vec<_> = (0..count).map(|_| new_list()).collect();
+                        let first = &lists[0].1;
+                        let last = &lists[count - 1].1;
+                        let [(home, enter), (leave, back)] = graphics_pair(layout, write, [first.GetType(), last.GetType()]).unwrap();
+                        if home != common {
+                            all(first, common, home, Some(resource), false);
+                        }
+                        first.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0);
+                        for i in 0..EACH {
+                            let l = if i < EACH / 2 { first } else { last };
+                            all(l, home, enter, Some(resource), false);
+                            let value = (i & 1) as f32;
+                            if write == COLOR_WRITE {
+                                l.ClearRenderTargetView(rt, &[value, 0.0, 0.0, 1.0], None);
+                            } else {
+                                l.ClearDepthStencilView(ds, D3D12_CLEAR_FLAG_DEPTH, value, 0, None);
+                            }
+                            all(l, leave, back, Some(resource), false);
+                        }
+                        last.EndQuery(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 1);
+                        if back != common {
+                            all(last, back, common, Some(resource), false);
+                        }
+                        last.ResolveQueryData(&queries, D3D12_QUERY_TYPE_TIMESTAMP, 0, 2, &times, 0);
+                        let batch: Vec<Option<ID3D12CommandList>> = lists.iter().map(|(_, l)| {
+                            l.Close().unwrap();
+                            Some(l.cast().unwrap())
+                        }).collect();
+                        gpu.queue.ExecuteCommandLists(&batch);
+                        let bytes = gpu.read_buffer(&times, 0, 16);
+                        let begin = u64::from_le_bytes(bytes[..8].try_into().unwrap());
+                        let end = u64::from_le_bytes(bytes[8..].try_into().unwrap());
+                        let said = gpu.complaints();
+                        assert!(said.is_empty(), "{kind} {name} {count} list(s): {said:?}");
+                        if run != 0 {
+                            samples.push((end - begin) as f64 * 1e6 / rate / f64::from(EACH));
+                        }
+                    }
+                    samples.sort_by(f64::total_cmp);
+                    println!("{kind} {name} {count} list(s), {EACH} clears, us/cycle: median {:.3}, max {:.3}", samples[3], samples[6]);
+                }
+            }
+        }
+    }
 }
 
 /// What is behind something else the card refuses in whole tiles, as long as it still knows the greatest depth of each. Whether it still does after

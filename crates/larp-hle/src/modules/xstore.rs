@@ -11,8 +11,7 @@ use super::xasync::{self, AsyncBlock, E_ILLEGAL_METHOD_CALL};
 use super::xgameruntime::{
     Guid, HRESULT, Interface, Methods, Object, S_OK, add_ref, missing, put, put_string, text, token,
 };
-use super::xpackage;
-use crate::runtime;
+use super::{service_title, xpackage};
 
 pub const PROVIDER: Guid = Guid::new(
     0x0dd1_12ac,
@@ -74,7 +73,7 @@ extern "system" fn status(_: This, block: *mut AsyncBlock) -> HRESULT {
     xasync::XAsyncGetStatus(block, false)
 }
 
-extern "system" fn create_context(_: This, _user: *const c_void, out: *mut Handle) -> HRESULT {
+pub(crate) extern "system" fn create_context(_: This, _user: *const c_void, out: *mut Handle) -> HRESULT {
     put(out, handle(&CONTEXT))
 }
 extern "system" fn close(_: This, _: Handle) {}
@@ -100,7 +99,7 @@ extern "system" fn entitled_products_async(
     xasync::finished_with(
         block,
         (&raw const QUERY_CALL).cast(),
-        Ok(xasync::bytes(handle(&QUERY))),
+        Ok((handle(&QUERY) as usize).to_ne_bytes().to_vec()),
     )
 }
 extern "system" fn query_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
@@ -128,7 +127,7 @@ fn license_for(owned: bool, block: *mut AsyncBlock) -> HRESULT {
     xasync::finished_with(
         block,
         (&raw const LICENSE_CALL).cast(),
-        Ok(xasync::bytes(license)),
+        Ok((license as usize).to_ne_bytes().to_vec()),
     )
 }
 /// Only the game's own package is installed, so only its licence is valid.
@@ -144,7 +143,7 @@ extern "system" fn license_for_package_async(
 /// No durable (add-on) is ever owned, so its licence is never valid. Every
 /// id asked is said once, so the ids a title asks for can
 /// be read from the log.
-extern "system" fn license_for_durables_async(
+pub(crate) extern "system" fn license_for_durables_async(
     _: This,
     _: Handle,
     store_id: *const c_char,
@@ -160,10 +159,10 @@ extern "system" fn license_for_durables_async(
     drop(said);
     license_for(false, block)
 }
-extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
+pub(crate) extern "system" fn license_result(_: This, block: *mut AsyncBlock, out: *mut Handle) -> HRESULT {
     xasync::result(block, (&raw const LICENSE_CALL).cast(), out)
 }
-extern "system" fn is_license_valid(_: This, license: Handle) -> bool {
+pub(crate) extern "system" fn is_license_valid(_: This, license: Handle) -> bool {
     license == handle(&VALID)
 }
 
@@ -183,25 +182,19 @@ pub struct GameLicense {
 
 /// A full, active licence for the game's SKU (`<store id>/0010`, the
 /// store's first SKU), not a trial, without expiry.
-fn game_license() -> GameLicense {
-    let mut sku = [0u8; 18];
-    let id = format!("{}/0010", runtime::title().store_id);
-    let len = id.len().min(sku.len() - 1);
-    sku[..len].copy_from_slice(&id.as_bytes()[..len]);
-    GameLicense {
-        sku_store_id: sku,
-        is_active: true,
-        is_trial_owned_by_this_user: false,
-        is_disc_license: false,
-        is_trial: false,
-        trial_seconds_remaining: 0,
-        trial_unique_id: [0; 64],
-        expiration: 0,
-    }
+fn game_license() -> Vec<u8> {
+    // Keep the ABI's padding zeroed. Copying a Rust struct as raw bytes
+    // could expose uninitialized bytes between fields.
+    let mut bytes = vec![0; size_of::<GameLicense>()];
+    let id = format!("{}/0010", service_title().store_id);
+    let len = id.len().min(17);
+    bytes[..len].copy_from_slice(&id.as_bytes()[..len]);
+    bytes[std::mem::offset_of!(GameLicense, is_active)] = 1;
+    bytes
 }
 
 extern "system" fn game_license_async(_: This, _: Handle, block: *mut AsyncBlock) -> HRESULT {
-    let license = xasync::bytes(game_license());
+    let license = game_license();
     xasync::finished_with(block, (&raw const GAME_LICENSE).cast(), Ok(license))
 }
 extern "system" fn game_license_result(
@@ -314,7 +307,7 @@ extern "system" fn package_identifier(
     size: usize,
     buffer: *mut u8,
 ) -> HRESULT {
-    let title = runtime::title();
+    let title = service_title();
     match text(store_id) {
         Some(id) if !title.store_id.is_empty() && id == title.store_id => {
             put_string(&xpackage::identifier(), size, buffer, std::ptr::null_mut())
@@ -324,7 +317,7 @@ extern "system" fn package_identifier(
 }
 
 /// Licences never change offline, so these callbacks never run.
-extern "system" fn register(
+pub(crate) extern "system" fn register(
     _: This,
     _: Handle,
     _queue: *const c_void,
@@ -334,7 +327,7 @@ extern "system" fn register(
 ) -> HRESULT {
     put(out, token())
 }
-extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> bool {
+pub(crate) extern "system" fn unregister(_: This, _: Handle, _token: u64, _wait: bool) -> bool {
     true
 }
 

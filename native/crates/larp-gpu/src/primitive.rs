@@ -134,6 +134,10 @@ fn f32_to_half(v: f32) -> u16 {
     let sign = ((bits >> 16) & 0x8000) as u16;
     let exp = ((bits >> 23) & 0xff) as i32 - 127 + 15;
     let man = bits & 0x7f_ffff;
+    if v.is_nan() {
+        // Quiet the NaN and retain the sign and high payload bits.
+        return sign | 0x7e00 | (man >> 13) as u16;
+    }
     if exp >= 31 {
         return sign | 0x7c00; // too large: infinity
     }
@@ -152,8 +156,56 @@ fn f32_to_half(v: f32) -> u16 {
         let m = q + u32::from(r > halfway || (r == halfway && (q & 1) != 0));
         return sign | m as u16;
     }
-    // Rounded to nearest: a carry out of the mantissa is added into the
-    // exponent (`2 - 2^-12` is 2.0); at most it reaches infinity, 0x7c00.
+    // At a tie, round up only if the retained mantissa is odd.
+    // Adding the rounded mantissa lets a carry increment the exponent.
     let half = (exp as u32) << 10;
-    sign | (half + ((man + 0x1000) >> 13)) as u16
+    let bias = 0x0fff + ((man >> 13) & 1);
+    sign | (half + ((man + bias) >> 13)) as u16
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{expand_rects, f32_to_half};
+
+    fn fourth_vertex(vertices: [u16; 3]) -> u16 {
+        let src = vertices.map(u16::to_le_bytes);
+        let mut dst = [0; 12];
+        expand_rects(src.as_flattened(), &mut dst, 2, [(0, 54)].into_iter());
+        u16::from_le_bytes([dst[10], dst[11]])
+    }
+
+    #[test]
+    fn rectangle_half_ties_round_to_even() {
+        assert_eq!(fourth_vertex([0x3c00, 0, 0x1000]), 0x3c00);
+        assert_eq!(fourth_vertex([0x3c00, 0, 0x1600]), 0x3c02);
+    }
+
+    #[test]
+    fn normal_rounding_handles_ties_and_carries() {
+        let step = 2f32.powi(-11);
+        assert_eq!(f32_to_half(1.0 + step), 0x3c00);
+        assert_eq!(f32_to_half(1.0 + 3.0 * step), 0x3c02);
+        assert_eq!(f32_to_half(1.0 + step + f32::EPSILON), 0x3c01);
+        assert_eq!(f32_to_half(2.0 - step), 0x4000);
+        assert_eq!(f32_to_half(65520.0), 0x7c00);
+    }
+
+    #[test]
+    fn half_preserves_nan_sign_and_payload_and_signed_infinities() {
+        for sign in [0, 0x8000u16] {
+            let bits = u32::from(sign) << 16;
+            assert_eq!(
+                f32_to_half(f32::from_bits(bits | 0x7fa0_0001)),
+                sign | 0x7f00
+            );
+            assert_eq!(
+                f32_to_half(f32::from_bits(bits | 0x7f80_0001)),
+                sign | 0x7e00
+            );
+            assert_eq!(fourth_vertex([sign | 0x7e55, 0, 0]), sign | 0x7e55);
+            assert_eq!(fourth_vertex([sign | 0x7c00, 0, 0]), sign | 0x7c00);
+        }
+        assert_eq!(f32_to_half(f32::INFINITY), 0x7c00);
+        assert_eq!(f32_to_half(f32::NEG_INFINITY), 0xfc00);
+    }
 }

@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-29. Keep the stock lens on recoverable setup failure (skuza-oss, ad61e457).
 //! First-person base FOV at the title's final camera handoff, build 1.0.2.1.
 //!
 //! References (MIT, no code imported): ChuangHoward902/gta6-fov-wheel,
@@ -195,7 +196,7 @@ unsafe extern "C" fn before_publish(regs: *mut Regs) {
 
 /// # Safety
 /// See [`super::install`].
-pub(super) unsafe fn install(base: usize) -> Result<(), String> {
+pub(super) unsafe fn install(base: usize) -> Result<bool, String> {
     // lea rcx,[rsp+1d0h] immediately before the sole call to the publisher.
     // Check the stack argument, the publisher's copy and the FOV store.
     const CHECKS: &[(usize, &[u8])] = &[
@@ -213,12 +214,24 @@ pub(super) unsafe fn install(base: usize) -> Result<(), String> {
         }
     }
 
-    // SAFETY: verified idle image. redirect_call also checks the original
-    // call target and preserves the publisher's ABI and registers.
-    unsafe { callhook::redirect_call(base + PUBLISH_CALL, base + PUBLISH, before_publish) }
-        .map_err(|e| format!("the engine: the view's angle at +{PUBLISH_CALL:#x}: {e}"))?;
+    let site = base + PUBLISH_CALL;
+    let target = base + PUBLISH;
+    // SAFETY: same idle build. Refuse an unexpected call even if the
+    // player did not request a different lens.
+    let intact = || callhook::is_call_to(unsafe { std::slice::from_raw_parts(site as *const u8, 5) }, site, target);
+    if !intact() {
+        return Err(format!("the engine: the view's angle: other code at +{PUBLISH_CALL:#x}"));
+    }
+    // SAFETY: verified idle image. The redirect preserves the publisher's ABI.
+    if let Err(e) = unsafe { callhook::redirect_call(site, target, before_publish) } {
+        if !intact() {
+            return Err(format!("the engine: the view's angle at +{PUBLISH_CALL:#x}: {e}"));
+        }
+        tracing::warn!("the engine: keeping the original lens: {e}");
+        return Ok(false);
+    }
     BASE.store(base, Ordering::Release);
-    Ok(())
+    Ok(true)
 }
 
 #[cfg(test)]

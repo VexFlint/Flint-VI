@@ -29,7 +29,14 @@ mod parachute_guard;
 mod kind_lookup_guard;
 mod script_guard;
 mod script_report;
+mod child_guard;
 mod detour;
+mod entity_components;
+mod event_pool;
+mod first_speed;
+mod interior_bounds;
+mod title_code;
+mod vehicle_lod_distances;
 pub mod vehicle_notch;
 mod hooks;
 pub mod prepare;
@@ -71,6 +78,20 @@ pub use windows::{
     BindReport, LoadedImage, MissingImport, SlotError, WithTitleDlls, load, load_title_dll,
     load_title_dlls,
 };
+
+/// Puts every small fix for the title's own code in the image at `base`, if it
+/// is the build they were written for. Each has a switch of its own.
+///
+/// # Safety
+/// `base` is the mapped image `blake3_hex` was made of, and no title code runs yet.
+pub unsafe fn install_title_guards(blake3_hex: &str, base: usize) {
+    event_pool::install(blake3_hex, base);
+    vehicle_lod_distances::install(blake3_hex, base);
+    interior_bounds::install(blake3_hex, base);
+    entity_components::install(blake3_hex, base);
+    child_guard::install(blake3_hex, base);
+    first_speed::install(blake3_hex, base);
+}
 
 /// `DLL_PROCESS_ATTACH`, for TLS callbacks.
 pub const DLL_PROCESS_ATTACH: u32 = 1;

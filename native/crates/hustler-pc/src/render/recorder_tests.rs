@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-27. Native rendering and settings integration for PR #340. See native/NOTICE.md for credits.
+// VODKA Continued, 2026-12-26. Read texture rows through an existing CPU buffer during tile retirement.
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 // VODKA Continued, 2026-12-26. Borrow the open command list for draws, dispatches and clears.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1200, GPL-3.0-or-later.
@@ -236,7 +239,7 @@ impl Lists for AtOnce {
             let list: ID3D12GraphicsCommandList = self.gpu.device.CreateCommandList(0, kind, &a, None).unwrap();
             let number = self.next.fetch_add(1, Relaxed);
             self.open.lock().unwrap().insert(number, (a, Instant::now()));
-            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new() })
+            Ok(Open { list: list.cast().unwrap(), number, name: 0, beside: compute, marks: Vec::new(), crumbs: Vec::new(), scene: None, upscaler: None, sharpen: None })
         }
     }
     fn send(&self, open: Open, token: usize) {
@@ -401,11 +404,11 @@ impl Desk {
         let tables = Arc::new(space.near(WORDS + 16 * PIECE).expect("the tables' buffer"));
         let files = Files::new(&gpu.device).expect("the books");
         let views = Views::new(&gpu.device, space.clone(), textures.clone(), tables, files).expect("views");
-        let descriptions: Vec<Arc<[u8]>> = objects.iter().map(description).collect();
+        let descriptions: Vec<_> = objects.iter().map(description).map(crate::render::programs::Description::new).collect();
         let programs = Programs::new(
             Pipelines::new(&gpu.device, Arc::new(pack(name, programs)), 2).expect("pipelines"),
             // (The objects are numbers from one.)
-            Box::new(move |o| descriptions.get(o.checked_sub(1)?).cloned()),
+            Box::new(move |programs, o| descriptions.get(o.checked_sub(1)?)?.program(programs, o)),
             Duration::from_secs(20),
         );
         let ran = Arc::new(Mutex::new(Ran::default()));
@@ -1720,6 +1723,29 @@ fn the_titles_processor_finds_what_the_card_wrote() {
     d.r.space.let_go(beside, 64);
     d.r.textures.let_go(api, place);
     assert_eq!(d.r.space.hold(beside, 64), Ok(true));
+    // A new texture needs its rows while the previous card mapping waits for old lists.
+    let old = d.r.space.va(place);
+    assert!(d.r.space.retiring_rows(place, 2048).is_none(), "the buffer is still live");
+    d.r.space.let_go(beside, 64);
+    assert!(!d.r.space.is_shown(place));
+    assert!(d.r.space.retiring_rows(place, 65537).is_none(), "the host block is too short");
+    let next: Vec<u32> = (0..64).map(|i| 0xffee_0000 | i).collect();
+    let (to, from) = (d.end(0, plain, [0; 2], [0, 0, 0, 8, 8, 1], 0), d.end(1, next.as_ptr() as usize, [0, 32], [0; 6], 0));
+    d.copy(to, from);
+    frame(&mut d);
+    assert_eq!((rows(place, 256), copied(&d)), (next.clone(), 4));
+    assert_eq!(d.r.space.va(place), old);
+    assert!(!d.r.space.is_shown(place));
+    assert_eq!(d.r.space.hold(beside, 64), Ok(false));
+    assert!(d.r.space.retiring_rows(place, 2048).is_none(), "a new holder supersedes retirement");
+    d.r.space.let_go(beside, 64);
+    (0..6).for_each(|_| d.r.space.frame());
+    assert!(d.r.space.retiring_rows(place, 2048).is_none());
+    assert!(!d.r.space.backed(place, 2048));
+    d.copy(to, from);
+    frame(&mut d);
+    assert!(d.r.space.is_shown(place));
+    assert_eq!(copied(&d), 5);
     d.rec.segment();
     d.quiet();
     drop(d);

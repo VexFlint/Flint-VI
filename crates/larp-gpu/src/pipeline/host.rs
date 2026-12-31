@@ -32,6 +32,9 @@ pub(crate) struct GraphicsState {
     blend: D3D12_BLEND_DESC,
     sample_mask: u32,
     rasterizer: D3D12_RASTERIZER_DESC,
+    /// Keep the original bias so a later format change never scales it twice.
+    title_bias: i32,
+    d16: bool,
     depth: D3D12_DEPTH_STENCIL_DESC,
     depth_bounds: bool,
     /// Input elements, their names pointing into `names`.
@@ -76,6 +79,8 @@ impl Default for GraphicsState {
                 DepthClipEnable: true.into(),
                 ..Default::default()
             },
+            title_bias: 0,
+            d16: false,
             depth: D3D12_DEPTH_STENCIL_DESC {
                 DepthEnable: true.into(),
                 DepthWriteMask: D3D12_DEPTH_WRITE_MASK_ALL,
@@ -102,7 +107,25 @@ impl Default for GraphicsState {
     }
 }
 
+// Ported from Beer via larp-more-better v0.8.1 and vodka-rdna c4ef4b58 (GPL-3.0-or-later).
+/// The title's 16-bit depth with stencil, hosted as D24_UNORM_S8_UINT by `crate::resource::pc_format`.
+const D16_S8: u32 = 118;
+
+fn d16_bias(bias: i32) -> i32 {
+    bias.saturating_mul(256)
+}
+
+fn d16_bias_on() -> bool {
+    static ON: OnceLock<bool> = OnceLock::new();
+    *ON.get_or_init(|| !matches!(std::env::var("LARP_D16_BIAS").ok().as_deref().map(str::trim), Some("0" | "off")))
+}
+
 impl GraphicsState {
+    /// The rasterizer and depth format can arrive in either order.
+    fn scale_bias(&mut self) {
+        self.rasterizer.DepthBias = if self.d16 && d16_bias_on() { d16_bias(self.title_bias) } else { self.title_bias };
+    }
+
     /// Whether this pipeline draws depth-tested color world geometry that is
     /// safe to compile asynchronously on background workers while skipping
     /// draws for 1–2 frames. Depth-only passes (`NumRenderTargets == 0`, e.g.
@@ -211,7 +234,11 @@ impl GraphicsState {
             match kind {
                 8 => self.blend = data.cast::<D3D12_BLEND_DESC>().read_unaligned(),
                 9 => self.sample_mask = data.cast::<u32>().read_unaligned(),
-                10 => self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned(),
+                10 => {
+                    self.rasterizer = data.cast::<D3D12_RASTERIZER_DESC>().read_unaligned();
+                    self.title_bias = self.rasterizer.DepthBias;
+                    self.scale_bias();
+                }
                 11 => {
                     self.depth = data.cast::<D3D12_DEPTH_STENCIL_DESC>().read_unaligned();
                     self.depth_bounds = false;
@@ -274,6 +301,8 @@ impl GraphicsState {
                 16 => {
                     let f = data.cast::<u32>().read_unaligned();
                     self.depth_format = DXGI_FORMAT(crate::resource::pc_format(f) as i32);
+                    self.d16 = f == D16_S8;
+                    self.scale_bias();
                 }
                 17 => self.samples = data.cast::<DXGI_SAMPLE_DESC>().read_unaligned(),
                 _ => return false,
@@ -573,6 +602,10 @@ pub(crate) struct Stage {
     pub(crate) shader: Arc<Shader>,
     /// The root parameter of its user data, and its size in dwords.
     pub(crate) user_data: Option<(u32, u32)>,
+    /// The root parameter of the path tracing's own buffer, on the passes it joins.
+    pub(crate) pt_world: Option<u32>,
+    /// The 1-DWORD descriptor table for NVAPI shader-extension fake UAV (`u127, space99`).
+    pub(crate) nvapi_extn_param: Option<u32>,
     /// Root parameters of its root views: (title root parameter, ours).
     pub(crate) root_cbvs: Vec<(u8, u32)>,
     /// Promoted static table CBVs: (table root parameter, table entry index, ours).
@@ -1282,7 +1315,10 @@ impl BindingPlan {
         for (i, stage) in stages.iter().enumerate() {
             let binding = StageBindings::new(stage);
             // Both inline versions request heap setup. Only v2 itself adds promoted views.
-            plan.view_heap |= stage.plan.lists || stage.plan.inline.is_some() || binding.views;
+            plan.view_heap |= stage.plan.lists
+                || stage.plan.inline.is_some()
+                || binding.views
+                || stage.nvapi_extn_param.is_some();
             plan.root_srvs |= !stage.promoted_srvs.is_empty();
             plan.epochs |= !stage.promoted_cbvs.is_empty();
             if let Some(slot) = plan.stages.get_mut(i) {
@@ -1352,7 +1388,8 @@ fn content_read_only(stage: &Stage, static_data: u64) -> bool {
     !t.stores && !t.stores_by_address && !t.stores_images && !t.replaced
         && !t.used.iter().any(|r| r.kind == larp_shader::ResourceType::Uav)
         && stage.root_uavs.is_empty() && stage.promoted_table_uavs.is_empty()
-        && stage.promoted_uav_bundle.is_none() && stage.plan.inline.is_none()
+        && stage.promoted_uav_bundle.is_none() && stage.nvapi_extn_param.is_none()
+        && stage.plan.inline.is_none()
         && stage.promoted_srvs.iter().all(|v| stable(v.4))
         && stage.promoted_table_srvs.iter().all(|v| stable(v.4))
         && stage.promoted_cbvs.iter().all(|v| stable(v.2))
@@ -1903,6 +1940,7 @@ impl HostPipeline {
             return refuse("graphics state not kept (plain description)", shaders);
         }
         let host = host()?;
+        crate::rt::nvapi::warm(&host.device);
         let any_stage_stores = stages
             .iter()
             .enumerate()
@@ -1945,6 +1983,8 @@ impl HostPipeline {
             let mut stage = Stage {
                 shader: shader.clone(),
                 user_data: None,
+                pt_world: None,
+                nvapi_extn_param: None,
                 root_cbvs: Vec::new(),
                 promoted_cbvs: Vec::new(),
                 promoted_srvs: Vec::new(),
@@ -1978,6 +2018,26 @@ impl HostPipeline {
                         },
                     },
                     ShaderVisibility: visibility,
+                });
+            }
+            let takes_world = crate::full_pt::takes_world(&shader.hash);
+            if takes_world {
+                crate::full_pt::prepare();
+                tracing::info!(hash = %shader.hash, stage_fallback, stage_lean, replaced = translated.replaced,
+                    dwords = t.root_dwords(), taken = t.root_uavs.contains(&247), "PT full: stage");
+            }
+            if takes_world && !stage_fallback && !stage_lean && !t.root_uavs.contains(&247) && t.root_dwords() <= 62 {
+                stage.pt_world = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_UAV,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        Descriptor: D3D12_ROOT_DESCRIPTOR1 {
+                            ShaderRegister: 247,
+                            RegisterSpace: ROOT_CBV_SPACE,
+                            Flags: D3D12_ROOT_DESCRIPTOR_FLAG_DATA_VOLATILE,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
                 });
             }
             for (slots, kind, out) in [
@@ -2324,6 +2384,34 @@ impl HostPipeline {
                     ShaderVisibility: visibility,
                 });
             }
+            if compute.is_some()
+                && crate::rt::nvapi::op98_qualified(&host.device)
+                && dxils
+                    .get(i)
+                    .and_then(|o| o.as_deref())
+                    .is_some_and(crate::rt::nvapi::dxil_uses_nvapi_extn)
+            {
+                ranges.push(Box::new(D3D12_DESCRIPTOR_RANGE1 {
+                    RangeType: D3D12_DESCRIPTOR_RANGE_TYPE_UAV,
+                    NumDescriptors: 1,
+                    BaseShaderRegister: crate::rt::nvapi::NVAPI_EXTN_REGISTER,
+                    RegisterSpace: crate::rt::nvapi::NVAPI_EXTN_SPACE,
+                    Flags: D3D12_DESCRIPTOR_RANGE_FLAG_DATA_VOLATILE,
+                    OffsetInDescriptorsFromTableStart: 0,
+                }));
+                let range: *const D3D12_DESCRIPTOR_RANGE1 = &**ranges.last()?;
+                stage.nvapi_extn_param = Some(params.len() as u32);
+                params.push(D3D12_ROOT_PARAMETER1 {
+                    ParameterType: D3D12_ROOT_PARAMETER_TYPE_DESCRIPTOR_TABLE,
+                    Anonymous: D3D12_ROOT_PARAMETER1_0 {
+                        DescriptorTable: D3D12_ROOT_DESCRIPTOR_TABLE1 {
+                            NumDescriptorRanges: 1,
+                            pDescriptorRanges: range,
+                        },
+                    },
+                    ShaderVisibility: D3D12_SHADER_VISIBILITY_ALL,
+                });
+            }
             bound.push(stage);
         }
         let has_pixel = stages.iter().any(|&(_, vis, _)| vis == D3D12_SHADER_VISIBILITY_PIXEL);
@@ -2435,13 +2523,15 @@ impl HostPipeline {
             )
         };
         if compute.is_some() {
+            let uses_nvapi = bound.first().is_some_and(|s| s.nvapi_extn_param.is_some());
             let desc = D3D12_COMPUTE_PIPELINE_STATE_DESC {
                 // SAFETY: a borrowed pointer the description never releases.
                 pRootSignature: unsafe { std::mem::transmute_copy(&root) },
                 CS: code(0),
                 ..Default::default()
             };
-            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], "");
+            let salt = if uses_nvapi { "nvapi-u127-s99" } else { "" };
+            let name = super::blobs::name("compute", &root_blob, &[code_bytes(&code(0))], salt);
             // Before the host compiles it: a crash in the driver's compiler
             // leaves this line without the "made" line after it.
             tracing::trace!(?shaders, "host pipeline: creating");
@@ -2451,6 +2541,15 @@ impl HostPipeline {
                 // SAFETY: the description points at live data; the cached
                 // blob outlives the call.
                 |attempt| unsafe {
+                    let _slot = if uses_nvapi {
+                        Some(crate::rt::nvapi::enter_extn_slot_space(
+                            &host.device,
+                            crate::rt::nvapi::NVAPI_EXTN_REGISTER,
+                            crate::rt::nvapi::NVAPI_EXTN_SPACE,
+                        )?)
+                    } else {
+                        None
+                    };
                     let desc = with_cached(&desc, attempt.cached, |d, c| d.CachedPSO = c);
                     attempt.create(PipelineDesc::Compute(&host.device, &desc))
                 },
@@ -3171,6 +3270,51 @@ fn root_signature(
 pub(super) mod tests {
     use super::*;
 
+    #[test]
+    fn a_16_bit_depth_bias_counts_24_bit_steps() {
+        assert_eq!(d16_bias(0), 0);
+        assert_eq!(d16_bias(2), 512);
+        assert_eq!(d16_bias(-4), -1024);
+        assert_eq!(d16_bias(i32::MAX), i32::MAX);
+        assert_eq!(d16_bias(i32::MIN), i32::MIN);
+    }
+
+    #[test]
+    fn d16_bias_uses_the_title_format_in_either_stream_order() {
+        #[repr(C)]
+        struct Raster {
+            kind: u32,
+            desc: D3D12_RASTERIZER_DESC,
+        }
+        let raster = Raster {
+            kind: 10,
+            desc: D3D12_RASTERIZER_DESC {
+                DepthBias: -4,
+                DepthBiasClamp: 0.5,
+                SlopeScaledDepthBias: 1.5,
+                ..Default::default()
+            },
+        };
+        assert_eq!(std::mem::offset_of!(Raster, desc), 4);
+        let d16 = [16, D16_S8];
+        let d24 = [16, 45u32]; // The title's native D24_UNORM_S8_UINT.
+        let subobjects = [(10, std::ptr::from_ref(&raster).cast()), (16, d16.as_ptr().cast())];
+        for order in [subobjects, [subobjects[1], subobjects[0]]] {
+            let mut g = GraphicsState::default();
+            for (kind, data) in order {
+                // SAFETY: each pointer is at a whole subobject of its kind.
+                assert!(unsafe { g.read(kind, data) });
+            }
+            assert_eq!(g.depth_format, DXGI_FORMAT_D24_UNORM_S8_UINT);
+            assert_eq!(g.rasterizer.DepthBias, if d16_bias_on() { -1024 } else { -4 });
+            assert_eq!(g.rasterizer.DepthBiasClamp, 0.5);
+            assert_eq!(g.rasterizer.SlopeScaledDepthBias, 1.5);
+            // SAFETY: as above.
+            assert!(unsafe { g.read(16, d24.as_ptr().cast()) });
+            assert_eq!(g.rasterizer.DepthBias, -4);
+        }
+    }
+
     fn guard_shader(stage: &'static str, hash: &str) -> Arc<Shader> {
         Arc::new(Shader {
             stage,
@@ -3238,6 +3382,8 @@ pub(super) mod tests {
         Stage {
             shader,
             user_data: Some((0, 8)),
+            pt_world: None,
+            nvapi_extn_param: None,
             root_cbvs: vec![(1, 1)],
             promoted_cbvs: vec![(2, 0, 2)],
             root_srvs: vec![

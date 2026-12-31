@@ -1,18 +1,23 @@
+// VODKA Continued, 2026-12-27. Expose pipeline counts to the F9 worker.
+// VODKA Continued, 2026-12-27. Share processed and pending pipeline counts with the progress bar.
+// VODKA Continued, 2026-12-27. Sample advisor backlog without traversing the signature cache.
+// VODKA Continued, 2026-12-26. Reuse programs on native pipeline objects.
 //! The pipelines of the engine's pipeline objects ([`super::pipelines`] has them by description).
 //!
 //! The engine draws with an object of its device's; what it described when it created the object was written down then
-//! ([`super::device::described`]). An object's address is used again when it is gone, so the description decides: another one at the same address
+//! ([`super::device::program`]). An object's address is used again when it is gone, so the description decides: another one at the same address
 //! is another pipeline.
 use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering::Relaxed};
-use std::sync::{Arc, Mutex, OnceLock, RwLock};
+use std::sync::{Arc, Mutex, OnceLock, RwLock, Weak};
 use std::time::{Duration, Instant};
 
 use super::ahead::{Drawn, Wanted};
 use super::{collect, created};
 use super::desc::Pipeline;
 use super::fast::Map;
-use super::pipelines::{Made, Pipelines};
+use super::pipelines::{LONG, Made, Pipelines};
+pub(crate) use super::hooks::hud_counts;
 use super::slow::{self, On};
 use crate::system::window;
 
@@ -31,14 +36,61 @@ pub(crate) struct Program {
     pub(crate) sample_mask: u32,
 }
 
-/// The words the engine described an object with.
-pub(crate) type Describe = Box<dyn Fn(usize) -> Option<Arc<[u8]>> + Send + Sync>;
+/// Look up the engine's object while the engine holds it.
+pub(crate) type Describe = Box<dyn Fn(&Programs, usize) -> Option<Arc<Program>> + Send + Sync>;
 
-type Known = (Arc<[u8]>, Option<Arc<Program>>);
+/// Each new object starts empty, including one created at a recycled address.
+pub(super) struct Description {
+    pub(super) words: Arc<[u8]>,
+    found: OnceLock<(Arc<()>, Weak<Program>)>,
+}
+
+impl Description {
+    pub(super) fn new(words: Arc<[u8]>) -> Self {
+        Self { words, found: OnceLock::new() }
+    }
+
+    pub(super) fn program(&self, programs: &Programs, object: usize) -> Option<Arc<Program>> {
+        remembered(&self.found, &programs.owner, || programs.resolve(object, self.words.clone()))
+    }
+}
+
+/// The renderer still owns the programs. Neither its state nor the device should be kept alive by the engine's object.
+fn remembered<T>(slot: &OnceLock<(Arc<()>, Weak<T>)>, owner: &Arc<()>, resolve: impl FnOnce() -> Option<Arc<T>>) -> Option<Arc<T>> {
+    if let Some((from, program)) = slot.get() {
+        if Arc::ptr_eq(from, owner)
+            && let Some(p) = program.upgrade()
+        {
+            return Some(p);
+        }
+        return resolve();
+    }
+    let p = resolve()?;
+    // Racing first uses resolve as before. Any subsequent miss still goes through the description check.
+    let _ = slot.set((owner.clone(), Arc::downgrade(&p)));
+    Some(p)
+}
+
+type Known<T = Program> = (Arc<[u8]>, Option<Arc<T>>);
+
+/// Two recorders can resolve the same object before either publishes it. Both must remember the program the map keeps.
+fn publish<T>(known: &mut Map<usize, Known<T>>, object: usize, words: Arc<[u8]>, program: Option<Arc<T>>) -> Option<Arc<T>> {
+    use std::collections::hash_map::Entry;
+
+    match known.entry(object) {
+        Entry::Occupied(entry) if Arc::ptr_eq(&entry.get().0, &words) => entry.get().1.clone(),
+        entry => {
+            entry.insert_entry((words, program.clone()));
+            program
+        }
+    }
+}
 
 pub(crate) struct Programs {
     pub(crate) pipelines: Pipelines,
     describe: Describe,
+    /// Stable across moves and distinct even when another renderer reuses this address.
+    owner: Arc<()>,
     by_object: RwLock<Map<usize, Known>>,
     /// Draws wait this long for a pipeline that is not made yet; then they are left out.
     wait: Duration,
@@ -57,9 +109,22 @@ pub(crate) struct Counts {
     pub(crate) late: AtomicU64,
     pub(crate) without: AtomicU64,
     waited_us: AtomicU64,
+    /// Asked for when the engine created them during play, and those of them a draw had to wait for all the same.
+    soon: AtomicU64,
+    soon_late: AtomicU64,
 }
 
+/// The two pixel programs that draw the lit windows of far buildings (`PS_DistantWindowEmissives`, `PS_DistantWindowEmissivesDeferred`).
+const FAR_WINDOWS: [u64; 2] = [0xb611_cae9_27f4_1d36, 0xa09d_cf11_2c93_45a7];
+
 impl Program {
+    /// It draws the lit windows of far buildings: how many there are and where was written by a dispatch just before
+    /// (`CS_DistanceWindowEmissivesCulling`), and the engine does not say that the draw has to wait for it.
+    #[inline]
+    pub(crate) fn draws_far_windows(&self) -> bool {
+        self.of.pixel.is_some_and(|p| FAR_WINDOWS.contains(&p))
+    }
+
     /// Its programs' hashes, for people.
     pub(crate) fn names(&self) -> String {
         let of = &self.of;
@@ -73,7 +138,7 @@ impl Program {
 
 impl Programs {
     pub(crate) fn new(pipelines: Pipelines, describe: Describe, wait: Duration) -> Programs {
-        Programs { pipelines, describe, by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
+        Programs { pipelines, describe, owner: Arc::new(()), by_object: RwLock::default(), wait, drawn: None, counts: Counts::default(), failed: Mutex::default() }
     }
 
     /// Writes down from now on what is drawn with.
@@ -84,6 +149,18 @@ impl Programs {
     /// Makes what was drawn with in earlier runs, the first of `before` first, and leaves room for what is new. (Behind what a draw waits for.)
     pub(crate) fn ahead(&self, before: &[Wanted]) {
         before.iter().take(self.pipelines.most() * 3 / 4).for_each(|(of, quad)| drop(self.pipelines.prepare(of, *quad)));
+    }
+
+    /// The engine created an object with these words during play: its pipeline is made at once, before a draw waits for it.
+    pub(crate) fn soon(&self, words: &[u8]) -> Option<Arc<Made>> {
+        let of = created::pipeline(words).ok()?;
+        self.counts.soon.fetch_add(1, Relaxed);
+        Some(self.pipelines.soon(&of, false))
+    }
+
+    /// The same, and it is there afterwards, or as long as a draw would have waited is over.
+    pub(crate) fn soon_and_wait(&self, words: &[u8]) {
+        self.soon(words).iter().for_each(|made| _ = made.wait(self.wait));
     }
 
     /// Has the driver compile what is in this PC's own list ([`super::met`]) and not kept yet: some pipelines more after each run. How many that were.
@@ -114,7 +191,10 @@ impl Programs {
 
     /// What an API object of the engine's draws with. `None`: nobody knows it.
     pub(crate) fn of(&self, object: usize) -> Option<Arc<Program>> {
-        let words = (self.describe)(object)?;
+        (self.describe)(self, object)
+    }
+
+    fn resolve(&self, object: usize, words: Arc<[u8]>) -> Option<Arc<Program>> {
         if let Some((w, p)) = self.by_object.read().unwrap_or_else(|e| e.into_inner()).get(&object)
             && Arc::ptr_eq(w, &words)
         {
@@ -134,8 +214,7 @@ impl Programs {
                 None
             }
         };
-        self.by_object.write().unwrap_or_else(|e| e.into_inner()).insert(object, (words, program.clone()));
-        program
+        publish(&mut self.by_object.write().unwrap_or_else(|e| e.into_inner()), object, words, program)
     }
 
     /// The pipeline to draw with now. `None`: not yet, or never (counted).
@@ -159,6 +238,14 @@ impl Programs {
         let there = self.comes(made);
         self.counts.waited_us.fetch_add(began.elapsed().as_micros() as u64, Relaxed);
         slow::spent(On::Programs, began.elapsed());
+        if let Some(asked) = made.asked_soon() {
+            self.counts.soon_late.fetch_add(1, Relaxed);
+            if began.elapsed() >= LONG {
+                let (before, waited) = (began.saturating_duration_since(asked), began.elapsed());
+                let [before, waited] = [before, waited].map(|t| t.as_secs_f64() * 1000.0);
+                tracing::info!("PC renderer: {}: created during play {before:.0} ms before its first draw, which waited {waited:.0} ms more", p.names());
+            }
+        }
         if !there {
             self.counts.late.fetch_add(1, Relaxed);
         }
@@ -193,8 +280,8 @@ impl Programs {
         }
     }
 
-    pub(crate) fn waiting(&self) -> u64 {
-        self.pipelines.stats().waiting
+    pub(crate) fn progress(&self) -> (u64, u64) {
+        self.pipelines.progress()
     }
 
     pub(crate) fn line(&self) -> String {
@@ -203,7 +290,7 @@ impl Programs {
         format!(
             "pipelines: {} objects of the engine's ({} not understood), {} made in {:.0} ms of threads (longest {:.0} ms), {} of them from disk in {:.0} ms, {} gone again and {} of those wanted once more ({} \
              may stay), {} waiting, {} failed; \
-             {} draws left out until theirs is there, {} for good; waited {} ms; {} root signatures; {}; {} drawn with so far, in all runs",
+             {} draws left out until theirs is there, {} for good; waited {} ms; {} created during play and made at once, {} draws waited for one of them; {} root signatures; {}; {} drawn with so far, in all runs",
             n(&c.objects),
             n(&c.unknown),
             s.made,
@@ -219,9 +306,67 @@ impl Programs {
             n(&c.late),
             n(&c.without),
             n(&c.waited_us) / 1000,
+            n(&c.soon),
+            n(&c.soon_late),
             s.signatures,
             self.pipelines.kept(),
             self.drawn.as_ref().map_or(0, Drawn::len)
         )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn reuse_is_limited_to_a_live_program_in_the_same_renderer() {
+        let slot = OnceLock::new();
+        let owner = Arc::new(());
+        assert!(remembered(&slot, &owner, || None).is_none());
+        let first = remembered(&slot, &owner, || Some(Arc::new(1))).unwrap();
+        assert!(Arc::ptr_eq(&first, &remembered(&slot, &owner, || panic!("resolved twice")).unwrap()));
+        let other = Arc::new(());
+        assert_eq!(*remembered(&slot, &other, || Some(Arc::new(2))).unwrap(), 2);
+        let gone = Arc::downgrade(&first);
+        drop(first);
+        assert!(gone.upgrade().is_none());
+        assert!(remembered(&slot, &owner, || None).is_none());
+        assert_eq!(*remembered(&slot, &owner, || Some(Arc::new(3))).unwrap(), 3);
+    }
+
+    #[test]
+    fn competing_misses_keep_the_same_program_until_the_address_is_reused() {
+        let mut known = Map::default();
+        let words: Arc<[u8]> = Arc::from([1]);
+        let owner = Arc::new(());
+        let slot = OnceLock::new();
+        let first = remembered(&slot, &owner, || publish(&mut known, 1, words.clone(), Some(Arc::new(42)))).unwrap();
+        let other = publish(&mut known, 1, words, Some(Arc::new(42))).unwrap();
+        assert!(Arc::ptr_eq(&first, &other));
+        drop((first, other));
+        assert_eq!(*remembered(&slot, &owner, || panic!("lost winner")).unwrap(), 42);
+        let next = publish(&mut known, 1, Arc::from([2]), Some(Arc::new(43))).unwrap();
+        assert_eq!(*next, 43);
+        assert!(remembered(&slot, &owner, || None).is_none());
+    }
+
+    #[test]
+    fn recorders_share_the_first_live_result() {
+        let slot = OnceLock::new();
+        let owner = Arc::new(());
+        let first = Arc::new(42);
+        let start = std::sync::Barrier::new(4);
+        std::thread::scope(|scope| {
+            for _ in 0..4 {
+                scope.spawn(|| {
+                    start.wait();
+                    let p = remembered(&slot, &owner, || Some(first.clone())).unwrap();
+                    assert!(Arc::ptr_eq(&p, &first));
+                    assert!(Arc::ptr_eq(&p, &remembered(&slot, &owner, || panic!("miss")).unwrap()));
+                });
+            }
+        });
+        assert_eq!(Arc::strong_count(&first), 1);
     }
 }

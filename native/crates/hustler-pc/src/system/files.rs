@@ -6,8 +6,11 @@
 //! The engine keeps every file open it has once opened, and knows it by an object ([`GameFile`]) that is made here. A packed file is cut into
 //! blocks, each packed for itself; a table at its beginning says where they are.
 
-use std::ffi::{CStr, c_char};
+use std::ffi::c_char;
+#[cfg(test)]
+use std::ffi::CStr;
 use std::io;
+#[cfg(test)]
 use std::os::windows::ffi::OsStrExt;
 use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use std::path::Path;
@@ -17,11 +20,18 @@ use std::time::Duration;
 
 use windows_sys::Win32::Foundation::{ERROR_HANDLE_EOF, GENERIC_READ, HANDLE, INVALID_HANDLE_VALUE};
 use windows_sys::Win32::Storage::FileSystem::{
-    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
+    BY_HANDLE_FILE_INFORMATION, CreateFileW, FILE_FLAG_NO_BUFFERING, FILE_SHARE_DELETE, FILE_SHARE_READ, FILE_SHARE_WRITE, GetFileAttributesW,
     GetFileInformationByHandle, INVALID_FILE_ATTRIBUTES, OPEN_EXISTING, ReOpenFile, ReadFile,
 };
+#[path = "file_api.rs"]
+pub(super) mod api;
+
 use windows_sys::Win32::System::IO::OVERLAPPED;
 use windows_sys::Win32::System::Threading::SetEvent;
+
+#[path = "../../../../../crates/larp-hle/src/modules/files/mount.rs"]
+mod paths;
+use paths::{PATH_CAP, SEPARATORS, VERBATIM};
 
 use super::imports::Ours;
 use super::reads::{self, Packing, Read, Source};
@@ -34,24 +44,26 @@ pub(super) struct Drive {
 
 impl Drive {
     pub(super) fn new(letter: u8, folder: &Path) -> Drive {
-        let mut folder: Vec<u16> = folder.as_os_str().encode_wide().collect();
+        let mut folder = paths::root_wide(folder);
         while folder.last().is_some_and(|&end| end == u16::from(b'\\') || end == u16::from(b'/')) {
             folder.pop();
         }
         Drive { letter, folder }
     }
 
-    /// A folder of this machine that the engine is told by its real path, so that it stands in no drive's place.
-    pub(super) fn only(folder: &Path) -> Drive {
-        Drive::new(0, folder)
+    /// The highest unused letter, keeping both fixed guest drives and all host drives.
+    /// Without a free letter we can still recognise the folder by its real path.
+    fn storage(folder: &Path, host: u32) -> Drive {
+        let letter = (b'd'..=b'z').rev().find(|&l| !matches!(l, b'g' | b't') && host & (1 << (l - b'a')) == 0);
+        Drive::new(letter.unwrap_or(0), folder)
     }
 
     /// Whether `path` is this folder or in it, by its real path. A drive's root does not count: it would hold every path of its letter.
-    fn holds(&self, path: &str) -> bool {
+    fn under(root: &[u16], path: &str) -> bool {
         let small = |c: char| if c == '/' { '\\' } else { c }.to_lowercase();
-        let folder = char::decode_utf16(self.folder.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
+        let folder = char::decode_utf16(root.iter().copied()).map(|c| c.unwrap_or(char::REPLACEMENT_CHARACTER));
         let mut path = path.chars().flat_map(small);
-        self.folder.len() > 2 && folder.flat_map(small).all(|c| path.next() == Some(c)) && matches!(path.next(), None | Some('\\'))
+        root.len() > 2 && folder.flat_map(small).all(|c| path.next() == Some(c)) && matches!(path.next(), None | Some('\\'))
     }
 }
 
@@ -68,24 +80,112 @@ fn spelled(path: &str) -> String {
     path.replace('/', "\\")
 }
 
-/// Where that is on this machine. (Which may have drives G: and T: of its own: what already begins with a real folder stays.)
-fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
-    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
-    let drive = match bare.as_bytes() {
-        [letter, b':', ..] => drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase()),
-        _ => None,
-    };
-    match drive {
-        Some(drive) if !drives.iter().any(|drive| drive.holds(bare)) => {
-            let rest = bare[2..].trim_start_matches('\\');
-            drive.folder.iter().copied().chain("\\".encode_utf16()).chain(rest.encode_utf16()).collect()
-        }
-        _ => spelled.encode_utf16().collect(),
-    }
+/// An already translated path can still need normalization. Prefer a nested storage root to its parent.
+fn translated<'a, 'b>(drives: &'a [Drive], bare: &'b str) -> Option<(&'a Drive, &'b str)> {
+    let roots = drives.iter().map(|drive| (drive, drive.folder.strip_prefix(&VERBATIM).unwrap_or(&drive.folder)));
+    let (drive, folder) = roots.filter(|(_, folder)| Drive::under(folder, bare)).max_by_key(|(_, folder)| folder.len())?;
+    // The matching prefix can differ in UTF-8 length from the folder after case folding.
+    let separators = folder.iter().filter(|c| SEPARATORS.contains(c)).count();
+    let tail = bare.match_indices('\\').nth(separators).map_or("", |(at, _)| &bare[at + 1..]);
+    Some((drive, tail))
 }
 
-fn drives() -> &'static [Drive] {
+fn real(drives: &[Drive], spelled: &str) -> Vec<u16> {
+    mapped(drives, spelled, false)
+}
+
+/// The engine has a fixed buffer. Host calls can use an extended path without taking space from it.
+fn mapped(drives: &[Drive], spelled: &str, engine: bool) -> Vec<u16> {
+    let bare = [r"\??\", r"\\?\", r"\?\"].iter().find_map(|start| spelled.strip_prefix(start)).unwrap_or(spelled);
+    let (drive, tail) = if let Some((drive, tail)) = translated(drives, bare) {
+        let needs_prefix = !engine && !spelled.starts_with(r"\\?\") && spelled.encode_utf16().count() >= paths::LONG;
+        if matches!(drive.letter, b'g' | b't') && !needs_prefix && !tail.split('\\').any(|part| matches!(part.trim_end_matches(' '), "." | "..")) {
+            return spelled.encode_utf16().collect();
+        }
+        (drive, tail)
+    } else if let [letter, b':', ..] = bare.as_bytes()
+        && let Some(drive) = drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase())
+    {
+        (drive, &bare[2..])
+    } else {
+        return spelled.encode_utf16().collect();
+    };
+    if !matches!(drive.letter, b'g' | b't') {
+        return storage_path(&drive.folder, tail);
+    }
+    if tail.split('\\').any(|part| part != ".." && part.trim_end_matches(' ') == "..") {
+        return Vec::new();
+    }
+    let mut root = drive.folder.clone();
+    if root.strip_prefix(&VERBATIM).unwrap_or(&root).len() == 2 && root.last() == Some(&u16::from(b':')) {
+        root.push(u16::from(b'\\'));
+    }
+    let tail: Vec<_> = tail.encode_utf16().collect();
+    if engine {
+        paths::push_tail(&mut root, &tail);
+        return root;
+    }
+    let mut path = paths::mounted_path(&[], &root, &tail);
+    path.pop(); // Native appends a single terminator at each call site.
+    path
+}
+
+/// Resolve parents inside the virtual drive before passing the name to Windows.
+fn storage_path(root: &[u16], tail: &str) -> Vec<u16> {
+    let mut parts = Vec::new();
+    for part in tail.split('\\') {
+        match part {
+            "" | "." => {}
+            ".." => {
+                if parts.pop().is_none() {
+                    return Vec::new();
+                }
+            }
+            _ if part.contains(':') || part.trim_end_matches(' ') == ".." => return Vec::new(),
+            _ => parts.push(part),
+        }
+    }
+    let mut path = root.to_vec();
+    for part in parts {
+        path.push(u16::from(b'\\'));
+        path.extend(part.encode_utf16());
+    }
+    if path.len() == root.len() || tail.ends_with('\\') {
+        path.push(u16::from(b'\\'));
+    }
+    path
+}
+
+pub(super) fn drives() -> &'static [Drive] {
+    #[cfg(test)]
+    DRIVES.get_or_init(|| {
+        let game = super::game();
+        [Drive::new(b'g', &game.folder), Drive::new(b't', &game.temporary), Drive::storage(&game.storage, 0)]
+    });
     DRIVES.get().map_or(&[], |drives| drives)
+}
+
+/// Media paths use the engine's mounts without its fixed buffer limit.
+/// Relative names always start at the game root, even if the host drive is G: too.
+pub(super) fn media_path(drives: &[Drive], name: &str) -> Vec<u16> {
+    let Some((letter, tail)) = name.split_once(':') else {
+        return drives.iter().find(|drive| drive.letter == b'g').map_or_else(Vec::new, |game| storage_path(&game.folder, name));
+    };
+    if let Some((root, rest)) = translated(drives, name) {
+        return storage_path(&root.folder, rest);
+    }
+    if let [letter] = letter.as_bytes()
+        && let Some(drive) = drives.iter().find(|drive| drive.letter == letter.to_ascii_lowercase())
+    {
+        return storage_path(&drive.folder, tail);
+    }
+    name.encode_utf16().collect()
+}
+
+/// The storage service can publish only the root already installed in the engine's path translator.
+pub(super) fn mount(root: &Path) -> Option<char> {
+    let storage = drives().get(2)?;
+    (storage.letter != 0 && root == super::game().storage).then(|| char::from(storage.letter.to_ascii_uppercase()))
 }
 
 /// A file that is open for reading at any place, by any number of threads at once.
@@ -101,7 +201,7 @@ pub(super) struct File {
 }
 
 const SHARE: u32 = FILE_SHARE_READ | FILE_SHARE_WRITE | FILE_SHARE_DELETE;
-/// As many idle handles as the maximum number of reading threads.
+/// Keep a bounded pool even when helpers join the regular readers.
 const SPARES: usize = 6;
 
 struct Readers {
@@ -177,6 +277,33 @@ impl File {
         Ok(())
     }
 
+    /// Retry a damaged block without the Windows file cache. Reopen the same file even if its path was replaced.
+    pub(super) fn from_drive(&self, at: u64, bytes: usize) -> io::Result<Vec<u8>> {
+        const SECTOR: usize = 4096;
+        if bytes as u64 > self.bytes.saturating_sub(at) {
+            return Err(io::ErrorKind::UnexpectedEof.into());
+        }
+        let before = (at % SECTOR as u64) as usize;
+        let len = (before + bytes).next_multiple_of(SECTOR);
+        let source = self.readers.lock().unwrap_or_else(|e| e.into_inner()).source.clone();
+        let handle = another(&source, FILE_FLAG_NO_BUFFERING)?;
+        // Unbuffered reads require an aligned offset, length and destination.
+        let mut buffer = vec![0u8; len + SECTOR - 1];
+        let start = buffer.as_ptr().align_offset(SECTOR);
+        let aligned = &mut buffer[start..start + len];
+        let mut done = 0;
+        while done < before + bytes {
+            let n = read_at(&handle, at - before as u64 + done as u64, &mut aligned[done..])?;
+            done += n;
+            if done < before + bytes && (n == 0 || !n.is_multiple_of(SECTOR)) {
+                return Err(io::ErrorKind::UnexpectedEof.into());
+            }
+        }
+        buffer.copy_within(start + before..start + before + bytes, 0);
+        buffer.truncate(bytes);
+        Ok(buffer)
+    }
+
     fn some(&self, at: u64, out: &mut [u8]) -> io::Result<usize> {
         let readers = self.readers.lock().unwrap_or_else(|e| e.into_inner());
         // Reader clones are issued only under this lock. Use a free handle
@@ -200,7 +327,7 @@ impl File {
 
         // Concurrent synchronous reads on one handle serialize. Reopen
         // the original file even if it has since been renamed.
-        let Some(handle) = another(&source) else {
+        let Ok(handle) = another(&source, 0) else {
             // A filesystem may refuse a second handle. Each read still supplies its own offset.
             return read_at(&source, at, out);
         };
@@ -213,11 +340,14 @@ impl File {
     }
 }
 
-fn another(source: &OwnedHandle) -> Option<OwnedHandle> {
+fn another(source: &OwnedHandle, flags: u32) -> io::Result<OwnedHandle> {
     // SAFETY: the source is a live CreateFileW handle with the same access and sharing mode.
-    let raw = unsafe { ReOpenFile(source.as_raw_handle(), GENERIC_READ, SHARE, 0) };
+    let raw = unsafe { ReOpenFile(source.as_raw_handle(), GENERIC_READ, SHARE, flags) };
+    if raw == INVALID_HANDLE_VALUE {
+        return Err(io::Error::last_os_error());
+    }
     // SAFETY: only a new, successful handle is adopted.
-    (raw != INVALID_HANDLE_VALUE).then(|| unsafe { OwnedHandle::from_raw_handle(raw) })
+    Ok(unsafe { OwnedHandle::from_raw_handle(raw) })
 }
 
 fn read_at(handle: &OwnedHandle, at: u64, out: &mut [u8]) -> io::Result<usize> {
@@ -427,16 +557,21 @@ fn listed(what: std::fmt::Arguments) {
 /// # Safety
 /// `path` is nothing or a text with an end.
 unsafe fn path_of(path: *const c_char) -> Option<String> {
-    // SAFETY: by the contract.
-    (!path.is_null()).then(|| spelled(&unsafe { CStr::from_ptr(path) }.to_string_lossy()))
+    if path.is_null() {
+        return None;
+    }
+    // SAFETY: the caller provides a terminated path. Stop at Normal's scan limit.
+    let len = (0..PATH_CAP).find(|&i| unsafe { *path.add(i) } == 0)?;
+    let name = unsafe { std::slice::from_raw_parts(path.cast::<u8>(), len) };
+    std::str::from_utf8(name).ok().map(spelled)
 }
 
 /// The engine wants a path as Windows has it, into its room of [`ROOM`] words.
 extern "system" fn path(out: *mut u16, path: *const c_char) -> *mut u16 {
     // SAFETY: the engine's text.
-    let mut there = unsafe { path_of(path) }.map(|path| real(drives(), &path)).unwrap_or_default();
+    let mut there = unsafe { path_of(path) }.map(|path| mapped(drives(), &path, true)).unwrap_or_default();
     if there.len() >= ROOM {
-        said(format_args!("a path is too long for the engine: {}", String::from_utf16_lossy(&there)));
+        said(format_args!("a path is too long for the engine: {} words", there.len()));
         there.clear();
     }
     there.push(0);
@@ -487,29 +622,50 @@ unsafe fn wide(text: *const u16) -> String {
     if text.is_null() {
         return String::new();
     }
-    // SAFETY: the caller's.
-    unsafe { String::from_utf16_lossy(std::slice::from_raw_parts(text, (0..).take_while(|&i| *text.add(i) != 0).count())) }
+    // SAFETY: the caller provides a terminated path. Stop at Normal's scan limit.
+    let Some(len) = (0..PATH_CAP).find(|&i| unsafe { *text.add(i) } == 0) else { return String::new() };
+    unsafe { String::from_utf16(std::slice::from_raw_parts(text, len)) }.unwrap_or_default()
 }
 
 extern "C" fn about(name: *const u16, out: *mut std::ffi::c_void) -> i32 {
     // SAFETY: the game's text.
-    of_c!("_wstat64": extern "C" fn(*const u16, *mut std::ffi::c_void) -> i32)(there(&unsafe { wide(name) }).as_ptr(), out)
+    let name = there(&unsafe { wide(name) });
+    if name.len() <= 1 {
+        return -1;
+    }
+    of_c!("_wstat64": extern "C" fn(*const u16, *mut std::ffi::c_void) -> i32)(name.as_ptr(), out)
 }
 
 extern "C" fn remove(name: *const c_char) -> i32 {
-    of_c!("_wremove": extern "C" fn(*const u16) -> i32)(there(&super::text(name).unwrap_or_default()).as_ptr())
+    // SAFETY: the game's text.
+    let Some(name) = (unsafe { path_of(name) }) else { return -1 };
+    let name = there(&name);
+    if name.len() <= 1 {
+        return -1;
+    }
+    of_c!("_wremove": extern "C" fn(*const u16) -> i32)(name.as_ptr())
 }
 
 type Stream = *mut std::ffi::c_void;
 
 extern "C" fn open_wide(name: *const u16, how: *const u16) -> Stream {
     // SAFETY: the game's text.
-    of_c!("_wfopen": extern "C" fn(*const u16, *const u16) -> Stream)(there(&unsafe { wide(name) }).as_ptr(), how)
+    let name = there(&unsafe { wide(name) });
+    if name.len() <= 1 {
+        return std::ptr::null_mut();
+    }
+    of_c!("_wfopen": extern "C" fn(*const u16, *const u16) -> Stream)(name.as_ptr(), how)
 }
 
 extern "C" fn open_stream(name: *const c_char, how: *const c_char) -> Stream {
+    // SAFETY: the game's text.
+    let Some(name) = (unsafe { path_of(name) }) else { return std::ptr::null_mut() };
+    let name = there(&name);
+    if name.len() <= 1 {
+        return std::ptr::null_mut();
+    }
     let how: Vec<u16> = super::text(how).unwrap_or_default().encode_utf16().chain([0]).collect();
-    of_c!("_wfopen": extern "C" fn(*const u16, *const u16) -> Stream)(there(&super::text(name).unwrap_or_default()).as_ptr(), how.as_ptr())
+    of_c!("_wfopen": extern "C" fn(*const u16, *const u16) -> Stream)(name.as_ptr(), how.as_ptr())
 }
 
 /// Whether a file is there: what the engine's settings ask for one by its name in the engine's own way.
@@ -613,7 +769,10 @@ extern "system" fn end() {}
 /// # Safety
 /// `base` is where the game's program is mapped, of the build this is for, and nothing of it runs yet.
 pub(super) unsafe fn install(base: usize, folder: &Path, temporary: &Path, storage: &Path) -> Result<(), String> {
-    if DRIVES.set([Drive::new(b'g', folder), Drive::new(b't', temporary), Drive::only(storage)]).is_err() {
+    // SAFETY: no arguments. If Windows cannot report the host drives, reserve every letter.
+    let host = unsafe { windows_sys::Win32::Storage::FileSystem::GetLogicalDrives() };
+    let kept = Drive::storage(storage, if host == 0 { u32::MAX } else { host });
+    if DRIVES.set([Drive::new(b'g', folder), Drive::new(b't', temporary), kept]).is_err() {
         return Err("the game's files are installed already".into());
     }
     let replace = |what: &str, rva: usize, entry: &[u8], ours: usize| {

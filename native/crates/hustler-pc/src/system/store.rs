@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-27. Skip copies beyond the texture store limit, following skuzadev's BCPack check (GPL-3.0-or-later).
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/24754871783a134110ea862a16dcecf138ea1ec8
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d0456a4f39fedc2bfb8a3a0258f21769a1c33e22
 //! Textures as they are once unpacked, kept from one run of the game to the next (docs/PC_SYSTEM.md, "Files"): reading them again is quicker than
 //! unpacking them.
 //!
@@ -87,17 +90,28 @@ impl Place {
         let place = Place { at: u64::from(word(KEY)) | u64::from(word(KEY + 4)) << 32, name: word(KEY + 8), bytes: word(KEY + 12), sum: word(KEY + 16) };
         (crc32(0, &entry[..ENTRY - 4]) == word(ENTRY - 4)).then_some((Key(entry[..KEY].try_into().ok()?), place))
     }
-
-    fn head(&self, key: &Key, name: &str) -> Vec<u8> {
-        [&MARK.to_le_bytes(), &self.name.to_le_bytes(), &key.0[..], name.as_bytes()].concat()
-    }
 }
 
-/// One to be written.
+/// With an empty payload this gives just the head for checking a read.
+fn record(key: &Key, name: &str, bytes: &[u8]) -> Vec<u8> {
+    [&MARK.to_le_bytes(), &(name.len() as u32).to_le_bytes(), &key.0[..], name.as_bytes(), bytes].concat()
+}
+
+/// One complete record. Only the payload counts towards the queue limit.
 struct New {
     key: Key,
-    name: Box<str>,
-    bytes: Vec<u8>,
+    name: usize,
+    record: Vec<u8>,
+}
+
+impl New {
+    fn of(key: Key, name: &str, bytes: &[u8]) -> Self {
+        Self { key, name: name.len(), record: record(&key, name, bytes) }
+    }
+
+    fn bytes(&self) -> &[u8] {
+        &self.record[HEAD + self.name..]
+    }
 }
 
 /// The two files, and where each ends.
@@ -123,6 +137,8 @@ pub(super) struct Store {
     files: Mutex<Files>,
     /// So many bytes of data, and no more.
     most: u64,
+    /// The file only grows. A stale value can admit an extra copy, but the writer checks the actual end again.
+    remaining: AtomicU64,
     folder: PathBuf,
     new: AtomicU64,
 }
@@ -208,6 +224,7 @@ impl Store {
             more: Condvar::new(),
             files: Mutex::new(Files { data, index, ends }),
             most,
+            remaining: AtomicU64::new(most.saturating_sub(ends[0])),
             folder: folder.to_owned(),
             new: AtomicU64::new(0),
         })
@@ -224,7 +241,7 @@ impl Store {
         let right = bytes <= out.len()
             && place.name as usize == name.len()
             && self.data.read(place.at, there).is_ok()
-            && there[..all - bytes] == place.head(key, name)
+            && there[..all - bytes] == record(key, name, &[])
             && crc32(0, &there[all - bytes..]) == place.sum;
         if !right {
             self.known.write().unwrap_or_else(|e| e.into_inner()).remove(key);
@@ -236,6 +253,9 @@ impl Store {
 
     /// Keeps these for the next time, if there is time to write them.
     pub(super) fn keep(&self, key: Key, name: &str, bytes: &[u8]) {
+        if (HEAD + name.len() + bytes.len()) as u64 > self.remaining.load(Relaxed) {
+            return;
+        }
         {
             let mut queue = lock(&self.queue);
             if queue.bytes + bytes.len() > WAITING {
@@ -243,7 +263,7 @@ impl Store {
             }
             queue.bytes += bytes.len();
         }
-        let new = New { key, name: name.into(), bytes: bytes.to_vec() };
+        let new = New::of(key, name, bytes);
         lock(&self.queue).new.push_back(new);
         self.more.notify_one();
     }
@@ -258,7 +278,7 @@ impl Store {
                 }
                 queue.new.drain(..).collect()
             };
-            let bytes: usize = new.iter().map(|new| new.bytes.len()).sum();
+            let bytes: usize = new.iter().map(|new| new.bytes().len()).sum();
             let written = self.write(&new);
             drop(new);
             if let Err(why) = written {
@@ -278,19 +298,22 @@ impl Store {
         let mut files = lock(&self.files);
         let mut end = files.ends[0];
         let (mut entries, mut places, mut keys) = (Vec::new(), Vec::new(), HashSet::new());
-        for New { key, name, bytes } in new {
-            let place = Place { at: end, name: name.len() as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
-            let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(key) || !keys.insert(*key);
-            if there || end + place.all() as u64 > self.most {
+        for item in new {
+            let key = item.key;
+            let there = self.known.read().unwrap_or_else(|e| e.into_inner()).contains_key(&key) || !keys.insert(key);
+            if there || end + item.record.len() as u64 > self.most {
                 continue;
             }
-            write_at(&files.data, &[&place.head(key, name)[..], bytes].concat(), end)?;
-            end += place.all() as u64;
-            entries.extend_from_slice(&place.entry(key));
-            places.push((*key, place));
+            let bytes = item.bytes();
+            let place = Place { at: end, name: item.name as u32, bytes: bytes.len() as u32, sum: crc32(0, bytes) };
+            write_at(&files.data, &item.record, end)?;
+            end += item.record.len() as u64;
+            entries.extend_from_slice(&place.entry(&key));
+            places.push((key, place));
         }
         write_at(&files.index, &entries, files.ends[1])?;
         files.ends = [end, files.ends[1] + entries.len() as u64];
+        self.remaining.store(self.most.saturating_sub(end), Relaxed);
         self.new.fetch_add(places.len() as u64, Relaxed);
         self.known.write().unwrap_or_else(|e| e.into_inner()).extend(places);
         Ok(())

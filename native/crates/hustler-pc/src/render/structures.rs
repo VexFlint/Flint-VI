@@ -1,3 +1,5 @@
+// VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
 // VODKA Continued, 2026-12-26. Adapted from hungryshark (HungrySharkNet), Darner #1192, GPL-3.0-or-later.
 // https://git.gtahub.st/TrustNo1/Darner/pulls/1192 at 483874ab00e6784d7c228a741975ae241c60a3ad
 //! The recorder's part of [`super::super::rays`]: structures are built, brought up to date, made smaller, and bound.
@@ -61,6 +63,34 @@ struct Build {
     notes: u64,
     /// Where on the bench its smaller size goes, and the engine's buffer for that.
     size: Option<(u64, usize)>,
+}
+
+impl Batch {
+    /// Instances can reference any bottom-level structure. Finish the
+    /// preceding level before reading it or rebuilding what it reads.
+    fn conflicts(&self, to: u64, top: bool) -> bool {
+        self.builds.first().is_some_and(|b| (b.of.kind == TOP) != top) || self.builds.iter().any(|b| b.to == to)
+    }
+}
+
+#[test]
+fn dependent_levels_need_separate_batches() {
+    for top in [false, true] {
+        let mut batch = Batch::default();
+        assert!(!batch.conflicts(256, top));
+        batch.builds.push(Build {
+            to: 256,
+            of: Inputs::new(if top { TOP } else { 1 }, 0, 1, 0),
+            again: false,
+            instances: 0,
+            geometries: Vec::new(),
+            notes: 0,
+            size: None,
+        });
+        assert!(batch.conflicts(256, top));
+        assert!(!batch.conflicts(512, top));
+        assert!(batch.conflicts(512, !top));
+    }
 }
 
 /// An address on the card as our programs take one: on 16 bytes, and what is left of it.
@@ -137,23 +167,27 @@ impl Recorder {
         }
     }
 
-    /// The structure an entry of a table names. One that was never built is one with nothing in it.
+    /// The structure an entry of a table names. One that was never built is one with nothing in it, or `None` where the card may hang in that
+    /// ([`Rays::waits_for_built`](super::super::rays::Rays)).
     ///
     /// # Safety
     /// As [`Recorder::begin`].
-    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> u64 {
+    pub(super) unsafe fn structure_of(&mut self, n: usize, i: usize, entry: u32) -> Option<u64> {
         let r = self.shared();
         // SAFETY: the caller's.
         match unsafe { self.structure_named(n, i, entry) } {
-            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => at,
+            Some(at) if r.rays.at(at).is_some_and(|(_, built)| built.is_some()) => Some(at),
             // (Nothing is shown there, or nobody built it.)
             other => {
                 if let Some(at) = other
                     && r.rays.on()
                 {
                     r.why_of("a structure for rays that was not built", || format!("{at:#x}"));
+                    if r.rays.waits_for_built && r.rays.holds(at) {
+                        return None;
+                    }
                 }
-                r.rays.nothing
+                Some(r.rays.nothing)
             }
         }
     }
@@ -298,12 +332,12 @@ impl Recorder {
         let descriptions = if top { 64 * u64::from(job.of.count) } else { 0 };
         let needs = notes + 512 + descriptions + geometries.iter().map(|g| g.unpacked().iter().sum::<u64>()).sum::<u64>();
         // SAFETY: the caller's.
-        unsafe { self.make_room(batch, needs, job.to) }?;
+        unsafe { self.make_room(batch, needs, job.to, top) }?;
         let mut build = Build { to: job.to, of: job.of, again, instances, geometries: Vec::with_capacity(geometries.len()), notes: 0, size: None };
         let triangles: u32 = geometries.iter().map(Geometry::triangles).sum();
         let kept = if top { 4 * u64::from(job.of.count) } else { 4 * (geometries.len() as u64 + 2) + 36 * u64::from(triangles) };
-        let is = Built { flags: job.of.wanted(), sum, small: again && before.is_some_and(|b| b.small) };
-        let place = all.built(job.to, is, kept, top);
+        let is = Built { flags: job.of.wanted(), sum, top, small: again && before.is_some_and(|b| b.small) };
+        let place = all.built(job.to, is, kept);
 
         let mut first = 0;
         for (i, (g, &[mut numbers_at, mut corners_at])) in geometries.iter().zip(&places).enumerate() {
@@ -393,6 +427,8 @@ impl Recorder {
             }
             let at = u64::from(d[14]) | u64::from(d[15]) << 32;
             let bad = match r.rays.at(at) {
+                _ if at == job.to => Some("an instance of the structure being built"),
+                Some((_, Some(built))) if built.top => Some("an instance of another top-level structure"),
                 Some((_, Some(built))) if built.flags & !0x3f == 0 => None,
                 Some((_, Some(_))) => Some("an instance of a structure with odd flags"),
                 Some((_, None)) => Some("an instance of a structure nobody built"),
@@ -416,9 +452,9 @@ impl Recorder {
     }
 
     /// Sees to it that the bench has room for a build. (`to`: what is built there twice is built one after the other.)
-    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64) -> Result<(), String> {
+    unsafe fn make_room(&mut self, batch: &mut Batch, bytes: u64, to: u64, top: bool) -> Result<(), String> {
         let full = self.bench.as_ref().is_none_or(|b| b.used + bytes > b.bytes);
-        if full || batch.builds.iter().any(|b| b.to == to) {
+        if full || batch.conflicts(to, top) {
             // SAFETY: the caller's.
             unsafe { self.finish(batch) };
         }
@@ -444,6 +480,7 @@ impl Recorder {
         if batch.builds.is_empty() {
             return;
         }
+        debug_assert!(batch.builds.iter().all(|b| b.of.kind == batch.builds[0].of.kind), "mixed build levels without a barrier");
         let r = self.shared();
         let list = self.list();
         self.mark(clock::STRUCTURES, || "structures for rays".into());

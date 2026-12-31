@@ -2600,4 +2600,7 @@ export default {
   "shader-replace uses 9-bit tiles (build {0}). This custom/dev flint-vi.exe has no matching stamp. Builds based on VODKA v0.8.1 or older cause horizontal shadow striping. If lighting looks wrong, restore the official flint-vi.exe from this release.": "shader-replace 使用 9 位元圖塊（組建 {0}）。此自訂或開發版 flint-vi.exe 缺少相符的組建標記。以 VODKA v0.8.1 或更早版本為基礎的程式會導致陰影出現橫紋。若光照異常，請還原本發行版本的官方 flint-vi.exe。",
   "Incompatible lighting-tile shaders: the shader-replace folder is from an older release and uses an 8-bit tile layout. This flint-vi.exe uses a 9-bit wide-tile layout. Mixing them causes horizontal shadow striping and broken lighting. Restore flint-vi.exe and shader-replace/ together from the same complete Flint release.": "shader-replace 資料夾來自舊版本，其 8 位元圖塊與此 flint-vi.exe 的 9 位元圖塊不相容。混用會導致陰影出現橫紋和光照異常。請從同一個完整的 Flint 發行套件還原 flint-vi.exe 和 shader-replace/。",
   "Use owner/repo or an HTTPS repository URL on github.com or codeberg.org.": "請輸入 owner/repo 或 github.com 或 codeberg.org 上儲存庫的 HTTPS 網址。",
+  "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.": "遊戲停止回應。遊戲尋找控制器時，有一個 USB 或藍牙裝置沒有回應。",
+  "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.": "拔除不需要的 USB 裝置並中斷藍牙裝置，然後逐一重新連接。",
+  "Include launcher.log and your runner, Proton and vkd3d-proton versions in the report.": "請在回報中附上 launcher.log，以及執行器、Proton 和 vkd3d-proton 的版本。",
 } satisfies Record<string, string>

@@ -17,7 +17,9 @@ pub(super) struct Frames {
     attempt: u32,
     /// Tenths of a frame per second: real frames, none that frame generation adds.
     rates: Vec<u16>,
-    /// Megabytes the runtime's pools held, with the number of rates before each.
+    /// Index for pool readings, absent when the latest rate was skipped.
+    active_rate: Option<usize>,
+    /// Megabytes the runtime's pools held, paired with the gameplay rate index.
     memory: Vec<(usize, u32)>,
 }
 
@@ -54,17 +56,19 @@ impl Frames {
         if attempt != self.attempt {
             *self = Self { attempt, ..Self::default() };
         }
-        if let Some((rate, draws)) = rate
-            && draws >= LEAST_DRAWS
-            && self.rates.len() < MOST
-        {
-            self.rates.push(rate);
+        if let Some((rate, draws)) = rate {
+            let index = self.rates.len();
+            self.active_rate = if draws >= LEAST_DRAWS && index < MOST {
+                self.rates.push(rate);
+                Some(index)
+            } else {
+                None
+            };
         }
-        if let Some(pools) = pools
-            && !self.rates.is_empty()
+        if let (Some(index), Some(pools)) = (self.active_rate, pools)
             && self.memory.len() < MOST
         {
-            self.memory.push((self.rates.len() - 1, pools));
+            self.memory.push((index, pools));
         }
     }
 
@@ -154,6 +158,45 @@ mod tests {
              Last minute: 30 30 30 30 30 30 30 30 30 30 30 30\n  \
              Video memory in our pools (GB), peak 4.0, highest of each part: 1.0 4.0\n"
         );
+    }
+
+    #[test]
+    fn menu_memory_is_skipped_until_gameplay_resumes() {
+        let mut frames = Frames::default();
+        frames.record(1, &line(60.0, 5132));
+        frames.record(1, &memory(1000));
+        frames.record(1, &line(120.0, 1));
+        frames.record(1, &memory(8168));
+        assert!(text(&frames).ends_with("peak 1.0, highest of each part: 1.0\n"));
+
+        frames.record(1, &line(30.0, LEAST_DRAWS));
+        frames.record(1, "unrelated log line");
+        frames.record(1, &memory(2024));
+        assert_eq!(frames.memory, [(0, 1024), (1, 2048)]);
+    }
+
+    #[test]
+    fn memory_in_a_new_attempt_waits_for_gameplay() {
+        let mut frames = Frames::default();
+        frames.record(1, &line(60.0, 5132));
+        frames.record(2, &memory(8168));
+        assert!(frames.memory.is_empty());
+        frames.record(2, &line(30.0, 5132));
+        frames.record(2, &memory(1000));
+        assert_eq!(frames.memory, [(0, 1024)]);
+    }
+
+    #[test]
+    fn memory_after_the_rate_limit_does_not_change_the_last_interval() {
+        let mut frames = Frames::default();
+        let gameplay = line(60.0, 5132);
+        for _ in 0..MOST {
+            frames.record(1, &gameplay);
+        }
+        frames.record(1, &memory(1000));
+        frames.record(1, &gameplay);
+        frames.record(1, &memory(8168));
+        assert_eq!(frames.memory, [(MOST - 1, 1024)]);
     }
 
     #[test]

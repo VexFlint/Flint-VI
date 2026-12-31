@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-27. Skip unsupported native adapters before shader preparation.
 //! The host GPU: one D3D12 device, two queues (`crate::queues`: the title's
 //! graphics queue and the layer's own work on one, the title's compute
 //! queues on the other), and a window to present on.
@@ -1997,29 +1998,33 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
 struct DeviceFailure {
     error: windows::core::Error,
     missing_barriers: bool,
+    startup_limit: Option<&'static str>,
     /// What the native renderer needs and the adapter does not offer, as `capabilities.rs` words it.
     lacking: Vec<&'static str>,
 }
 
 impl From<windows::core::Error> for DeviceFailure {
     fn from(error: windows::core::Error) -> Self {
-        Self { error, missing_barriers: false, lacking: Vec::new() }
+        Self { error, missing_barriers: false, startup_limit: None, lacking: Vec::new() }
     }
 }
 
 impl DeviceFailure {
     // A bad process-wide Agility SDK configuration remains actionable even
-    // if the next adapter fails a separate feature check. So does what the
-    // first adapter measured against the list lacks: it is the preferred
-    // one. A usable adapter still wins over any previous errors.
+    // if the next adapter fails a separate check. Otherwise keep the first
+    // specific rejection. A usable adapter still wins over any errors.
     fn remember(self, last: &mut Option<Self>) {
         let sdk = |e: &Self| e.error.code().0 as u32 == 0x887e_0003;
-        if !last.as_ref().is_some_and(|e| sdk(e) || (!e.lacking.is_empty() && !sdk(&self))) {
+        let specific = |e: &Self| e.startup_limit.is_some() || !e.lacking.is_empty();
+        if !last.as_ref().is_some_and(|e| sdk(e) || (specific(e) && !sdk(&self))) {
             *last = Some(self);
         }
     }
 
     fn startup_message(&self) -> String {
+        if let Some(reason) = self.startup_limit {
+            return reason.into();
+        }
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
@@ -2107,6 +2112,35 @@ mod device_startup_tests {
         assert!(check_barrier_support(Ok(true)).is_ok());
     }
 
+    #[cfg(feature = "packmaker")]
+    #[test]
+    fn native_startup_limit_preserves_other_devices_and_sdk_errors() {
+        let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..Default::default() };
+        for (c, unit) in desc.Description.iter_mut().zip("Radeon RX 6700 XT".encode_utf16()) {
+            *c = unit;
+        }
+        let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, ..Default::default() };
+        let allow = |_: &u32, vendor, _| Ok((vendor, false));
+        let picked = try_adapters(vec![(1, desc)], HostUse::Gameplay, allow).ok().unwrap();
+        assert_eq!(picked.0, 0x1002);
+
+        let prepare = HostUse::ShaderPreparation;
+        let picked = try_adapters(vec![(1, desc), (2, other)], prepare, |id, vendor, usage| {
+            assert_eq!(*id, 2, "the blocked GPU must not reach device creation");
+            allow(id, vendor, usage)
+        });
+        assert_eq!(picked.ok().unwrap().0, 0x10de);
+        let rejected = |code| {
+            try_adapters::<_, ()>(vec![(1, desc), (2, other)], prepare, |id, _, _| {
+                assert_eq!(*id, 2);
+                Err(failure(code))
+            }).err().unwrap()
+        };
+        let message = rejected(0x8000_4005).startup_message();
+        assert!(message.contains("RX 6000") && message.contains("Legacy"));
+        assert_eq!(rejected(0x887e_0003).error.code().0 as u32, 0x887e_0003);
+    }
+
     #[test]
     fn a_later_adapter_rejection_preserves_the_sdk_failure() {
         let mut last = None;
@@ -2162,9 +2196,26 @@ fn select_device(usage: HostUse) -> Result<SelectedDevice, DeviceFailure> {
         adapters.sort_by_key(|(_, desc)| std::cmp::Reverse(desc.DedicatedVideoMemory));
     }
 
+    try_adapters(adapters, usage, checked_device)
+}
+
+fn try_adapters<A, D>(
+    adapters: Vec<(A, DXGI_ADAPTER_DESC1)>,
+    usage: HostUse,
+    probe: impl Fn(&A, u32, HostUse) -> Result<(D, bool), DeviceFailure>,
+) -> Result<(D, A, DXGI_ADAPTER_DESC1), DeviceFailure> {
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
-        match checked_device(&adapter, desc.VendorId, usage) {
+        #[cfg(feature = "packmaker")]
+        if usage == HostUse::ShaderPreparation
+            && let Some(reason) = native_capabilities::native_startup_limit(desc.VendorId, &desc.Description)
+        {
+            tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, reason, "host device: skipping unsupported native adapter");
+            let error = windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, reason);
+            DeviceFailure { startup_limit: Some(reason), ..DeviceFailure::from(error) }.remember(&mut last_error);
+            return None;
+        }
+        match probe(&adapter, desc.VendorId, usage) {
             Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
             Err(error) => {
                 tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, error = %error.error, "host device: skipping unsupported adapter");
@@ -2244,6 +2295,23 @@ mod native_capabilities {
     }
 }
 
+/// A device from the Direct3D runtime in `folder`. `vodka-native.exe` names one on Windows 10, whose own has no shader model 6.6 and no enhanced
+/// barriers. (As the launcher does it, `dxr.rs`. The exports `D3D12SDKVersion` and `D3D12SDKPath` would take one folder, on every Windows.)
+#[cfg(feature = "packmaker")]
+fn device_from(folder: &str, adapter: &IDXGIAdapter1) -> windows::core::Result<Option<ID3D12Device>> {
+    let folder = std::ffi::CString::new(folder).map_err(|_| windows::core::Error::from(windows::Win32::Foundation::E_INVALIDARG))?;
+    let mut device = None;
+    // SAFETY: owned COM objects; the path is a string of ours that lives through the call.
+    unsafe {
+        let mut config: Option<ID3D12SDKConfiguration1> = None;
+        D3D12GetInterface(&CLSID_D3D12SDKConfiguration, &mut config)?;
+        let config = config.ok_or_else(windows::core::Error::empty)?;
+        let factory: ID3D12DeviceFactory = config.CreateDeviceFactory(620, windows::core::PCSTR(folder.as_ptr().cast()))?;
+        factory.CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)?;
+    }
+    Ok(device)
+}
+
 fn checked_device(
     adapter: &IDXGIAdapter1,
     vendor: u32,
@@ -2255,8 +2323,15 @@ fn checked_device(
     // SAFETY: a hardware adapter and feature buffers of the indicated sizes.
     unsafe {
         let mut device: Option<ID3D12Device> = None;
-        D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
-            .inspect_err(|error| tracing::warn!(%error, "host device: D3D12CreateDevice failed"))?;
+        #[cfg(feature = "packmaker")]
+        if let Some(folder) = (usage == HostUse::ShaderPreparation).then(|| std::env::var("VODKA_NATIVE_D3D12").ok()).flatten() {
+            device = device_from(&folder, adapter)
+                .inspect_err(|error| tracing::warn!(%error, "host device: no device from the Direct3D runtime in {folder}"))?;
+        }
+        if device.is_none() {
+            D3D12CreateDevice(adapter, D3D_FEATURE_LEVEL_12_0, &mut device)
+                .inspect_err(|error| tracing::warn!(%error, "host device: D3D12CreateDevice failed"))?;
+        }
         let device = device.ok_or_else(windows::core::Error::empty)?;
         let mut sm = D3D12_FEATURE_DATA_SHADER_MODEL { HighestShaderModel: D3D_SHADER_MODEL_6_6 };
         device.CheckFeatureSupport(D3D12_FEATURE_SHADER_MODEL, (&raw mut sm).cast(), size_of_val(&sm) as u32)
@@ -2689,6 +2764,7 @@ fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), Devic
              the layer requires",
         ),
         missing_barriers: true,
+        startup_limit: None,
         lacking: Vec::new(),
     })
 }

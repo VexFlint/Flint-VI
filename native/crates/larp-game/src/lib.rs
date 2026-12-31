@@ -5,6 +5,9 @@
 pub mod hooks;
 pub mod mips;
 pub mod prompts;
+// Share F10's option vocabulary, independent of Normal's GPU and HLE crates.
+#[path = "../../../../crates/larp-game/src/settings.rs"]
+pub mod normal;
 pub mod settings;
 pub mod sgd5;
 pub mod subrender;

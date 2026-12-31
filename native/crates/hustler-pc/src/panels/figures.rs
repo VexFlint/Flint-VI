@@ -1,173 +1,167 @@
-//! How the game runs, in a corner of the picture: how long its frames take, and what they cost the PC.
-use super::page::*;
+// VODKA Continued, 2026-12-28. Use skuzadev's grouped VRAM and transfer readings (47fa12ac).
+// VODKA Continued, 2026-12-28. Adapt ClemEsBot1's shared F9 panel and advice (a0c9b4d9, 0f4c4eb4).
+// VODKA Continued, 2026-12-28. Show F9 with the normal renderer's own panel (larp-overlay), and name this renderer on it.
+// VODKA Continued, 2026-12-27. Label the effective VRAM budget on F9.
+//! How the game runs, in a corner of the picture: the panel is the one the normal renderer shows (`larp-overlay`), with this renderer's numbers.
+use larp_overlay::perf::{Cpu, FrameGeneration, FrameWarp, Full, Lows, Pipelines};
+use larp_overlay::{Limiter, PerfView, Picture, Size, Vram};
 
 /// The numbers. Whatever is not known has no line.
 #[derive(Clone, Default, Debug)]
 pub(super) struct Figures {
     /// How long a frame took on average in the last second (milliseconds, as all of them here).
     pub(super) frame: Option<f32>,
-    /// So many frames the screen gets for one of the engine's, where the card generates some between them.
-    pub(super) shown: Option<f32>,
+    /// So many frames the screen gets for one of the engine's, where some are generated between them, and by whom.
+    pub(super) shown: Option<(f32, &'static str)>,
     /// ... on average the slowest hundredth of the frames of the last minute, the slowest thousandth, and the longest.
     pub(super) slow: Option<[f32; 3]>,
-    /// The last frames, one after the other.
+    /// The frames of the graph, one after the other.
     pub(super) last: Vec<f32>,
+    /// The size that is drawn and the size it becomes, while something upscales.
+    pub(super) sizes: Option<([u32; 2], [u32; 2])>,
     /// How busy the graphics card is (percent), and its memory: what the game has of it, and what it may have.
     pub(super) card: Option<f32>,
-    pub(super) card_memory: Option<[u64; 2]>,
-    /// How busy the processor is: with the game, with everything.
+    pub(super) card_memory: Option<Vram>,
+    pub(super) copied_mb: Option<f32>,
+    /// The PC's memory the card uses as well: what the game has of it, and what it may have.
+    pub(super) shared: Option<[u64; 2]>,
+    /// How busy the processor is: with the game, with everything. And the game's busiest thread, of one processor.
     pub(super) processor: Option<[f32; 2]>,
-    /// Ordinary memory: what the game has, and what is free.
-    pub(super) memory: Option<[u64; 2]>,
-    /// Pipelines that are being made.
-    pub(super) waiting: u64,
+    pub(super) thread: Option<f32>,
+    /// Ordinary memory: game usage, available physical memory and total physical memory.
+    pub(super) memory: Option<[u64; 3]>,
+    /// Successful pipelines since launch, work in progress and work still queued.
+    pub(super) pipelines: [u64; 3],
+    pub(super) warp: Option<FrameWarp>,
 }
 
-/// Columns of the graph.
-const COLUMNS: usize = 200;
+pub(super) fn vram([used, target, budget]: [u64; 3], local: Option<[(&'static str, u64); 5]>) -> Vram {
+    let pools = local.map_or_else(Vec::new, |mut parts| {
+        parts.sort_by_key(|&(_, bytes)| std::cmp::Reverse(bytes));
+        let total = parts.iter().fold(0u64, |sum, &(_, bytes)| sum.saturating_add(bytes));
+        larp_overlay::perf::group_pools(used.max(total), parts)
+    });
+    Vram { used, target: Some(target), budget, pools }
+}
+
+/// The graph is of the last twelve seconds, and of no more frames than this. (Both as in the normal renderer.)
+const GRAPH_MS: f32 = 12_000.0;
+const GRAPH_MOST: usize = 3072;
+/// Fewer frames than this say nothing of a slowest hundredth.
+const LOWS_FROM: usize = 100;
+/// Shared memory below this is ordinary traffic between the PC and its card.
+const SHARED_FROM: u64 = 1 << 29;
+
+/// The last frames that take so long together, and how many they are.
+fn within(times: &[f32], ms: f32) -> &[f32] {
+    let mut sum = 0.0;
+    let frames = times.iter().rev().take_while(|&&t| {
+        let more = sum < ms;
+        sum += t;
+        more
+    });
+    &times[times.len() - frames.count()..]
+}
 
 impl Figures {
     /// What the times of the last minute's frames say, the oldest first.
+    #[cfg(test)]
     pub(super) fn of_frames(times: &[f32]) -> Figures {
-        let mut second = 0.0;
-        let recent = times.iter().rev().take_while(|&&t| {
-            let within = second < 1000.0;
-            second += t;
-            within
-        });
-        let recent: Vec<_> = recent.copied().collect();
+        Self::of_interval(times, within(times, 1000.0).len())
+    }
+
+    pub(super) fn of_interval(times: &[f32], count: usize) -> Figures {
         let mean = |of: &[f32]| of.iter().sum::<f32>() / of.len() as f32;
+        let recent = &times[times.len().saturating_sub(count)..];
+        let graph = within(times, GRAPH_MS);
         let mut sorted = times.to_vec();
-        sorted.sort_by(|a, b| b.total_cmp(a));
+        sorted.sort_unstable_by(|a, b| b.total_cmp(a));
         let slowest = |part: usize| mean(&sorted[..sorted.len().div_ceil(part)]);
         Figures {
-            frame: (!recent.is_empty()).then(|| mean(&recent)),
-            slow: (!sorted.is_empty()).then(|| [slowest(100), slowest(1000), sorted[0]]),
-            last: times[times.len().saturating_sub(COLUMNS)..].to_vec(),
+            frame: (!recent.is_empty()).then(|| mean(recent)),
+            slow: (sorted.len() >= LOWS_FROM).then(|| [slowest(100), slowest(1000), sorted[0]]),
+            last: graph[graph.len().saturating_sub(GRAPH_MOST)..].to_vec(),
             ..Figures::default()
         }
     }
 
-    /// Frames a second on the screen, and how many of them are generated.
-    fn with_generated(&self) -> Option<[f32; 2]> {
-        let real = 1000.0 / self.frame.filter(|&ms| ms > 0.0)?;
-        let shown = real * self.shown?;
-        Some([shown, (shown - real).max(0.0)])
-    }
-
     /// The panel: all of it, or only how fast the game runs.
-    pub(super) fn page(&self, all: bool) -> Page {
-        if all { self.whole() } else { self.short() }
-    }
-
-    fn short(&self) -> Page {
-        let mut p = Page::wide(15.5);
-        let y = p.more(2.2);
-        p.words([0.8, y], [4.6, 2.2], rate(self.frame), How::of(TEXT).em(1.35).bold());
-        p.words([5.2, y], [4.4, 2.2], time(self.frame), How::of(QUIET).at(Side::Right));
-        p.words([9.8, y], [4.9, 2.2], format!("1% {}", rate(self.slow.map(|s| s[0]))), How::of(VALUE).at(Side::Right));
-        if let Some([shown, generated]) = self.with_generated() {
-            let y = p.more(1.6);
-            p.words([0.8, y], [7.4, 1.4], format!("{shown:.0} fps shown"), How::of(VALUE));
-            p.words([8.2, y], [6.5, 1.4], format!("{generated:.0} generated"), How::of(QUIET).at(Side::Right));
+    pub(super) fn view(self, all: bool, limiter: Option<Limiter>) -> PerfView {
+        let fps = self.frame.filter(|&ms| ms > 0.0).map(|ms| 1000.0 / ms);
+        let frame_generation = self.shown.and_then(|(ratio, by)| {
+            let base = f64::from(fps?);
+            FrameGeneration::from_rates(by, base * f64::from(ratio), base)
+        });
+        let generated_fps = frame_generation.as_ref().zip(fps).map(|(fg, base)| (fg.fps - base).max(0.0));
+        PerfView {
+            version: version().into(),
+            fps,
+            frame_ms: self.frame,
+            frames_ms: self.last,
+            frame_generation,
+            render: self.sizes,
+            lows: self.slow.map(|[one_percent_ms, tenth_percent_ms, longest_ms]| Lows { one_percent_ms, tenth_percent_ms, longest_ms }),
+            limiter,
+            full: all.then(|| {
+                let [ram, _, ram_total] = self.memory.unwrap_or_default();
+                Box::new(Full {
+                    gpu_percent: self.card,
+                    copied_mb: self.copied_mb,
+                    cpu: self.processor.map(|[own, pc]| Cpu { own, pc, busiest_thread: self.thread }),
+                    ram,
+                    ram_total,
+                    ram_free: self.memory.filter(|m| m[2] != 0).map(|m| m[1]),
+                    generated_fps,
+                    vram: self.card_memory,
+                    shared: self.shared.filter(|&[used, _]| used >= SHARED_FROM).map(|[used, budget]| (used, budget)),
+                    frame_warp: self.warp,
+                    pipelines: Pipelines { ready: self.pipelines[0], making: self.pipelines[1], queued: self.pipelines[2] },
+                })
+            }),
         }
-        p
-    }
-
-    fn whole(&self) -> Page {
-        const WIDTH: f32 = 19.0;
-        const MARGIN: f32 = 0.9;
-        const INSIDE: f32 = WIDTH - 2.0 * MARGIN;
-        let mut p = Page::wide(WIDTH);
-        p.more(0.35);
-        let y = p.more(2.6);
-        p.words([MARGIN, y], [INSIDE, 2.6], rate(self.frame), How::of(TEXT).em(1.9).bold());
-        p.words([MARGIN, y], [INSIDE, 2.6], time(self.frame), How::of(QUIET).em(1.2).at(Side::Right));
-        // The lines are sixty frames a second and thirty.
-        let y = p.more(3.6);
-        let numbers = [vec![0.0; COLUMNS - self.last.len().min(COLUMNS)], self.last.clone()].concat();
-        p.fill([MARGIN, y], [INSIDE, 3.2], HEAD);
-        p.marks.push(Mark::Columns { at: [MARGIN, y], size: [INSIDE, 3.2], numbers, top: 50.0, lines: vec![1000.0 / 60.0, 1000.0 / 30.0], colour: pace });
-        let line = |p: &mut Page, what: &str, value: String, colour: Colour| {
-            let y = p.more(1.45);
-            p.words([MARGIN, y], [INSIDE, 1.45], what, How::of(QUIET));
-            p.words([MARGIN, y], [INSIDE, 1.45], value, How::of(colour).at(Side::Right));
-        };
-        let bar = |p: &mut Page, part: f32, colour: Colour| {
-            let y = p.more(0.55);
-            p.fill([MARGIN, y], [INSIDE, 0.25], LINE);
-            p.fill([MARGIN, y], [INSIDE * part.clamp(0.0, 1.0), 0.25], colour);
-        };
-        if let Some([shown, generated]) = self.with_generated() {
-            line(&mut p, "on the screen", format!("{shown:.0} fps"), TEXT);
-            line(&mut p, "of them generated", format!("{generated:.0} fps"), TEXT);
-        }
-        if let Some([hundredth, thousandth, longest]) = self.slow {
-            for (what, t) in [("slowest 1%", hundredth), ("slowest 0.1%", thousandth), ("longest in a minute", longest)] {
-                line(&mut p, what, format!("{}   {}", rate(Some(t)), time(Some(t))), pace(t));
-            }
-        }
-        if self.card.is_some() || self.card_memory.is_some() {
-            p.more(0.35);
-            p.rule(MARGIN);
-            p.more(0.25);
-        }
-        if let Some(busy) = self.card {
-            line(&mut p, "graphics card", format!("{busy:.0}%"), TEXT);
-            bar(&mut p, busy / 100.0, ACCENT);
-        }
-        if let Some([has, may]) = self.card_memory {
-            // (Beyond what Windows gives the game, the card's memory is swapped, and frames stop for it.)
-            let part = has as f32 / may.max(1) as f32;
-            line(&mut p, "its memory", format!("{} of {}", gigabytes(has), gigabytes(may)), full(part));
-            bar(&mut p, part, full(part));
-        }
-        if self.processor.is_some() || self.memory.is_some() {
-            p.more(0.35);
-            p.rule(MARGIN);
-            p.more(0.25);
-        }
-        if let Some([game, everything]) = self.processor {
-            line(&mut p, "processor", format!("game {game:.0}%   all {everything:.0}%"), TEXT);
-        }
-        if let Some([has, free]) = self.memory {
-            line(&mut p, "memory", format!("game {}   free {}", gigabytes(has), gigabytes(free)), if free < 1 << 30 { WARN } else { TEXT });
-        }
-        if self.waiting > 0 {
-            line(&mut p, "pipelines being made", self.waiting.to_string(), WARN);
-        }
-        p.more(0.6);
-        p
     }
 }
 
-fn rate(ms: Option<f32>) -> String {
-    ms.filter(|&ms| ms > 0.0).map_or("- fps".into(), |ms| format!("{:.0} fps", 1000.0 / ms))
+/// The version of Vodka Continued this belongs to.
+fn version() -> &'static str {
+    const PROGRAM: &str = include_str!(concat!(env!("CARGO_MANIFEST_DIR"), "/../../../apps/larp/Cargo.toml"));
+    PROGRAM.lines().find_map(|line| line.strip_prefix("version = \"")?.split('"').next()).unwrap_or_default()
 }
 
-fn time(ms: Option<f32>) -> String {
-    ms.map_or("- ms".into(), |ms| format!("{ms:.1} ms"))
+/// Where the panel lies and how large it is, as in the normal renderer (`larp-gpu`, `overlay/fit.rs`).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub(super) struct Fit {
+    pub(super) at: [u32; 2],
+    pub(super) size: [u32; 2],
+    pub(super) scale: f32,
 }
 
-fn gigabytes(bytes: u64) -> String {
-    format!("{:.1} GB", bytes as f64 / f64::from(1 << 30))
-}
-
-/// (A little more than a sixtieth and a thirtieth of a second: a limit of so many frames is not held to the microsecond.)
-fn pace(ms: f32) -> Colour {
-    match ms {
-        ..=17.5 => GOOD,
-        ..=34.5 => WARN,
-        _ => BAD,
+/// `top`: how much of the picture's upper end is taken. None where it cannot be read.
+pub(super) fn fit(picture: [u32; 2], top: u32, size: Size, zoom: f32, position: u8) -> Option<Fit> {
+    let [width, height] = [picture[0], picture[1].checked_sub(top)?];
+    let unit = picture[1] as f32 / 720.0;
+    let inset = (11.0 * unit).round() as u32;
+    let scale = (0.64 * unit * (zoom * 100.0).round() / 100.0)
+        .max(11.0 / 13.5)
+        .min(width.checked_sub(2 * inset)? as f32 / size.width)
+        .min(height.checked_sub(2 * inset)? as f32 / size.height);
+    if !scale.is_finite() || scale < 0.5 {
+        return None;
     }
+    let [w, h] = [size.width, size.height].map(|n| (n * scale).round() as u32);
+    let x = match position {
+        1 | 3 => width - inset - w,
+        4 | 5 => (width - w) / 2,
+        _ => inset,
+    };
+    let y = if matches!(position, 2 | 3 | 5) { height - inset - h } else { inset };
+    Some(Fit { at: [x, y + top], size: [w, h], scale })
 }
 
-fn full(part: f32) -> Colour {
-    match part {
-        ..=0.9 => TEXT,
-        ..=1.0 => WARN,
-        _ => BAD,
-    }
+/// A picture of the panel as [`super::Pane`] has its texels.
+pub(super) fn texels(picture: &Picture) -> Vec<u32> {
+    let texel = |(&[r, g, b], &a): (&[u8; 3], &u8)| u32::from_le_bytes([b, g, r, a]);
+    picture.pixels.iter().zip(&picture.alpha).map(texel).collect()
 }
 
 #[cfg(test)]
@@ -187,47 +181,128 @@ mod tests {
         let usual = 1000.0 / 60.0;
         assert!((hundredth - (450.0 + 34.0 * usual) / 37.0).abs() < 1e-2, "{hundredth}");
         assert!((thousandth - (450.0 + usual) / 4.0).abs() < 1e-2, "{thousandth}");
-        assert_eq!((longest, f.last.len()), (300.0, COLUMNS));
+        // (Eleven seconds of sixty and one of a hundred.)
+        assert!(longest == 300.0 && (759..=762).contains(&f.last.len()), "{longest} {}", f.last.len());
         // One frame longer than a second is the last second's; and before the first there is nothing.
         assert_eq!(Figures::of_frames(&[5.0, 2000.0]).frame, Some(2000.0));
         let none = Figures::of_frames(&[]);
         assert!(none.frame.is_none() && none.slow.is_none() && none.last.is_empty());
+        assert_eq!(Figures::of_frames(&[0.1; 20_000]).last.len(), GRAPH_MOST);
     }
 
     #[test]
-    fn generated_frames_are_counted_beside_the_engines() {
-        let mut f = Figures::of_frames(&[25.0; 100]);
-        assert_eq!(f.with_generated(), None);
-        f.shown = Some(3.0);
-        assert_eq!(f.page(false).text(), ["40 fps", "25.0 ms", "1% 40 fps", "120 fps shown", "80 generated"]);
-        let all = f.page(true).text().join("|");
-        assert!(all.starts_with("40 fps|") && all.contains("on the screen|120 fps|of them generated|80 fps"), "{all}");
-        // The driver may show fewer than there are.
-        f.shown = Some(0.5);
-        assert_eq!(f.with_generated(), Some([20.0, 0.0]));
+    fn a_missing_system_total_keeps_the_game_reading_without_reporting_zero_free() {
+        let f = Figures { memory: Some([123, 0, 0]), ..Default::default() };
+        let full = f.view(true, None).full.unwrap();
+        assert_eq!((full.ram, full.ram_total, full.ram_free), (123, 0, None));
     }
 
     #[test]
-    fn only_what_is_known_has_a_line() {
-        let mut f = Figures::of_frames(&[20.0; 100]);
-        let short = f.page(false);
-        assert_eq!(short.text(), ["50 fps", "20.0 ms", "1% 50 fps"]);
-        let few = f.page(true);
-        assert!(!few.text().iter().any(|t| t.contains("card") || t.contains("memory")), "{:?}", few.text());
-        f.card = Some(97.4);
-        f.card_memory = Some([11 << 30, 10 << 30]);
-        f.processor = Some([41.6, 55.0]);
-        f.memory = Some([13 << 30, 512 << 20]);
-        f.waiting = 12;
-        let all = f.page(true);
-        for said in ["97%", "11.0 GB of 10.0 GB", "game 42%   all 55%", "game 13.0 GB   free 0.5 GB", "12"] {
-            assert!(all.text().contains(&said), "{said}: {:?}", all.text());
+    fn local_pools_are_sorted_and_only_unclassified_bytes_become_other() {
+        const GB: u64 = 1 << 30;
+        let parts = [("Streamed", GB), ("Textures", 3 * GB), ("Buffers", 2 * GB), ("Bindings", 10), ("Ray tracing", 0)];
+        for used in [5 * GB, 8 * GB] {
+            let v = vram([used, 7 * GB, 9 * GB], Some(parts));
+            assert_eq!(v.used, used);
+            let names: Vec<_> = v.pools.iter().map(|p| p.name.as_str()).collect();
+            if used == 8 * GB {
+                assert_eq!(names, ["Textures", "Buffers", "Other", "Streamed"]);
+            } else {
+                assert_eq!(names, ["Textures", "Buffers", "Streamed", "Other"]);
+            }
+            assert_eq!(v.pools.iter().map(|p| p.bytes).sum::<u64>(), used.max(6 * GB + 10));
         }
-        assert!(all.size[1] > few.size[1]);
-        let colour = |of: &str| all.marks.iter().find_map(|m| if let Mark::Words { text, how, .. } = m { (text == of).then_some(how.colour) } else { None });
-        assert_eq!((colour("11.0 GB of 10.0 GB"), colour("game 13.0 GB   free 0.5 GB")), (Some(BAD), Some(WARN)));
-        // Without a frame there are no numbers, and nothing is divided by nought.
-        assert_eq!(Figures::default().page(false).text(), ["- fps", "- ms", "1% - fps"]);
-        Figures::default().page(true);
+        assert!(vram([GB, 7 * GB, 9 * GB], None).pools.is_empty());
+    }
+
+    #[test]
+    fn it_feeds_the_normal_panel_with_native_readings() {
+        let mut f = Figures::of_frames(&[20.0; 100]);
+        f.sizes = Some(([2560, 1440], [3840, 2160]));
+        let small = f.clone().view(false, None);
+        assert_eq!((small.fps, small.render), (Some(50.0), f.sizes));
+        assert!(small.full.is_none() && small.frame_generation.is_none() && small.lows.is_some());
+        assert!(small.version.starts_with(|c: char| c.is_ascii_digit()) && small.version.contains('.'), "{}", small.version);
+        f.shown = Some((3.0, "FSR"));
+        f.card_memory = Some(vram([11 << 30, 10 << 30, 12 << 30], None));
+        f.copied_mb = Some(12.5);
+        f.processor = Some([41.6, 55.0]);
+        f.thread = Some(88.0);
+        f.memory = Some([13 << 30, 6 << 30, 32 << 30]);
+        f.shared = Some([1 << 28, 16 << 30]);
+        f.pipelines = [4069, 2, 10];
+        let all = f.clone().view(true, None);
+        let generated = all.frame_generation.as_ref().unwrap();
+        assert_eq!((generated.backend.as_str(), generated.ratio, generated.fps), ("FSR", 3.0, 150.0));
+        let full = all.full.as_ref().unwrap();
+        assert_eq!((full.ram, full.ram_total, full.shared), (13 << 30, 32 << 30, None), "a little shared memory is no news");
+        assert_eq!(full.ram_free, Some(6 << 30));
+        assert_eq!(full.generated_fps, Some(100.0));
+        assert_eq!(full.copied_mb, Some(12.5));
+        let vram = full.vram.as_ref().unwrap();
+        assert_eq!((vram.used, vram.target, vram.budget), (11 << 30, Some(10 << 30), 12 << 30));
+        assert_eq!(full.cpu, Some(Cpu { own: 41.6, pc: 55.0, busiest_thread: Some(88.0) }));
+        assert_eq!(full.pipelines, Pipelines { ready: 4069, making: 2, queued: 10 });
+        assert!(all.size().height > small.size().height);
+        // One frame for one is no generation, and without a frame there are no numbers.
+        f.shown = Some((1.0, "FSR"));
+        assert!(f.view(true, None).frame_generation.is_none());
+        let none = Figures { shown: Some((2.0, "DLSS")), ..Figures::default() }.view(true, None);
+        assert!(none.fps.is_none() && none.frame_generation.is_none());
+    }
+
+    #[test]
+    fn a_slower_new_generator_is_not_multiplied_by_the_previous_rate() {
+        let mut times = vec![10.0; 100];
+        times.extend([50.0; 10]);
+        let mut f = Figures::of_interval(&times, 10);
+        f.shown = Some((4.0, "DLSS"));
+        let v = f.view(true, None);
+        assert_eq!(v.fps, Some(20.0));
+        assert_eq!(v.frame_generation.unwrap().fps, 80.0);
+        assert_eq!(v.frames_ms, times);
+        assert_eq!(v.lows.unwrap().longest_ms, 50.0);
+    }
+
+    #[test]
+    fn generation_uses_the_same_threshold_as_normal_and_keeps_the_engine_rate() {
+        for (by, count) in [("DLSS", 6.0), ("DLSS", 5.0), ("XeSS", 4.0), ("FSR", 2.0)] {
+            let mut f = Figures::of_frames(&[20.0; 120]);
+            f.shown = Some((count, by));
+            let v = f.view(true, None);
+            assert_eq!(v.fps, Some(50.0));
+            assert_eq!(v.frame_generation, FrameGeneration::from_rates(by, count as f64 * 50.0, 50.0));
+            assert_eq!(v.full.unwrap().generated_fps, Some((count - 1.0) * 50.0));
+            assert_eq!(v.lows.unwrap().one_percent_ms, 20.0);
+        }
+        for count in [1.0, 1.05, 1.099, f32::NAN, f32::INFINITY] {
+            let mut f = Figures::of_frames(&[20.0; 120]);
+            f.shown = Some((count, "DLSS"));
+            let v = f.view(true, None);
+            assert!(v.frame_generation.is_none() && v.full.unwrap().generated_fps.is_none());
+        }
+    }
+
+    #[test]
+    fn it_lies_whole_in_the_picture_below_what_is_at_the_top() {
+        let sizes = [Size::new(280.0, 192.0), Size::new(316.0, 700.0)];
+        for picture in [[640, 480], [1280, 720], [1920, 1200], [2560, 1440], [3440, 1440], [3840, 1080], [5120, 1440], [3840, 2160]] {
+            for (size, position, zoom, top) in sizes.iter().flat_map(|&s| (0..=5).flat_map(move |p| [0.5, 1.0, 2.5].into_iter().flat_map(move |z| [0, 90].map(|t| (s, p, z, t))))) {
+                let Some(f) = fit(picture, top, size, zoom, position) else { continue };
+                assert!(f.at[1] >= top && (0..2).all(|i| f.at[i] + f.size[i] <= picture[i]), "{picture:?} {f:?}");
+            }
+        }
+        // At 1440p it is where the normal renderer has it.
+        let f = fit([2560, 1440], 0, sizes[0], 1.0, 0).unwrap();
+        assert_eq!((f.at, f.scale), ([22, 22], 1.28));
+        assert_eq!(fit([2560, 1440], 0, sizes[0], 1.0, 1).unwrap().at, [2560 - 22 - 358, 22]);
+        assert_eq!(fit([100, 40], 0, sizes[0], 1.0, 0), None);
+        assert_eq!(fit([1280, 720], 721, sizes[0], 1.0, 0), None);
+    }
+
+    #[test]
+    fn a_texel_has_blue_first_and_how_much_it_covers_last() {
+        let picture = Picture { width: 2, height: 1, pixels: vec![[1, 2, 3], [0; 3]], alpha: vec![4, 0], corner: 0 };
+        assert_eq!(texels(&picture), [0x0401_0203, 0]);
     }
 }

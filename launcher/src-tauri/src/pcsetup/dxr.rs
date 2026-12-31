@@ -464,10 +464,8 @@ pub(crate) fn apply_transaction(store: &mut impl DrsStore, exe: &str, expected: 
     if let Err(error) = store.set_local(exe, 1, &guard) {
         return drs_error(error, HelperCode::Stale);
     }
-    // A fresh session must show On on the same profile.
-    if !matches!(store.read(exe), Drs::Profile(p) if p.name == plan.profile
-        && p.setting.is_some_and(|s| s.is_user_local(1)))
-    {
+    // A fresh session must still show a dedicated user profile that Restore can undo.
+    if !backup.restorable(exe, &store.read(exe)) {
         backup.state = DxrBackupState::Unverified;
         let _ = store.save_backup(&backup);
         return HelperCode::VerifyFailed;
@@ -696,6 +694,7 @@ mod tests {
         /// Applied when the writing session opens: a change made by another
         /// tool after the helper's own checks.
         drift_in_session: Option<Box<Edit>>,
+        drift_after_write: Option<Box<Edit>>,
         /// Every read after a write is unavailable.
         unavailable_after_write: bool,
         written: bool,
@@ -715,6 +714,7 @@ mod tests {
                 ignore_set: false,
                 others: Vec::new(),
                 drift_in_session: None,
+                drift_after_write: None,
                 unavailable_after_write: false,
                 written: false,
                 predefined_writes: false,
@@ -758,6 +758,9 @@ mod tests {
                 self.profile.setting = setting(value, LOCATION_CURRENT)
                     .map(|s| SettingRead { current_predefined: self.predefined_writes, ..s });
             }
+            if let Some(drift) = self.drift_after_write.take() {
+                drift(&mut self.profile);
+            }
             Ok(())
         }
         fn delete_local(&mut self, exe: &str, guard: Guard) -> Result<(), DrsWrite> {
@@ -780,6 +783,24 @@ mod tests {
     fn token(store: &mut Mock) -> String {
         let drs = store.read(EXE);
         repair_fingerprint(&repair_plan(EXE, &drs).unwrap())
+    }
+
+    #[test]
+    fn apply_cannot_confirm_a_profile_that_changed_ownership_after_the_write() {
+        for drift in [
+            (|p: &mut AppProfile| p.apps = 2) as fn(&mut AppProfile),
+            |p| p.predefined = true,
+            |p| p.app_predefined = true,
+        ] {
+            let mut store = Mock::new(Some(0), 1);
+            let expected = token(&mut store);
+            store.drift_after_write = Some(Box::new(drift));
+            assert_eq!(apply_transaction(&mut store, EXE, &expected, "op"), HelperCode::VerifyFailed);
+            let backup = store.backup.clone().unwrap();
+            assert_eq!(backup.state, DxrBackupState::Unverified);
+            assert!(!backup.restorable(EXE, &store.read(EXE)));
+            assert_eq!(store.saves, 1);
+        }
     }
 
     #[test]

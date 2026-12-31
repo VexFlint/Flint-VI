@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Avoid unnecessary writes to the shared worker counter.
 //! The engine's workers look a moment longer for the next job before they go to sleep.
 //!
 //! The engine cuts the work of a frame into thousands of small jobs (5,500 in the city, of 20 microseconds each), which the thirteen workers of its
@@ -193,7 +194,7 @@ struct State {
     now: AtomicUsize,
     /// Since when, and what had been taken out of each queue then.
     since: Mutex<(Instant, Vec<u32>)>,
-    /// How many look on just now.
+    /// How many look on just now when enforcing a worker limit.
     looking: Alone,
 }
 
@@ -326,7 +327,8 @@ unsafe extern "system" fn next(pool: *const Pool) -> usize {
 /// There was nothing in `pool`: looks there and in its second one until there is something or the time is over (nought).
 ///
 /// # Safety
-/// `take` takes a job out of a pool.
+/// `take` takes a job out of a pool. The engine keeps the pool, its optional peer and
+/// their worker counts valid and fixed while their workers run.
 unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: impl Fn(What, u64)) -> usize {
     /// Between two looks: about a tenth of a microsecond, in which the processor is the neighbour's.
     const PAUSES: u32 = 8;
@@ -334,9 +336,22 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         return 0;
     }
     let mut found = 0;
-    if state.looking.0.fetch_add(1, Relaxed) < look.at_once {
-        // SAFETY: the engine's own, or none.
-        let second = unsafe { pool.second.as_ref() };
+    // A full counter needs no write. Racing workers still check the old count atomically.
+    if look.at_once < ALL && state.looking.0.load(Relaxed) >= look.at_once {
+        return 0;
+    }
+    // SAFETY: the engine's own, or none.
+    let second = unsafe { pool.second.as_ref() };
+    // Only these two pools have multiple workers. With a fixed setting that admits both
+    // pools in full, nobody needs the counter. Overlapping turns must share it.
+    let limited = state.looks.len() != 1
+        || look.at_once < ALL
+        || second.is_none_or(|other| {
+            !std::ptr::eq(other.second, pool)
+                || other.count <= 1
+                || u64::from(pool.count) + u64::from(other.count) > u64::from(look.at_once)
+        });
+    if !limited || state.looking.0.fetch_add(1, Relaxed) < look.at_once {
         let (begun, most) = (ticks(), u64::from(look.micros) * state.ticks);
         let gone = loop {
             for from in [Some(pool), second].into_iter().flatten() {
@@ -359,7 +374,9 @@ unsafe fn look_on(state: &State, look: Look, pool: &Pool, take: Take, count: imp
         count(if found != 0 { What::Found } else { What::Nothing }, 1);
         count(What::Looked, gone);
     }
-    state.looking.0.fetch_sub(1, Relaxed);
+    if limited {
+        state.looking.0.fetch_sub(1, Relaxed);
+    }
     found
 }
 
@@ -522,6 +539,30 @@ mod tests {
         assert_eq!(look_for(&state, Look { micros: 0, at_once: ALL }, &pools[0]), (0, [0; 3]));
         assert_eq!(state.looking.0.load(Relaxed), 4);
         assert_eq!(look_for(&state, Look { micros: 100, at_once: 5 }, &pools[0]).0, 3000);
+    }
+
+    #[test]
+    fn a_fixed_look_that_fits_both_pools_needs_no_shared_writes() {
+        let active = |counts, looks: Vec<Look>| {
+            let pools = pools(counts);
+            let state = State::new(0, looks);
+            pools[1].queues()[4].put.store(1, Release);
+            let during = std::cell::Cell::new(None);
+            // SAFETY: the test pools and their matching job function.
+            let job = unsafe {
+                look_on(&state, state.look(LOADING), &pools[0], take, |_, _| {
+                    during.set(Some(state.looking.0.load(Relaxed)));
+                })
+            };
+            assert_eq!(job, 5000);
+            assert_eq!(state.looking.0.load(Relaxed), 0);
+            during.get().expect("a look")
+        };
+        let capped = Look { micros: 30, at_once: 4 };
+        assert_eq!(active([8, 5], vec![USUAL]), 0);
+        assert_eq!(active([8, 5], vec![capped]), 1);
+        assert_eq!(active([8, 5], vec![USUAL, capped]), 1);
+        assert_eq!(active([32, 33], vec![USUAL]), 1);
     }
 
     #[test]

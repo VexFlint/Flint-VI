@@ -1,7 +1,11 @@
+// VODKA Continued, 2026-12-28. Explain profile defaults in new Native settings files.
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense Edge controls via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Port twinsticks' controller remaps via skuzadev (8cb94504).
 //! The settings file: an ini of `key = value` lines under `[section]`
 //! headers, with `;` or `#` comments. Kept as its lines, so that a value
-//! changed from the menu replaces its one line and every comment stays.
+//! changed from the menu replaces only the value and every comment stays.
 
+// VODKA Continued, 2026-12-26. Adapt skuzadev's value-only edits (ed4f9fb65) to native settings.
 use larp_game::settings::{Page, SETTINGS, Setting, When};
 
 pub(super) struct File {
@@ -18,21 +22,24 @@ pub(super) struct Entry<'a> {
     pub(super) value: &'a str,
 }
 
-/// A line's key and value, if it is a `key = value` line.
-fn entry(line: &str) -> Option<(&str, &str)> {
-    let t = line.trim();
+/// The key and the byte range of its value, excluding whitespace and comments.
+fn entry(line: &str) -> Option<(&str, std::ops::Range<usize>)> {
+    let t = line.trim_start();
     if t.is_empty() || t.starts_with([';', '#', '[']) {
         return None;
     }
     let (key, value) = t.split_once('=')?;
-    let value = value.split([';', '#']).next().unwrap_or("");
-    Some((key.trim(), value.trim()))
+    let value = value.trim_start();
+    let start = line.len() - value.len();
+    let value = value.split([';', '#']).next()?.trim_end();
+    Some((key.trim(), start..start + value.len()))
 }
 
 /// The section a page's options are in.
 pub(super) fn section(page: Page) -> &'static str {
     match page {
         Page::Picture => "picture",
+        Page::Controller => "controller",
         Page::Untested => "untested",
     }
 }
@@ -64,25 +71,38 @@ impl File {
             entry(l).map(|(key, value)| Entry {
                 line: i + 1,
                 key,
-                value,
+                value: &l[value],
             })
         })
     }
 
-    /// `key = value` in place of the key's last line; a key the file does
-    /// not have goes at the end of its section, a section it does not have
-    /// at the end of the file.
+    /// Update the last occurrence in place. Append missing keys to their
+    /// section and missing sections to the end of the file.
     pub(super) fn set(&mut self, key: &str, value: &str, page: Page) {
-        let line = format!("{key} = {value}");
-        if let Some(i) = self
-            .lines
-            .iter()
-            .rposition(|l| entry(l).is_some_and(|(k, _)| k == key))
-        {
-            self.lines[i] = line;
-            return;
+        self.set_in(key, value, section(page));
+    }
+
+    pub(super) fn set_in(&mut self, key: &str, value: &str, section: &str) {
+        for line in self.lines.iter_mut().rev() {
+            if let Some((k, range)) = entry(line)
+                && (k == key || (key == "anti_lag" && k == "antilag2"))
+            {
+                if k != key {
+                    line.replace_range(range, value);
+                    let at = line.find("antilag2").unwrap();
+                    line.replace_range(at..at + 8, key);
+                    return;
+                }
+                // With an empty value the comment starts exactly at the insertion point.
+                if range.is_empty() && line[range.end..].starts_with([';', '#']) {
+                    line.insert(range.end, ' ');
+                }
+                line.replace_range(range, value);
+                return;
+            }
         }
-        let header = format!("[{}]", section(page));
+        let line = format!("{key} = {value}");
+        let header = format!("[{section}]");
         match self.lines.iter().position(|l| l.trim() == header) {
             Some(start) => {
                 // After the section's last entry, or its header.
@@ -149,21 +169,23 @@ pub(super) fn when(when: When) -> String {
 }
 
 /// The file as it is written when there is none: every option at its
-/// default, which leaves the title's own values.
+/// default, including any defaults supplied for this launch.
 pub(super) fn default_text() -> String {
     let mut out = String::from(
         "; The settings of this game's PC version: those of the game's own graphics that its console version has no menu
 ; for, and ours.
 ;
-; `default` leaves a setting as the game has it (or we do, for one of ours): with every one at default this file
-; changes nothing. Where a comment names an environment variable, that wins over this file. What nobody knows, and
-; values that are not among those listed, the log names.
+; `default` uses the launcher's saved preference when supplied, otherwise the game or Native default.
+; For example, Play native uses the active profile's HDR brightness. Without a saved value, the title sets it.
+; An explicit choice here overrides that preference. Named environment variables still take priority.
+; The log reports unknown keys and invalid values.
 ",
     );
-    for page in [Page::Picture, Page::Untested] {
+    for page in [Page::Picture, Page::Untested, Page::Controller] {
         out.push('\n');
         match page {
             Page::Picture => out.push_str("; Settings whose effect was read in the title's code.\n"),
+            Page::Controller => out.push_str("; Controller assignments for this computer.\n"),
             Page::Untested => out.push_str(
                 "; Untested: settings the title reads whose effect on this host is not known. Quality levels:\n\
                  ; low, medium, high, ultra.\n",
@@ -182,4 +204,34 @@ pub(super) fn default_text() -> String {
         }
     }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn menu_updates_only_the_last_value_and_keeps_player_notes() {
+        let text = concat!(
+            "\u{feff}[picture]\r\nframe_generation = off ; earlier\r\n",
+            "\tframe_generation\t=  4x\t# écran = 120 Hz\r\n",
+            "first_person=on; keep\r\n",
+        );
+        let mut file = File::parse(text);
+        file.set("frame_generation", "default", Page::Picture);
+        file.set("first_person", "off", Page::Picture);
+        let saved = file.text();
+        assert_eq!(saved, text.replace("4x", "default").replace("=on", "=off"));
+        let file = File::parse(&saved);
+        let values: Vec<_> = file.entries().map(|e| e.value).collect();
+        assert_eq!(values, ["off", "default", "off"]);
+    }
+
+    #[test]
+    fn menu_fills_an_empty_value_without_joining_it_to_the_comment() {
+        let mut file = File::parse("[picture]\nfirst_person =  ; note\n");
+        file.set("first_person", "on", Page::Picture);
+        file.set("first_person", "off", Page::Picture);
+        assert_eq!(file.text(), "[picture]\nfirst_person =  off ; note\n");
+    }
 }

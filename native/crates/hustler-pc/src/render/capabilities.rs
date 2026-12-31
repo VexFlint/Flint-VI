@@ -1,3 +1,30 @@
+// VODKA Continued, 2026-12-27. Follow the desktop RX 6000 startup restriction
+// (ClemEsBot1, main 0d4c0d1e) and RX family detection (skuzadev, 164d9fa0).
+// Device feature queries can succeed on these cards despite startup crashes.
+pub(super) fn native_startup_limit(vendor: u32, description: &[u16]) -> Option<&'static str> {
+    if vendor != 0x1002 {
+        return None;
+    }
+    let name = String::from_utf16_lossy(description.split(|&c| c == 0).next()?);
+    let lower = name.to_ascii_lowercase();
+    let (_, suffix) = lower.split_once("rx")?;
+    let model = suffix.trim_start().as_bytes();
+    (model.starts_with(b"6") && model.iter().take_while(|b| b.is_ascii_digit()).count() == 4)
+        .then_some("Native cannot start on Radeon RX 6000 cards yet. Use the Legacy renderer.")
+}
+
+#[test]
+fn native_startup_limit_matches_the_desktop_rx_family() {
+    let blocked = |vendor, name: &str| native_startup_limit(vendor, &name.encode_utf16().collect::<Vec<_>>()).is_some();
+    for name in ["AMD Radeon RX 6700 XT", "rx6600M", "RX  6950XT\0ignored"] {
+        assert!(blocked(0x1002, name));
+        assert!(!blocked(0x10de, name));
+    }
+    for name in ["", "RX", "RX 600", "RX 60000", "Radeon Pro W6800", "Radeon Graphics\0RX 6800", "RX 7900XTX", "RX 9070 XT"] {
+        assert!(!blocked(0x1002, name));
+    }
+}
+
 /// What this renderer cannot do without, as far as a device says it can.
 #[derive(Clone, Copy, Debug, Default)]
 struct Can {

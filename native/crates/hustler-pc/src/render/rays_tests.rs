@@ -1,3 +1,6 @@
+// VODKA Continued, 2026-12-26. Extend ClemEsBot1's instance guard to compacted structures.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/d400e8dd7a39c2ddb2f8676a94e706d290329264
+// VODKA Continued, 2026-12-26. Stage short ray tracing size queries without heap allocations.
 // VODKA Continued, 2026-12-26. Isolate tests sharing the renderer device and counters.
 //! The memory of structures and its books, sizes, and the programs that unpack geometry against what a processor makes of the same bytes.
 //! (Builds and what rays hit: `structures_tests.rs`.)
@@ -55,27 +58,90 @@ pub(super) fn triangles(formats: [u32; 2], counts: [u32; 2], numbers_at: u64, co
 }
 
 #[test]
+fn only_geometry_can_be_an_instance() {
+    for small in [false, true] {
+        let geometry = Built { flags: ALLOW_COMPACTION, sum: 7, small, top: false };
+        let instances = Built { top: true, ..geometry };
+        for place in [None, Some(0), Some(4096)] {
+            assert_eq!(geometry.instance_place(place), place.unwrap_or(UNKEPT));
+            assert_eq!(instances.instance_place(place), NOWHERE);
+        }
+    }
+}
+
+#[test]
 fn what_is_kept_beside_a_structure_follows_it() {
     let _card_test = crate::d3d::tests::one_at_a_time();
     let Some((_gpu, r)) = rays() else { return };
-    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false };
+    let is = Built { flags: ALLOW_COMPACTION, sum: 7, small: false, top: false };
     let (a, b) = (r.take(4096).unwrap(), r.take(4096).unwrap());
     // SAFETY: the mapping of the test's own.
     let place = |at: u64| unsafe { ((r.places.cpu + ((at - r.structures.va) / ALIGN * 4) as usize) as *const u32).read() };
     assert_eq!((place(a), r.beside(a)), (NOWHERE, None));
-    let first = r.built(a, is, 5000, false);
+    let first = r.built(a, is, 5000);
     assert!(first != 0 && first != NOWHERE);
     assert_eq!((place(a), r.beside(a)), (first, Some(first.into())));
-    assert_eq!(r.built(a, is, 4900, false), first, "the same place as long as it serves");
-    let more = r.built(a, is, 6000, false);
+    assert_eq!(r.built(a, is, 4900), first, "the same place as long as it serves");
+    let more = r.built(a, is, 6000);
     assert_ne!(more, first);
     r.made_small(a, b);
     assert_eq!((place(b), r.beside(b), r.beside(a), r.at(b)), (more, Some(more.into()), None, Some((4096, Some(Built { small: true, ..is })))));
     // Built, with nothing kept: the list says so, for those who only ask whether there is a structure. Given back, it says there is none.
-    assert_eq!((r.built(b, is, 0, false), place(b)), (NOWHERE, UNKEPT));
+    assert_eq!((r.built(b, is, 0), place(b)), (NOWHERE, UNKEPT));
+    // Reuse the same address for instances. Retain its own lookup data,
+    // but a stale reference to this address must no longer name geometry.
+    let table = r.built(b, Built { top: true, ..is }, 4096);
+    assert_ne!(table, NOWHERE);
+    assert_eq!((place(b), r.beside(b)), (NOWHERE, Some(table.into())));
+    r.made_small(b, a);
+    assert_eq!((place(a), r.beside(a)), (NOWHERE, Some(table.into())));
+    assert_eq!((r.built(a, is, 0), place(a)), (NOWHERE, UNKEPT));
+    r.given_back(a, "");
+    assert_eq!(place(a), NOWHERE);
     r.given_back(b, "");
     assert_eq!(place(b), NOWHERE);
-    assert_eq!(r.built(0x1230_0000, is, 100, false), NOWHERE, "memory of somebody else");
+    assert_eq!(r.built(0x1230_0000, is, 100), NOWHERE, "memory of somebody else");
+}
+
+#[test]
+fn size_queries_preserve_geometry_order_and_address_presence() {
+    let mut packed = triangles([PACKED, SMALL], [15, 8], 0x10, 0x20, 0x8008);
+    packed.0[1] = 0x1000;
+    let plain = triangles([0, FLOATS_3], [6, 3], 0, 0x40, 12);
+    let boxes = Geometry([1, 2, 0x100, 24, 0, 0, 0]);
+    let indexed = triangles([NUMBERS_32, FLOATS_3], [9, 6], 0x50, 0x60, 12);
+    let entries = [packed.0, plain.0, boxes.0, plain.0, indexed.0];
+    let addresses = entries.each_ref().map(|g| std::ptr::from_ref(g) as u64);
+    for n in 0..=entries.len() {
+        for (layout, at) in [(0, entries.as_ptr() as u64), (1, addresses.as_ptr() as u64)] {
+            let of = Inputs { layout, ..Inputs::new(BOTTOM, FAST_TRACE, n as u32, at) };
+            // SAFETY: the two arrays above live throughout the query.
+            let geometries = of.geometry_indices().map(|i| unsafe { of.geometry(i) });
+            with_prebuild(geometries, |all| {
+                assert_eq!(all.len(), n);
+                for (i, g) in all.iter().enumerate() {
+                    // SAFETY: read the union member for the expected type after checking it.
+                    if i == 2 {
+                        assert_eq!(g.Type, D3D12_RAYTRACING_GEOMETRY_TYPE_PROCEDURAL_PRIMITIVE_AABBS);
+                        let a = unsafe { g.Anonymous.AABBs };
+                        assert_eq!((a.AABBCount, a.AABBs.StartAddress, a.AABBs.StrideInBytes), (2, ALIGN, 24));
+                    } else {
+                        assert_eq!(g.Type, D3D12_RAYTRACING_GEOMETRY_TYPE_TRIANGLES);
+                        let t = unsafe { g.Anonymous.Triangles };
+                        let expected = match i {
+                            0 => (ALIGN, ALIGN, 15, 8),
+                            4 => (0, ALIGN, 9, 6),
+                            _ => (0, 0, 0, 3),
+                        };
+                        assert_eq!((t.Transform3x4, t.IndexBuffer, t.IndexCount, t.VertexCount), expected);
+                        assert_eq!((t.VertexBuffer.StartAddress, t.VertexBuffer.StrideInBytes), (ALIGN, 12));
+                    }
+                }
+            });
+        }
+    }
+    assert!(Inputs::new(TOP, FAST_BUILD, 500, 0x1000).geometry_indices().is_empty());
+    assert!(Inputs::new(BOTTOM, FAST_TRACE, 10, 0).geometry_indices().is_empty());
 }
 
 #[test]

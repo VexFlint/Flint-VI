@@ -1081,6 +1081,7 @@ extern "system" fn reset(this: This, allocator: This, pipeline: This) -> HRESULT
 /// (aliasing). The same layout as the host's.
 #[repr(C)]
 #[derive(Clone, Copy)]
+#[cfg_attr(test, derive(Debug, PartialEq))]
 pub(crate) struct Barrier {
     kind: u32,
     flags: u32,
@@ -1089,11 +1090,8 @@ pub(crate) struct Barrier {
     last: u64,
 }
 
-/// The barrier on host resources, or `None` if it names a resource the host
-/// GPU does not have (buffers so far), or is a transition of a texture:
-/// recorded here as the texture barrier it stands for
-/// (`crate::barriers::title_transition`).
-fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
+/// Map an aliasing or UAV barrier to the resources the host can name.
+fn legacy_barrier(b: &Barrier) -> Option<Barrier> {
     use windows::core::Interface;
     // A title texture's host texture is named by enhanced barriers alone
     // (`crate::barriers`): a legacy barrier that names one names no
@@ -1104,18 +1102,6 @@ fn host_barrier(list: &crate::host::HostList, b: &Barrier) -> Option<Barrier> {
         Some(if copy.rest().is_some() { copy.texture.as_raw().cast_const().cast() } else { std::ptr::null() })
     };
     match b.kind {
-        0 => {
-            // A split barrier's first half: its second half transitions.
-            const BEGIN_ONLY: u32 = 1;
-            if b.flags & BEGIN_ONLY != 0 {
-                return None;
-            }
-            if crate::resource::host_side(b.first).is_some() {
-                let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
-                crate::barriers::title_transition(list, b.first as usize, subresource, before, b.last as u32);
-            }
-            None
-        }
         1 => Some(Barrier {
             first: if b.first.is_null() {
                 b.first
@@ -1157,6 +1143,81 @@ const UAV_BARRIER: Barrier = Barrier {
     last: 0,
 };
 
+trait BarrierSink {
+    fn before_legacy(&mut self);
+    fn resource_barrier(&mut self, batch: &[Barrier]);
+    fn title_transition(&mut self, b: &Barrier);
+}
+
+impl BarrierSink for &crate::host::HostList {
+    fn before_legacy(&mut self) {
+        self.note_gpu_work();
+        self.bump_indirect_epoch();
+        #[cfg(feature = "diagnostics")]
+        crate::barriers::other_barrier(self);
+    }
+
+    fn resource_barrier(&mut self, batch: &[Barrier]) {
+        use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
+        const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
+        // SAFETY: the same layout; borrowed resource pointers, never
+        // released through this slice.
+        let host = unsafe {
+            std::slice::from_raw_parts(batch.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(), batch.len())
+        };
+        // SAFETY: an open list and live resources.
+        unsafe { self.list.ResourceBarrier(host) };
+    }
+
+    fn title_transition(&mut self, b: &Barrier) {
+        let (subresource, before) = (b.second as u32, (b.second >> 32) as u32);
+        crate::barriers::title_transition(self, b.first as usize, subresource, before, b.last as u32);
+    }
+}
+
+fn record_barriers(
+    barriers: &[Barrier],
+    legacy: &mut Vec<Barrier>,
+    is_buffer: impl Fn(This) -> bool,
+    has_texture: impl Fn(This) -> bool,
+    mut sink: impl BarrierSink,
+) {
+    fn flush(sink: &mut impl BarrierSink, legacy: &mut Vec<Barrier>) {
+        if !legacy.is_empty() {
+            // Drain any queued texture transitions before this legacy batch.
+            sink.before_legacy();
+            sink.resource_barrier(legacy);
+            legacy.clear();
+        }
+    }
+
+    const BEGIN_ONLY: u32 = 1;
+    let mut buffer_wait = false;
+    for b in barriers {
+        if b.kind != 1 && !b.first.is_null() && is_buffer(b.first) {
+            // Buffers have no resource the host can name. One global wait
+            // covers all buffer barriers in this segment.
+            if !buffer_wait {
+                legacy.push(UAV_BARRIER);
+                buffer_wait = true;
+                #[cfg(feature = "diagnostics")]
+                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
+            }
+        } else if b.kind == 0 {
+            // Only the second half of a split transition ends a segment.
+            if b.flags & BEGIN_ONLY == 0 && has_texture(b.first) {
+                // Translation may record immediately or queue the transition.
+                flush(&mut sink, legacy);
+                buffer_wait = false;
+                sink.title_transition(b);
+            }
+        } else if let Some(host) = legacy_barrier(b) {
+            legacy.push(host);
+        }
+    }
+    flush(&mut sink, legacy);
+}
+
 /// Returns the console's barrier "actions" (none).
 extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> u32 {
     let _zone = larp_tracy::zone_fine!("list: barrier");
@@ -1169,36 +1230,14 @@ extern "system" fn barrier(this: This, count: u32, barriers: *const Barrier) -> 
     {
         // SAFETY: the title passes `count` barriers.
         let barriers = unsafe { std::slice::from_raw_parts(barriers, count as usize) };
-        LEGACY.with_borrow_mut(|host| {
-            host.clear();
-            host.extend(barriers.iter().filter_map(|b| host_barrier(list, b)));
-            // Buffers have host copies, not resources the barrier can name:
-            // a barrier on one waits for every shader write before it.
-            if barriers.iter().any(|b| {
-                b.kind != 1 && !b.first.is_null() && crate::resource::buffer_bytes(b.first).is_some()
-            }) {
-                host.push(UAV_BARRIER);
-                #[cfg(feature = "diagnostics")]
-                crate::copystat::add(crate::copystat::C::WaitsForBuffers, 1);
-            }
-            if !host.is_empty() {
-                list.note_gpu_work();
-                list.bump_indirect_epoch();
-                #[cfg(feature = "diagnostics")]
-                crate::barriers::other_barrier(list);
-                use windows::Win32::Graphics::Direct3D12::D3D12_RESOURCE_BARRIER;
-                const _: () = assert!(size_of::<Barrier>() == size_of::<D3D12_RESOURCE_BARRIER>());
-                // SAFETY: the same layout; borrowed resource pointers, never
-                // released through this slice.
-                let host = unsafe {
-                    std::slice::from_raw_parts(
-                        host.as_ptr().cast::<D3D12_RESOURCE_BARRIER>(),
-                        host.len(),
-                    )
-                };
-                // SAFETY: an open list and live resources.
-                unsafe { list.list.ResourceBarrier(host) };
-            }
+        LEGACY.with_borrow_mut(|legacy| {
+            record_barriers(
+                barriers,
+                legacy,
+                |r| crate::resource::buffer_bytes(r).is_some(),
+                |r| crate::resource::host_side(r).is_some(),
+                list,
+            );
         });
     }
     0
@@ -3171,3 +3210,127 @@ pub(crate) fn submitted_as(this: This) -> This {
 
 #[cfg(test)]
 mod wait_tests;
+
+#[cfg(test)]
+mod barrier_tests {
+    use super::{Barrier, BarrierSink, UAV_BARRIER, record_barriers};
+    use Call::{Legacy, Transition};
+
+    // Tag global UAVs in an unused field so the trace distinguishes them.
+    const U1: Barrier = Barrier { last: 1, ..UAV_BARRIER };
+    const U2: Barrier = Barrier { last: 2, ..UAV_BARRIER };
+    const U3: Barrier = Barrier { last: 3, ..UAV_BARRIER };
+    const TEXTURE: Barrier = Barrier {
+        kind: 0,
+        first: std::ptr::dangling(),
+        ..UAV_BARRIER
+    };
+    const BUFFER: Barrier = Barrier {
+        first: std::ptr::without_provenance(1),
+        ..TEXTURE
+    };
+
+    #[derive(Debug, PartialEq)]
+    enum Call {
+        Legacy(Vec<Barrier>),
+        Transition(Barrier),
+    }
+
+    #[derive(Default)]
+    struct Recorder {
+        deferred: bool,
+        pending: Vec<Call>,
+        emitted: Vec<Call>,
+    }
+
+    impl BarrierSink for &mut Recorder {
+        fn before_legacy(&mut self) {
+            // Model the pending barrier drain in HostList::note_gpu_work.
+            self.emitted.append(&mut self.pending);
+        }
+
+        fn resource_barrier(&mut self, batch: &[Barrier]) {
+            self.emitted.push(Legacy(batch.to_vec()));
+        }
+
+        fn title_transition(&mut self, b: &Barrier) {
+            if self.deferred {
+                self.pending.push(Transition(*b));
+            } else {
+                self.emitted.push(Transition(*b));
+            }
+        }
+    }
+
+    impl Recorder {
+        fn record(&mut self, input: &[Barrier], scratch: &mut Vec<Barrier>) {
+            record_barriers(
+                input,
+                scratch,
+                |r| r == BUFFER.first,
+                |r| r == TEXTURE.first,
+                self,
+            );
+        }
+    }
+
+    fn check_order(input: &[Barrier], expected: &[Call]) {
+        for deferred in [false, true] {
+            let mut recorder = Recorder { deferred, ..Default::default() };
+            recorder.record(input, &mut Vec::new());
+            assert_eq!(recorder.emitted, expected, "deferred={deferred}");
+            assert!(recorder.pending.is_empty());
+        }
+    }
+
+    #[test]
+    fn trailing_transition_stays_queued_until_the_next_legacy_batch() {
+        let mut recorder = Recorder { deferred: true, ..Default::default() };
+        let mut scratch = Vec::new();
+        recorder.record(&[U1, TEXTURE], &mut scratch);
+        assert_eq!(recorder.emitted, [Legacy(vec![U1])]);
+        assert_eq!(recorder.pending, [Transition(TEXTURE)]);
+
+        let begin = Barrier { flags: 1, ..TEXTURE };
+        recorder.record(&[begin], &mut scratch);
+        assert_eq!(recorder.pending, [Transition(TEXTURE)]);
+        recorder.record(&[U2], &mut scratch);
+        assert_eq!(recorder.emitted, [Legacy(vec![U1]), Transition(TEXTURE), Legacy(vec![U2])]);
+        assert!(recorder.pending.is_empty());
+    }
+
+    #[test]
+    fn texture_transition_stays_between_uav_batches() {
+        check_order(
+            &[U1, TEXTURE, U2],
+            &[Legacy(vec![U1]), Transition(TEXTURE), Legacy(vec![U2])],
+        );
+        check_order(
+            &[U1, U2, TEXTURE, U3],
+            &[Legacy(vec![U1, U2]), Transition(TEXTURE), Legacy(vec![U3])],
+        );
+    }
+
+    #[test]
+    fn only_the_end_of_a_split_texture_transition_breaks_a_batch() {
+        let begin = Barrier { flags: 1, ..TEXTURE };
+        let end = Barrier { flags: 2, ..TEXTURE };
+        check_order(
+            &[U1, begin, U2, end, U3],
+            &[Legacy(vec![U1, U2]), Transition(end), Legacy(vec![U3])],
+        );
+    }
+
+    #[test]
+    fn buffer_waits_stay_with_their_aliasing_and_uav_barriers() {
+        let alias = Barrier { kind: 1, ..UAV_BARRIER };
+        check_order(
+            &[U1, BUFFER, alias, BUFFER, TEXTURE, BUFFER, U2],
+            &[
+                Legacy(vec![U1, UAV_BARRIER, alias]),
+                Transition(TEXTURE),
+                Legacy(vec![UAV_BARRIER, U2]),
+            ],
+        );
+    }
+}

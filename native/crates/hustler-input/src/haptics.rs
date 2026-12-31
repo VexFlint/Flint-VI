@@ -1,3 +1,8 @@
+// VODKA Continued, 2026-12-28. Share skuzadev's DualSense Bluetooth audio between runtimes.
+// VODKA Continued, 2026-12-27. Share Normal's DualSense filter and timing with Native.
+// Chris346logo/dualsense-ps5-parity 1.3 (GPL-3.0-or-later) via skuzadev.
+// https://git.gtahub.st/ClemEsBot1/vodka-continued/commit/fb5e9039b0ba4ff4da8501c2b15316e16f7d60b0
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense controls via skuzadev (9cc2bd79).
 //! DualSense haptics (`LARP_DS_HAPTICS`, default on when a PlayStation
 //! controller is detected; `0` disables): the PS5 build's haptic sounds,
 //! played on the controller's actuators. Ported from lobomfz/VIctory-xmem#273
@@ -16,7 +21,7 @@
 //! that group's two channels into a ring; a thread of ours plays the ring on
 //! channels 3 and 4 (the actuators) of the controller's 4-channel USB audio
 //! endpoint, "Speakers (DualSense Wireless Controller)", through WASAPI in
-//! shared mode. Channels 1 and 2 (the pad's speaker) stay silent. When the
+//! shared mode. Channel 2 carries the controller speaker while routed. When the
 //! group has nothing to play the title skips it, and the endpoint plays
 //! silence.
 //!
@@ -28,7 +33,44 @@
 //! wired pad. `LARP_HAPTICS_GAIN_DB` overrides it.
 
 use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
-use std::sync::{Condvar, Mutex};
+use std::sync::{Condvar, LazyLock, Mutex};
+use std::time::{Duration, Instant};
+use std::sync::atomic::AtomicU64;
+
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/haptics/rumble.rs"]
+mod rumble;
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/haptics/bluetooth.rs"]
+pub(super) mod bluetooth;
+#[path = "../../../../crates/larp-hle/src/modules/gameinput/haptics/usb.rs"]
+pub(super) mod usb;
+
+static LOG: AtomicBool = AtomicBool::new(false);
+
+/// Drop the route itself on focus loss so the main output takes over.
+pub(super) fn focused_stream(id: Option<u64>) -> Option<u64> {
+    id.filter(|_| crate::frame::focused())
+}
+
+fn bluetooth_route(id: Option<u64>) {
+    crate::speaker::route(focused_stream(id));
+}
+
+/// The Bluetooth reader has the same connection id as the stream. When
+/// that changes, a late report cannot start motors on the next controller.
+pub(super) fn bluetooth_motors(id: u64, speeds: (u16, u16)) {
+    if carrying(id) {
+        rumble::ask(if crate::frame::focused() { speeds } else { (0, 0) });
+    }
+}
+
+include!("../../../../crates/larp-hle/src/modules/gameinput/haptics/filter.rs");
+
+/// Connection id plus one, only while its actuator stream is open.
+static STREAM: AtomicU64 = AtomicU64::new(0);
+
+pub(super) fn carrying(id: u64) -> bool {
+    STREAM.load(Ordering::Acquire).checked_sub(1) == Some(id)
+}
 
 use crate::playstation;
 
@@ -42,24 +84,22 @@ const OUTPUT_PROLOGUE: [u8; 17] = [
 ];
 /// The mix group manager (a pointer, title offset) and the `PadHaptics`
 /// group's index (u16, a field of the audio engine object at 0x14aa31d00).
-const MANAGER: usize = 0xa92_4088;
+pub(super) const MANAGER: usize = 0xa92_4088;
 const PAD_HAPTICS_ID: usize = 0xaa3_6944;
 /// In the manager: group count (u32) and the groups (pointer).
-const GROUP_COUNT: usize = 0x14;
-const GROUPS: usize = 0x18;
-const GROUP_SIZE: usize = 0x820;
+pub(super) const GROUP_COUNT: usize = 0x14;
+pub(super) const GROUPS: usize = 0x18;
+pub(super) const GROUP_SIZE: usize = 0x820;
 /// In a group: channel buffer pointers, channel count.
-const GROUP_BUFFERS: usize = 0x670;
-const GROUP_CHANNELS: usize = 0x7d0;
+pub(super) const GROUP_BUFFERS: usize = 0x670;
+pub(super) const GROUP_CHANNELS: usize = 0x7d0;
 
 /// Samples per channel in a mixer frame.
-const FRAME: usize = 256;
+pub(super) const FRAME: usize = 256;
 /// The mixer's and the controller's rate.
 const RATE: u32 = 48_000;
 /// Ring capacity in stereo frames (~85 ms); older audio is dropped beyond it.
 const RING: usize = 4096;
-/// Most frames kept waiting for the player (~43 ms).
-const BACKLOG: usize = 2048;
 const DEFAULT_GAIN_DB: f32 = 8.0;
 
 static IMAGE: AtomicUsize = AtomicUsize::new(0);
@@ -152,6 +192,12 @@ impl Ring {
         }
     }
 
+    /// Whether nothing in it is louder than `floor`.
+    fn silent(&self, floor: f32) -> bool {
+        let cap = self.data.len();
+        (0..self.len).all(|i| self.data[(self.start + i) % cap].iter().all(|x| x.abs() <= floor))
+    }
+
     fn clear(&mut self) {
         self.start = 0;
         self.len = 0;
@@ -234,6 +280,16 @@ unsafe extern "system" fn output_step(group: usize) -> usize {
             }
         }
     }
+    if crate::speaker::armed() {
+        // SAFETY: the same checked image and live mixer group as above.
+        unsafe {
+            if crate::speaker::is_pad(group) {
+                crate::speaker::take(group);
+            } else if let Some(bus) = crate::speaker::bus(IMAGE.load(Ordering::Relaxed), group) {
+                crate::speaker::take_bus(group, bus);
+            }
+        }
+    }
     let original = TRAMPOLINE.load(Ordering::Relaxed);
     // SAFETY: our trampoline executes the displaced prologue and jumps back.
     unsafe { std::mem::transmute::<usize, unsafe extern "system" fn(usize) -> usize>(original)(group) }
@@ -302,7 +358,7 @@ fn wake_seq() -> u64 {
         .unwrap_or_else(std::sync::PoisonError::into_inner)
 }
 
-fn wake_player() {
+pub(super) fn wake_player() {
     let mut seq = WAKE_SEQ
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -364,18 +420,17 @@ enum HookDisabledBy {
     DualSense,
 }
 
-// Only Auto consults the HID setting. Explicit haptics can use USB audio
-// independently of HID.
+// Both transports require a live HID owner. ForceOn starts the player
+// before a controller connects, but cannot bypass endpoint ownership.
 fn hook_disabled_by(
     setting: HapticsSetting,
     mode: impl FnOnce() -> playstation::Mode,
 ) -> Option<HookDisabledBy> {
     match setting {
         HapticsSetting::Off => Some(HookDisabledBy::Haptics),
-        HapticsSetting::Auto if mode() == playstation::Mode::Off => {
-            Some(HookDisabledBy::DualSense)
+        HapticsSetting::Auto | HapticsSetting::ForceOn => {
+            (mode() == playstation::Mode::Off).then_some(HookDisabledBy::DualSense)
         }
-        HapticsSetting::Auto | HapticsSetting::ForceOn => None,
     }
 }
 
@@ -385,7 +440,7 @@ fn hook_disabled_by(
 ///
 /// # Safety
 /// `base` is where the title's image is mapped, and nothing of it runs yet.
-pub(super) unsafe fn install(base: usize) {
+pub(super) unsafe fn install(base: usize, size: usize) {
     let setting = parse_haptics_setting(std::env::var("LARP_DS_HAPTICS").ok().as_deref());
     match hook_disabled_by(setting, playstation::mode) {
         Some(HookDisabledBy::Haptics) => {
@@ -393,7 +448,11 @@ pub(super) unsafe fn install(base: usize) {
             return;
         }
         Some(HookDisabledBy::DualSense) => {
-            tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
+            if setting == HapticsSetting::ForceOn {
+                tracing::warn!("haptics: LARP_DUALSENSE=0 prevents controller output. Restore Auto for DualSense and restart.");
+            } else {
+                tracing::debug!("haptics: skipped because LARP_DUALSENSE=0");
+            }
             return;
         }
         None => {}
@@ -407,6 +466,11 @@ pub(super) unsafe fn install(base: usize) {
         tracing::warn!(%error, "haptics: none, the mixer's output step is not as expected");
         return;
     }
+    // SAFETY: the mapped image has not started yet. The shared mixer checks
+    // all expected sites first and leaves the main output active on failure.
+    if let Err(error) = unsafe { crate::speaker::install(base, size) } {
+        tracing::warn!(%error, "controller speaker: sounds stay on the main output");
+    }
     HOOKED.store(true, Ordering::Release);
     if setting == HapticsSetting::ForceOn || playstation::present() {
         start_player();
@@ -419,10 +483,13 @@ pub(super) unsafe fn install(base: usize) {
 
 /// Plays the ring on the controller's audio endpoint.
 mod player {
-    use super::{BACKLOG, GAIN, RATE, STOPPING, interleave, lock};
-    use crate::Feedback;
+    use super::{Band, GAIN, LOW, RATE, STOPPING, STREAM, Stream, TARGET, TOP_UP, excess, interleave, lock, rumble};
+    use super::usb::{Flow, Rise, Strength};
+    use crate::playstation;
+    use crate::{endpoint::{self, Container}, playstation::audio_owner};
+    use crate::{Feedback, speaker};
     use std::sync::atomic::Ordering;
-    use std::time::Duration;
+    use std::time::{Duration, Instant};
 
     use windows::Win32::Foundation::PROPERTYKEY;
     use windows::Win32::Media::Audio::{
@@ -444,12 +511,20 @@ mod player {
     };
     /// Buffer asked of WASAPI and how full we keep it (100 ns units / frames).
     const BUFFER_HNS: i64 = 400_000;
-    const TARGET_FRAMES: u32 = RATE / 1000 * 25;
     /// `WAVE_FORMAT_IEEE_FLOAT` and `WAVE_FORMAT_EXTENSIBLE`.
     const FLOAT_TAG: u16 = 3;
     const EXTENSIBLE_TAG: u16 = 0xfffe;
     /// `KSDATAFORMAT_SUBTYPE_IEEE_FLOAT`.
     const FLOAT_SUBTYPE: GUID = GUID::from_u128(0x00000003_0000_0010_8000_00aa00389b71);
+
+    /// The first wait before Bluetooth is tried again, and the longest.
+    pub(super) const AGAIN: Duration = Duration::from_millis(250);
+    const AGAIN_MOST: Duration = Duration::from_secs(8);
+
+    /// The wait after `wait`, for a try that went on for `played`.
+    pub(super) fn next_wait(wait: Duration, played: Duration) -> Duration {
+        if played >= Duration::from_secs(5) { AGAIN } else { (wait * 2).min(AGAIN_MOST) }
+    }
 
     pub fn run() {
         // SAFETY: COM on this thread of ours.
@@ -458,14 +533,46 @@ mod player {
             return;
         }
         let mut announced = false;
+        // A pad (this connection of it) whose link did not carry the stream.
+        let mut given_up = None;
+        // The pad last played on over Bluetooth, and the wait before the next
+        // try: longer each time one ends at once.
+        let mut tried = None;
+        let mut again = AGAIN;
         while !STOPPING.load(Ordering::Acquire) {
             let before_probe = super::wake_seq();
+            if let Some(id) = playstation::media_pad() {
+                if given_up != Some(id) {
+                    announced = false;
+                    if tried != Some(id) {
+                        tried = Some(id);
+                        again = AGAIN;
+                    }
+                    let began = Instant::now();
+                    super::clear_pending();
+                    let routing = Routing;
+                    let played = super::bluetooth::play(id, || STREAM.store(id + 1, Ordering::Release));
+                    let pause = again;
+                    again = next_wait(again, began.elapsed());
+                    drop(routing);
+                    if let Err(why) = played {
+                        given_up = Some(id);
+                        tracing::warn!(why, "haptics: this Bluetooth link does not carry them; plain rumble, and the speaker's sounds on the main output, until the pad reconnects");
+                    }
+                    super::clear_pending();
+                    super::wait_for_retry(before_probe, pause);
+                    continue;
+                }
+                super::clear_pending();
+                super::wait_for_retry(before_probe, Duration::from_secs(1));
+                continue;
+            }
             // SAFETY: COM calls with parameters built here.
             match unsafe { find() } {
-                Ok(Some((device, name))) => {
+                Ok(Some(((device, owner), name))) => {
                     announced = false;
                     // SAFETY: as above.
-                    if let Err(e) = unsafe { play(&device, &name) }
+                    if let Err(e) = unsafe { play(&device, &name, owner) }
                         && !STOPPING.load(Ordering::Acquire)
                     {
                         tracing::warn!(error = %e, "haptics: playback stopped; looking for the controller again");
@@ -473,7 +580,7 @@ mod player {
                 }
                 Ok(None) if !announced => {
                     tracing::warn!(
-                        "haptics: no 4-channel DualSense audio endpoint (connect it by USB); looking again every few seconds"
+                        "haptics: no matching four-channel output for a single wired DualSense"
                     );
                     announced = true;
                 }
@@ -490,14 +597,8 @@ mod player {
         }
     }
 
-    /// Whether an endpoint name is the controller's.
-    pub(super) fn is_dualsense(name: &str) -> bool {
-        name.contains("DualSense") || name.contains("Wireless Controller")
-    }
-
-    /// Picks the first matching DualSense candidate whose probed channel count
-    /// is 4, skipping non-DualSense endpoints and any candidate whose probe
-    /// fails (e.g. a stale or asleep Bluetooth "Wireless Controller" endpoint).
+    /// Probe only endpoints already matched to the active HID connection.
+    /// A failed or stereo endpoint must not exclude a later working one.
     pub(super) fn select_endpoint<D, E, I, F>(candidates: I, mut probe_channels: F) -> Option<(D, String)>
     where
         I: IntoIterator<Item = (D, String)>,
@@ -505,9 +606,6 @@ mod player {
         E: std::fmt::Display,
     {
         for (device, name) in candidates {
-            if !is_dualsense(&name) {
-                continue;
-            }
             match probe_channels(&device, &name) {
                 Ok(4) => return Some((device, name)),
                 Ok(channels) => {
@@ -521,8 +619,26 @@ mod player {
         None
     }
 
-    /// The controller's endpoint: a render endpoint by its name, with 4 channels.
-    unsafe fn find() -> windows::core::Result<Option<(IMMDevice, String)>> {
+    /// Any WASAPI error, even after starting playback, must restore the main output.
+    struct Routing;
+
+    impl Drop for Routing {
+        fn drop(&mut self) {
+            speaker::route(None);
+            STREAM.store(0, Ordering::Release);
+            rumble::ask((0, 0));
+        }
+    }
+
+    type Owner = (u64, Container);
+    type Output = (IMMDevice, Owner);
+
+    /// A translated or stale endpoint name is insufficient. Require the same
+    /// physical device and a DualSense, then check its channel count.
+    unsafe fn find() -> windows::core::Result<Option<(Output, String)>> {
+        let Some(owner) = audio_owner() else {
+            return Ok(None);
+        };
         // SAFETY: COM calls with parameters built here; the property and the
         // mix format are read, then freed.
         unsafe {
@@ -548,9 +664,11 @@ mod player {
                     String::new()
                 };
                 let _ = PropVariantClear(&mut value);
-                candidates.push((device, name));
+                if endpoint::container(&device) == Some(owner.1) && endpoint::dualsense(&device, &name) {
+                    candidates.push(((device, owner), name));
+                }
             }
-            Ok(select_endpoint(candidates, |device, _| {
+            Ok(select_endpoint(candidates, |(device, _), _| {
                 let client: IAudioClient = device.Activate(CLSCTX_ALL, None)?;
                 let format = client.GetMixFormat()?;
                 if format.is_null() {
@@ -563,7 +681,7 @@ mod player {
         }
     }
 
-    unsafe fn play(device: &IMMDevice, name: &str) -> windows::core::Result<()> {
+    unsafe fn play(device: &IMMDevice, name: &str, owner: Owner) -> windows::core::Result<()> {
         // SAFETY: COM calls with parameters built here; the render buffer is
         // written only between `GetBuffer` and `ReleaseBuffer`.
         unsafe {
@@ -590,6 +708,9 @@ mod player {
                 client.Initialize(AUDCLNT_SHAREMODE_SHARED, 0, BUFFER_HNS, 0, format, None);
             CoTaskMemFree(Some(format as *const _));
             result?;
+            if channels != 4 || audio_owner() != Some(owner) {
+                return Ok(());
+            }
             if !(float && bits == 32 || !float && bits == 16) {
                 tracing::warn!(
                     bits,
@@ -606,8 +727,17 @@ mod player {
             }
             let size = client.GetBufferSize()?;
             let render: IAudioRenderClient = client.GetService()?;
+            super::clear_pending();
             client.Start()?;
+            let _routing = Routing;
+            STREAM.store(owner.0 + 1, Ordering::Release);
+            let mut flow = Flow::new(std::time::Instant::now());
+            let mut interval = std::time::Instant::now();
+            let mut band = Band::new();
+            let (mut rise, mut settle) = (Rise::default(), Rise::default());
+            let (mut haptics, mut speech) = (Stream::default(), Stream::default());
             let mut applied = Feedback::default();
+            let mut strength = Strength::new(super::usb::strength());
             tracing::info!(
                 name,
                 channels,
@@ -616,50 +746,97 @@ mod player {
                 buffer = size,
                 "haptics: playing on the controller's channels 3 and 4"
             );
-            let target = TARGET_FRAMES.min(size);
+            let target = TARGET.min(size);
             let mut frames = vec![[0f32; 2]; size as usize];
             let mut mixed = vec![0f32; size as usize * channels];
+            let mut voice = vec![0f32; size as usize];
             while !STOPPING.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(3));
-                if STOPPING.load(Ordering::Acquire) {
+                if STOPPING.load(Ordering::Acquire) || audio_owner() != Some(owner) {
                     break;
                 }
-                // Reset the dedicated controller stream to discard samples
-                // already submitted to WASAPI, including a fast mute/unmute.
+                // Only reroute once the current HID reader has confirmed the
+                // output path. Muting the game's vibration never silences calls.
+                let owns = speaker::usb_owner(owner.1) == Some(owner.0);
+                let speaker_ready = owns && speaker::usb_headphones(owner.1) == Some(false);
+                speaker::route((speaker_ready && crate::frame::focused()).then_some(owner.0));
                 let now = Feedback::current();
                 if now != applied {
-                    if applied.enabled() {
-                        client.Stop()?;
-                        client.Reset()?;
-                    }
-                    if now.enabled() {
-                        client.Start()?;
-                    }
+                    client.Stop()?;
+                    client.Reset()?;
+                    client.Start()?;
                     applied = now;
-                }
-                if !applied.enabled() {
-                    continue;
+                    band.reset();
+                    haptics = Stream::default();
+                    strength = Strength::new(super::usb::strength());
+                    flow = Flow::new(std::time::Instant::now());
                 }
                 let padding = client.GetCurrentPadding()?;
-                if padding >= target {
+                if flow.stopped(padding, std::time::Instant::now()) {
+                    tracing::warn!("controller audio: endpoint stopped draining");
+                    break;
+                }
+                let room = target.saturating_sub(padding) as usize;
+                if room == 0 {
                     continue;
                 }
-                let want = (target - padding) as usize;
-                let got = {
+                let asked = super::usb::strength();
+                rumble::ask(if applied.allows() && crate::frame::focused() {
+                    crate::playstation::audio_motors(owner.0)
+                } else {
+                    (0, 0)
+                });
+                let queued = if applied.allows() {
                     let mut guard = lock();
                     let Some(ring) = guard.as_mut() else {
-                        return Ok(());
+                        break;
                     };
-                    ring.trim(BACKLOG);
-                    ring.pop_into(&mut frames[..want])
+                    if haptics.ready(ring.len) {
+                        ring.trim(ring.len - excess(ring.len, padding));
+                        ring.len
+                    } else {
+                        0
+                    }
+                } else {
+                    0
                 };
-                // Nothing to play: let the endpoint run dry (it plays silence)
-                // rather than add latency ahead of the next haptic sound.
-                if got > 0 && applied.allows() {
-                    let data = render.GetBuffer(got as u32)?;
-                    let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                let waiting = if speaker::routed() && speech.ready(speaker::queued()) {
+                    speaker::drop_oldest(excess(speaker::queued(), padding));
+                    speaker::queued()
+                } else {
+                    0
+                };
+                let got = match speaker::together(queued, waiting).min(room) {
+                    0 if (haptics.playing || speech.playing || band.rumbling()) && padding < LOW => {
+                        ((LOW + TOP_UP - padding) as usize).min(room)
+                    }
+                    n => n,
+                };
+                if got > 0 {
+                    let moved = match lock().as_mut() {
+                        Some(ring) if haptics.playing => ring.pop_into(&mut frames[..got]),
+                        _ => 0,
+                    };
+                    frames[moved..got].fill([0.0; 2]);
+                    let spoken = if speech.playing { speaker::drain_into(&mut voice[..got]) } else { 0 };
+                    if haptics.playing || band.rumbling() {
+                        let gain = f32::from_bits(GAIN.load(Ordering::Relaxed));
+                        for frame in &mut frames[..got] {
+                            *frame = band.push(rise.push(*frame).map(|x| x * gain));
+                        }
+                    }
+                    for frame in &mut frames[..got] {
+                        *frame = settle.push(strength.push(*frame, asked));
+                    }
+                    if !applied.allows() || !crate::frame::focused() {
+                        frames[..got].fill([0.0; 2]);
+                    }
                     let out = &mut mixed[..got * channels];
-                    interleave(&frames[..got], gain, channels, out);
+                    interleave(&frames[..got], 1.0, channels, out);
+                    if speaker::routed() {
+                        speaker::interleave(&voice[..spoken], channels, out);
+                    }
+                    let data = render.GetBuffer(got as u32)?;
                     if float {
                         std::ptr::copy_nonoverlapping(out.as_ptr(), data.cast::<f32>(), out.len());
                     } else {
@@ -669,6 +846,19 @@ mod player {
                         }
                     }
                     render.ReleaseBuffer(got as u32, 0)?;
+                    flow.gave(got);
+                    if haptics.playing && !haptics.played(got, moved) && !band.rumbling() {
+                        band.reset();
+                    }
+                    if speech.playing {
+                        speech.played(got, spoken);
+                    }
+                    if interval.elapsed() >= Duration::from_secs(10) {
+                        interval = std::time::Instant::now();
+                        speaker::tell_first_sounds();
+                        let (over, gaps) = speaker::trouble();
+                        tracing::debug!(over, gaps, quiet = speaker::silent(1e-5), "controller speaker");
+                    }
                 }
             }
             let _ = client.Stop();
@@ -680,6 +870,51 @@ mod player {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// The gain at `hz` of what [`Band`] gives the pad, read the way the
+    /// pad reads it (every 16th sample), against the input's.
+    fn gain_db(hz: f64) -> f64 {
+        let mut band = Band::new();
+        let n = 48_000;
+        let tone = |i: usize| 0.5 * (2.0 * std::f64::consts::PI * hz * i as f64 / 48_000.0).sin();
+        let picked: Vec<f64> = (0..n).map(|i| f64::from(band.push([tone(i) as f32; 2])[0])).step_by(STEP).collect();
+        // After the filter's start, the 3 kHz samples' power against the
+        // tone's (0.125 for 0.5 amplitude).
+        let tail = &picked[picked.len() / 2..];
+        let power = tail.iter().map(|x| x * x).sum::<f64>() / tail.len() as f64;
+        10.0 * (power / 0.125).log10()
+    }
+
+    #[test]
+    fn passes_the_band_and_folds_nothing_back() {
+        for hz in [30.0, 100.0, 250.0, 500.0, 1000.0] {
+            let db = gain_db(hz);
+            assert!(db.abs() < 0.3, "{hz} Hz: {db:.2} dB");
+        }
+        // Above 1.5 kHz the pad would read a tone folded below it.
+        for hz in [1600.0, 2000.0, 2700.0, 3100.0, 4500.0, 9000.0] {
+            let db = gain_db(hz);
+            assert!(db < -38.0, "{hz} Hz folds back at {db:.1} dB");
+        }
+    }
+
+    #[test]
+    fn streams_start_and_end_together() {
+        let mut s = Stream::default();
+        assert!(!s.ready(0));
+        // A whole start's worth queued: it starts at once, and keeps going
+        // while frames come.
+        assert!(s.ready(768));
+        assert!(s.played(256, 256));
+        assert!(s.played(2000, 0));
+        // 2400 frames with nothing from it: the sound is over.
+        assert!(!s.played(400, 0));
+        assert!(!s.playing);
+        // The mixer ahead of the pad: back to a start's worth in all.
+        assert_eq!(excess(100, 1000), 0);
+        assert_eq!(excess(2500, 500), 2500 + 500 - 768);
+        assert_eq!(excess(2000, 1000), 2000);
+    }
 
     #[test]
     fn title_slider_mutes_all_feedback_and_discards_pending_data() {
@@ -748,18 +983,8 @@ mod tests {
     }
 
     #[test]
-    fn endpoint_names() {
-        assert!(player::is_dualsense(
-            "Speakers (DualSense Wireless Controller)"
-        ));
-        assert!(player::is_dualsense("Speakers (Wireless Controller)"));
-        assert!(!player::is_dualsense("Speakers (Realtek(R) Audio)"));
-    }
-
-    #[test]
     fn endpoint_selection_skips_failing_and_stereo_endpoints_to_reach_usb_4ch() {
         let candidates = vec![
-            (0u32, "Speakers (Realtek(R) Audio)".to_owned()),
             (1u32, "Speakers (Wireless Controller)".to_owned()),
             (2u32, "Headset (Wireless Controller)".to_owned()),
             (3u32, "Speakers (DualSense Wireless Controller)".to_owned()),
@@ -768,7 +993,7 @@ mod tests {
             1 => Err("AUDCLNT_E_DEVICE_INVALIDATED"),
             2 => Ok(2),
             3 => Ok(4),
-            other => panic!("non-DualSense endpoint {other} should not be probed"),
+            other => panic!("unknown endpoint {other}"),
         });
         assert_eq!(
             picked,
@@ -811,8 +1036,7 @@ mod tests {
         for mode in [Mode::Off, Mode::Auto, Mode::Both, Mode::Native] {
             let blocker = |raw| hook_disabled_by(parse_haptics_setting(raw), || mode);
             assert_eq!(blocker(Some("0")), Some(HookDisabledBy::Haptics));
-            assert_eq!(blocker(Some("1")), None);
-            for raw in [None, Some("auto")] {
+            for raw in [None, Some("auto"), Some("1")] {
                 assert_eq!(
                     blocker(raw),
                     (mode == Mode::Off).then_some(HookDisabledBy::DualSense)
@@ -822,15 +1046,14 @@ mod tests {
     }
 
     #[test]
-    fn explicit_haptics_skips_dualsense_mode_lookup() {
+    fn disabled_haptics_skips_dualsense_mode_lookup() {
         let mode = || -> playstation::Mode {
-            panic!("only Auto should consult LARP_DUALSENSE")
+            panic!("disabled haptics should not consult LARP_DUALSENSE")
         };
         assert_eq!(
             hook_disabled_by(HapticsSetting::Off, mode),
             Some(HookDisabledBy::Haptics)
         );
-        assert_eq!(hook_disabled_by(HapticsSetting::ForceOn, mode), None);
     }
 
     #[test]

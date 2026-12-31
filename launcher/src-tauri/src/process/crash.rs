@@ -73,6 +73,7 @@ struct Evidence<'a> {
     archive: Option<&'static str>,
     low_memory: bool,
     watchdog: bool,
+    device_stuck: bool,
     rtss_dlss_fg: bool,
     /// A long wait for the graphics card was under way at the fault.
     card_wait: bool,
@@ -151,6 +152,11 @@ fn long_card_timeout(e: &Evidence<'_>) -> bool {
 // A mod that hooks a function is on the stack of every caller, so it can be
 // innocent. The card shows an unknown cause as a possible one.
 const MOD_CAUSE: &str = "A native mod was running in the part of the game that crashed.";
+const DEVICE_CAUSE: &str = "The game stopped responding. A USB or Bluetooth device did not answer when the game looked for controllers.";
+const DEVICE_STEPS: &[&str] = &[
+    "Restart Windows.",
+    "Unplug the USB and Bluetooth devices you do not need, then connect them again one at a time.",
+];
 const MOD_STEPS: &[&str] = &[
     "Turn off Native mods on the Mods page and play the same part again.",
     "If the crash is gone, turn the mods back on one at a time.",
@@ -178,6 +184,7 @@ const RULES: &[Rule] = &[
     Rule("low-memory", |e| e.low_memory, Likely, "Something is using memory the game needs, so the game could not start.", LOW_MEMORY_STEPS),
     Rule("gpu-wait", |e| e.watchdog && e.card_wait, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
     Rule("gpu-waited", |e| e.watchdog && e.card_waited, Likely, CARD_WAIT, &[SYSTEM, PROFILE]),
+    Rule("device", |e| e.watchdog && e.device_stuck, Likely, DEVICE_CAUSE, DEVICE_STEPS),
     Rule("watchdog", |e| e.watchdog, Likely, "The game may have timed out waiting for a frame or shader compilation.", &["Try Play again to reuse completed shaders.", "Close memory-intensive apps."]),
     Rule("rtss-dlss-fg", |e| e.rtss_dlss_fg, Likely, RTSS_CAUSE, RTSS_STEPS),
     Rule("nvidia-driver", |e| e.module == Some("nvwgf2umx.dll") && e.offset.is_some_and(|at| NVIDIA_SITES.contains(&at)), Likely, NVIDIA_CAUSE, NVIDIA_STEPS),
@@ -239,6 +246,7 @@ pub(super) fn classify(
         native_mod: fault == ACCESS
             && matches!(super::last_unhandled(&lower), Some((ACCESS, _)))
             && stack.native_mod(&diagnostics.mods),
+        device_stuck: diagnostics.device_stuck,
         module,
         offset: site.map(|(_, offset)| offset),
         header: lower_header.strip_prefix("larp: ").unwrap_or(&lower_header),
@@ -264,7 +272,13 @@ pub(super) fn classify(
         .iter()
         .find(|rule| rule.1(&evidence))
         .expect("fallback rule");
-    let mut next_steps = steps.to_vec();
+    // The Play card replaces the exit notice. Keep its archive-specific
+    // guidance visible here too.
+    let mut next_steps = if id == "archive" && evidence.archive == Some(super::DAMAGED_ARCHIVE) {
+        vec![VERIFY, super::DAMAGED_ARCHIVE]
+    } else {
+        steps.to_vec()
+    };
     if id == "amd-compiler" && vendor == Some(0x1002) {
         next_steps.insert(0, "Check for an AMD Radeon driver update.");
     }

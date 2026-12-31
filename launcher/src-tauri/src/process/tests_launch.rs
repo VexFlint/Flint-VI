@@ -411,7 +411,14 @@ fn balanced_respects_xess_and_tolerates_missing_play_only_files() {
     set_frame_generation(&cfg, "default", "2x");
     let prep = prepare_command_for_adapter(&cfg, root, Kind::Shaders, None).unwrap();
     assert!(child_env(&prep, "LARP_MFG_UNLOCKER").is_none());
-    assert!(prepare_command(&cfg, root, Kind::Play).is_err());
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert!(child_env(&play, "LARP_MFG_UNLOCKER").is_none(), "a file that is gone is left out");
+    // A remembered shader folder that is gone gives way to the one beside the program.
+    let kept = child_env(&play, "LARP_SHADER_REPLACE").unwrap().to_owned();
+    cfg.paths.shader_replace = root.join("deleted installation/shader-replace");
+    let play = prepare_command(&cfg, root, Kind::Play).unwrap();
+    assert_eq!(child_env(&play, "LARP_SHADER_REPLACE"), Some(kept.as_os_str()));
+    cfg.paths.shader_replace.clear();
 
     fs::write(&cfg.launch.mfg_unlocker, b"marker").unwrap();
     let ini = settings::path(&cfg.paths.data_dir);

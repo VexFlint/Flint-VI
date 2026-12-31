@@ -1,8 +1,9 @@
+// VODKA Continued, 2026-12-28. Offer S3RAPH-1M's shared-mode stereo output before device recovery.
 //! The output the engine plays through, when the one Windows names will not do.
 //!
 //! The engine plays through Windows' spatial sound and asks the default output for it, no other. Some outputs have none (those that programs of
-//! headsets put in the place of the real ones, for example), and the game would stay silent. The engine's own function goes first here, as always;
-//! only when it fails are other ways tried, each through that same function: the same output with the engine's switch for plain stereo, then every
+//! headsets put in the place of the real ones, for example), and the game would stay silent. The optional shared-mode mix gets the first try.
+//! Otherwise the engine tries its usual spatial output first. Only after failure does it try the same output with plain stereo, then every
 //! other output there is, the likeliest first.
 //!
 //! When it begins the engine asks once. When it has lost an output later (one was unplugged, or Windows names another), a thread of its own asks
@@ -25,7 +26,7 @@ use windows::Win32::System::Com::{CLSCTX_ALL, COINIT_MULTITHREADED, CoCreateInst
 use windows::Win32::System::Variant::{VT_LPWSTR, VT_UI4};
 use windows::core::{GUID, HSTRING, Interface};
 
-use crate::{guard, lock, program};
+use crate::{guard, lock, program, spatial};
 
 /// The engine's function: its object, the output, whether that is worn on the head, whether it is another than before, its settings; whether it
 /// worked ([`yes`]).
@@ -69,7 +70,7 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
     // SAFETY: the output is the engine's as long as it is in here.
     let named = unsafe { IMMDevice::from_raw_borrowed(&output) };
     guard((), || rich_again(named));
-    let mut answer = begin(output, worn);
+    let mut answer = preferred(named, spatial::enabled(), |device| begin(device, worn));
     if yes(answer) {
         tracing::info!("sound: plays on the output Windows names (worn on the head: {}, another than before: {})", yes(worn), yes(changed));
         became(this, Now::Plays);
@@ -84,6 +85,14 @@ unsafe fn begin_with(engines: Begin, this: *mut c_void, output: *mut c_void, wor
         FAILED.store(0, Relaxed);
     }
     answer
+}
+
+// The bridge renders on the default device. Keep the engine's other outputs available for recovery.
+fn preferred(named: Option<&IMMDevice>, stereo: bool, begin: impl FnOnce(*mut c_void) -> u32) -> u32 {
+    let Some(device) = named else { return begin(std::ptr::null_mut()) };
+    let bridge = stereo.then(|| spatial::stereo_device(device.clone()));
+    // Only the existing recovery path can decide when it is safe to ask the engine again.
+    begin(bridge.as_ref().unwrap_or(device).as_raw())
 }
 
 // ---- Who tells the engine that it could begin again --------------------------------------------------------------------------------------
@@ -393,6 +402,78 @@ mod tests {
     use std::cell::Cell;
 
     use super::*;
+
+    #[windows::core::implement(IMMDevice)]
+    struct TestDevice(std::sync::Arc<AtomicUsize>);
+
+    impl Drop for TestDevice {
+        fn drop(&mut self) {
+            self.0.fetch_add(1, Relaxed);
+        }
+    }
+
+    impl windows::Win32::Media::Audio::IMMDevice_Impl for TestDevice_Impl {
+        fn Activate(
+            &self, _: *const GUID, _: windows::Win32::System::Com::CLSCTX, _: *const PROPVARIANT, _: *mut *mut c_void,
+        ) -> windows::core::Result<()> {
+            Err(windows::core::Error::empty())
+        }
+
+        fn OpenPropertyStore(
+            &self, _: windows::Win32::System::Com::STGM,
+        ) -> windows::core::Result<windows::Win32::UI::Shell::PropertiesSystem::IPropertyStore> {
+            Err(windows::core::Error::empty())
+        }
+
+        fn GetId(&self) -> windows::core::Result<windows::core::PWSTR> {
+            Err(windows::core::Error::empty())
+        }
+
+        fn GetState(&self) -> windows::core::Result<windows::Win32::Media::Audio::DEVICE_STATE> {
+            Ok(DEVICE_STATE_ACTIVE)
+        }
+    }
+
+    #[test]
+    fn shared_stereo_is_optional_and_releases_the_output_after_the_last_reference() {
+        let drops = std::sync::Arc::new(AtomicUsize::new(0));
+        let device: IMMDevice = TestDevice(drops.clone()).into();
+        let original = device.as_raw();
+        let keep = std::cell::RefCell::new(None);
+        assert_eq!(preferred(None, true, |raw| u32::from(raw.is_null())), 1);
+        assert_eq!(preferred(Some(&device), false, |raw| u32::from(raw == original)), 1);
+        let answer = preferred(Some(&device), true, |raw| {
+            assert_ne!(raw, original);
+            // SAFETY: the wrapper holds its own reference throughout this call.
+            let wrapped = unsafe { IMMDevice::from_raw_borrowed(&raw) }.unwrap();
+            keep.replace(Some(wrapped.clone()));
+            0x101
+        });
+        assert_eq!(answer, 0x101);
+        drop(device);
+        assert_eq!(drops.load(Relaxed), 0);
+        let wrapped = keep.into_inner().unwrap();
+        // SAFETY: the fake device has no output. Only the bridge supplies a spatial client.
+        unsafe {
+            assert_eq!(wrapped.GetState().unwrap(), DEVICE_STATE_ACTIVE);
+            assert!(wrapped.Activate::<IAudioClient>(CLSCTX_ALL, None).is_err());
+            let client: ISpatialAudioClient = wrapped.Activate(CLSCTX_ALL, None).unwrap();
+            assert_eq!(client.GetMaxDynamicObjectCount().unwrap(), 0);
+        }
+        drop(wrapped);
+        assert_eq!(drops.load(Relaxed), 1);
+    }
+
+    #[test]
+    fn rejected_stereo_leaves_retry_timing_to_the_normal_recovery_path() {
+        let device: IMMDevice = TestDevice(Default::default()).into();
+        let answer = preferred(Some(&device), true, |raw| {
+            assert_ne!(raw, device.as_raw());
+            0x100
+        });
+        assert_eq!(answer, 0x100);
+        assert!(!yes(answer));
+    }
 
     fn output(id: &str, form: Option<u32>, formats: u32) -> Output {
         Output { id: Some(id.into()), name: None, form, formats }

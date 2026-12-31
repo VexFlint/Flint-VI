@@ -1,22 +1,27 @@
+// VODKA Continued, 2026-12-29. Distinguish a paused player from leaving the world for input scans.
+// VODKA Continued, 2026-12-29. Adapt somacoder's saved F8 camera cycle (89790f56).
+// VODKA Continued, 2026-12-27. Port twinsticks' DualSense controls via skuzadev (9cc2bd79).
+// VODKA Continued, 2026-12-27. Port twinsticks' controller remaps via skuzadev (8cb94504).
+// VODKA Continued, 2026-12-27. Adapt dsh38 and skuzadev's drone inputs (9aee8837, ec6b44f7).
 //! Vehicle seat detection, camera auto-center hold (`auto` / `off` / `on`),
 //! and Cinematic Camera detection for mouse and keyboard on retail build
 //! 1.0.2.1 (`b99f876b`, RVAs from preferred base `0x140000000`).
 //!
 //! - Seat detection (`Driver` land vehicles, `BoatDriver` boats/watercraft,
-//!   `AircraftPilot` planes/helicopters/blimps, `Passenger`, `None`): read
+//!   `AircraftPilot` planes/helicopters/blimps, `DronePilot`, `Passenger`, `None`): read
 //!   purely from ECS component state so [`crate::mnk`] can apply per-seat
 //!   driving, boat-jump, and aircraft-yaw ergonomics.
 //! - Vehicle camera auto-center (`VehicleAutoCenter = auto | off | on`,
 //!   `F8` cycles live): hooks `0x1407c5ee1 -> 0x140b69900`; `auto` holds the
 //!   camera free for 1.5 s after mouse motion before letting the title center
-//!   behind the vehicle (GTA V PC feel).
+//!   behind the vehicle.
 //! - Cinematic Camera detection (`camCinematicDirector` / dominant rendered
 //!   director): lets [`crate::mnk`] yield `Space` back to `X` (Auto Drive)
 //!   and keep `LMB`/`RMB` on `RT`/`LT` for `SPEED 1 / 2 / 3` prompts.
 
 use std::cell::RefCell;
 use std::sync::LazyLock;
-use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, AtomicUsize, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, AtomicU64, AtomicUsize, Ordering};
 use std::time::Instant;
 
 use larp_loader::callhook::{self, Regs};
@@ -67,7 +72,7 @@ const GLOBAL_COMP_REGISTRY: usize = 0x0abb_f3b0;
 const GLOBAL_COMP_REG_STRIDE: usize = 0x238;
 const VEH_SEAT_COMP_SLOT_OFF: usize = 0x77;
 /// Vehicle ECS component table (`0x144db6340`) & tag manager (`0x1401a2a90`, `0x144efb330`):
-/// GTA VI checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
+/// The title checks `joaat("wheelchair")` (`0xb9c8d333`) in component `0x0d` (`+0x680` bitset)
 /// 21 times in its own vehicle input dispatcher (`0x1412ae4e0`) to suppress driving controls.
 const VEH_COMP_STRIDE: usize = 0x0abb_dfe4;
 const VEH_COMP_MAP: usize = 0x0abb_dff0;
@@ -76,13 +81,15 @@ const VEH_COMP_TAGS: usize = 0x0d;
 const VEH_TAGS_BITSET_OFF: u64 = 0x680;
 const VEH_TAG_MGR: usize = 0x0856_6280;
 const VEH_TAG_WHEELCHAIR: u32 = 0xb9c8_d333;
+// The race drone has a helicopter model type and a separate drone tag.
+const VEH_TAG_DRONE: u32 = 0xbee6_6aeb;
 
 #[repr(u8)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum AutoCenterMode {
     /// Never auto-center the vehicle camera.
     Off = 0,
-    /// Hold the vehicle camera free for 1.5 s after mouse motion (GTA V PC feel).
+    /// Hold the vehicle camera free for 1.5 s after mouse motion.
     #[default]
     Auto = 1,
     /// Stock console auto-center behavior.
@@ -107,6 +114,14 @@ impl AutoCenterMode {
         }
     }
 
+    pub(crate) const fn cycled(self) -> Self {
+        match self {
+            Self::Auto => Self::Off,
+            Self::Off => Self::On,
+            Self::On => Self::Auto,
+        }
+    }
+
     pub const fn as_str(self) -> &'static str {
         match self {
             Self::Off => "off",
@@ -125,6 +140,13 @@ pub enum Seat {
     BoatDriver,
     AircraftPilot,
     Passenger,
+    DronePilot,
+}
+
+impl Seat {
+    pub(crate) fn is_aircraft(self) -> bool {
+        matches!(self, Self::AircraftPilot | Self::DronePilot)
+    }
 }
 
 static BASE: AtomicUsize = AtomicUsize::new(0);
@@ -148,9 +170,21 @@ pub fn note_mouse_motion() {
     }
 }
 
-/// Whether the vehicle camera auto-center call hook is installed (`F8` cycling available).
+/// Whether the vehicle camera auto-center call hook is installed.
 pub fn auto_center_hook_active() -> bool {
     AC_HOOKED.load(Ordering::Relaxed)
+}
+
+/// Whether FasterMP is in this game. Its F8 opens the servers, so ours must not
+/// turn the vehicle camera's centering off with the same key.
+pub fn fastermp_takes_f8() -> bool {
+    #[link(name = "kernel32")]
+    unsafe extern "system" {
+        fn GetModuleHandleW(name: *const u16) -> *mut std::ffi::c_void;
+    }
+    let name: Vec<u16> = "sixm_host.dll\0".encode_utf16().collect();
+    // SAFETY: a lookup by a NUL-terminated name that takes no reference.
+    !unsafe { GetModuleHandleW(name.as_ptr()) }.is_null()
 }
 
 fn should_bypass_auto_center_at(mode: AutoCenterMode, last_move_us: u64, now: u64) -> bool {
@@ -171,32 +205,6 @@ fn should_bypass_auto_center() -> bool {
 /// Updates the live vehicle camera auto-center mode.
 pub fn set_auto_center_mode(mode: AutoCenterMode) {
     AUTO_CENTER_MODE.store(mode as u8, Ordering::Release);
-}
-
-/// Cycles vehicle camera auto-center mode live (`F8`: `auto -> off -> on -> auto`).
-pub fn cycle_auto_center() -> AutoCenterMode {
-    let mut cur = AUTO_CENTER_MODE.load(Ordering::Acquire);
-    let next = loop {
-        let next_mode = match AutoCenterMode::from_u8(cur) {
-            AutoCenterMode::Auto => AutoCenterMode::Off,
-            AutoCenterMode::Off => AutoCenterMode::On,
-            AutoCenterMode::On => AutoCenterMode::Auto,
-        };
-        match AUTO_CENTER_MODE.compare_exchange_weak(
-            cur,
-            next_mode as u8,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        ) {
-            Ok(_) => break next_mode,
-            Err(observed) => cur = observed,
-        }
-    };
-    tracing::info!(
-        mode = next.as_str(),
-        "vehicle controls: camera auto-center cycled (F8)"
-    );
-    next
 }
 
 thread_local! {
@@ -269,7 +277,7 @@ unsafe fn install_auto_center(base: usize, mode: AutoCenterMode) {
             AC_HOOKED.store(true, Ordering::Release);
             tracing::info!(
                 mode = mode.as_str(),
-                "vehicle controls: camera auto-center hook installed (F8 cycles auto/off/on)"
+                "vehicle controls: camera auto-center hook installed"
             );
         }
         Err(e) => {
@@ -367,59 +375,157 @@ unsafe fn hold_auto_center(ac: u64, heading: f32, pitch: f32) {
     }
 }
 
-fn in_play(base: usize) -> bool {
-    if crate::mouselook::map_active() {
-        return false;
+#[derive(Clone, Copy, Default)]
+pub(super) struct InputWorld {
+    pub(super) player: Option<u64>,
+    pub(super) playing: bool,
+}
+
+fn input_world_at(base: usize) -> InputWorld {
+    if base == 0 || crate::mouselook::map_active() {
+        return InputWorld::default();
     }
     // SAFETY: `.data` globals of build 1.0.2.1.
     unsafe {
-        *((base + UI_FRONTEND_ACTIVE) as *const u8) == 0
+        if *((base + UI_FRONTEND_ACTIVE) as *const u8) != 0 {
+            return InputWorld::default();
+        }
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        let playing = player != 0
             && *((base + USER_PAUSE) as *const u8) == 0
             && *((base + MENU_PAUSE) as *const u8) == 0
-            && *((base + SYS_PAUSE) as *const u8) == 0
-            && ((base + LOCAL_PLAYER) as *const u64).read_unaligned() != 0
+            && *((base + SYS_PAUSE) as *const u8) == 0;
+        InputWorld { player: (player != 0).then_some(player), playing }
     }
+}
+
+pub(super) fn input_world() -> InputWorld {
+    input_world_at(BASE.load(Ordering::Acquire))
+}
+
+fn in_play(base: usize) -> bool {
+    input_world_at(base).playing
 }
 
 /// Whether the supported title has a local player and gameplay input is active.
 pub(crate) fn in_world() -> bool {
-    let base = BASE.load(Ordering::Acquire);
-    base != 0 && in_play(base)
+    input_world().playing
+}
+
+/// Who the player is, where the title says so: its model's name (`+0x174`)
+/// and its person's (`+0x110`) must agree.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Character {
+    Jason,
+    Lucia,
+}
+
+/// Model info of the player's ped (`[ped + 0x20]`): joaat of the model's name,
+/// and of the person it is.
+const PED_MODEL_NAME_OFF: u64 = 0x174;
+const PED_PERSON_OFF: u64 = 0x110;
+const CHARACTERS: [(Character, u32, u32); 2] = [
+    (Character::Jason, 0x072b_3ff4, 0x257e_5bac), // "player_jason", "jason"
+    (Character::Lucia, 0xd058_819f, 0x2fe5_af54), // "player_lucia", "lucia"
+];
+
+/// The player's character; `None` with no player, another model, or anything
+/// that makes no sense.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+pub(crate) unsafe fn character(base: usize) -> Option<Character> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `.data` global of build 1.0.2.1; the ped and its model info are
+    // pointer-checked and the ped's type is checked first.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let model = ((player + 0x20) as *const u64).read_unaligned();
+        if !ptr_ok(model) {
+            return None;
+        }
+        let name = ((model + PED_MODEL_NAME_OFF) as *const u32).read_unaligned();
+        let person = ((model + PED_PERSON_OFF) as *const u32).read_unaligned();
+        CHARACTERS.iter().find(|c| (c.1, c.2) == (name, person)).map(|c| c.0)
+    }
+}
+
+/// The player's ped component that holds the wanted level, at `+0x5f2c`. The
+/// title keeps a copy of it at `0x147446558`, taken by `0x14088b687`. Both
+/// followed the stars from 0 to 5 in play tests; 6 was never seen.
+const WANTED_COMP: usize = 0x4a;
+const WANTED_LEVEL_OFF: u64 = 0x5f2c;
+const WANTED_COPY: usize = 0x0744_6558;
+/// The most stars the title shows.
+pub(crate) const WANTED_MAX: u32 = 6;
+
+/// The wanted level and the title's copy of it; `None` where they cannot be read.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn wanted_fields(base: usize) -> Option<(u32, u32)> {
+    if base == 0 {
+        return None;
+    }
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer- and size-checked.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) || ((player + 0x30) as *const u8).read() != ENTITY_TYPE_PED {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        if (handle & 0x003e_0000) != 0x0006_0000 {
+            return None;
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        let (comp, size) = ecs_slot_with_size((handle & INVALID_HANDLE_IDX) as usize, stride, map, pools, WANTED_COMP)?;
+        if size < WANTED_LEVEL_OFF + 4 {
+            return None;
+        }
+        let level = ((comp + WANTED_LEVEL_OFF) as *const u32).read_unaligned();
+        Some((level, ((base + WANTED_COPY) as *const u32).read_unaligned()))
+    }
+}
+
+/// The stars, only when the level and the title's copy agree and lie in 0 to
+/// 6; `None` for anything else.
+pub(crate) fn wanted_stars_of(fields: Option<(u32, u32)>) -> Option<u8> {
+    let (level, copy) = fields?;
+    (level == copy && level <= WANTED_MAX).then_some(level as u8)
+}
+
+/// The player's wanted stars, as [`wanted_stars_of`] takes them.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn wanted_stars(base: usize) -> Option<u8> {
+    // SAFETY: the caller's promise.
+    wanted_stars_of(unsafe { wanted_fields(base) })
 }
 
 /// Where the local player sits (`None` on foot, out of play, or unhooked).
 pub fn seat() -> Seat {
+    seat_at(BASE.load(Ordering::Acquire))
+}
+
+/// Controller-only mode has the checked image but no keyboard driving hooks.
+pub(crate) fn controller_seat() -> Seat {
+    seat_at(crate::HOST.get().map_or(0, |host| host.image.base()))
+}
+
+fn seat_at(base: usize) -> Seat {
     static LAST: AtomicU8 = AtomicU8::new(0);
     static LAST_WHEELCHAIR: AtomicBool = AtomicBool::new(false);
-    let base = BASE.load(Ordering::Acquire);
-    let (seat, veh_type, wheelchair) = if base == 0 || !in_play(base) {
-        (Seat::None, None, false)
-    } else {
-        // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
-        unsafe {
-            let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
-            if !ptr_ok(player) {
-                (Seat::None, None, false)
-            } else {
-                let handle = ((player + 0x9c) as *const u32).read_unaligned();
-                match vehicle_ped_is_in(base, player, handle) {
-                    None => (Seat::None, None, false),
-                    Some(veh) if is_driver_of(base, veh, player) => {
-                        let vt = vehicle_model_type(veh);
-                        // Wheelchairs keep the player in seat 0 while using on-foot
-                        // LT/RT aim & shoot controls (matching `0x144efb330`); report
-                        // `Passenger` so driving remaps stay off and auto-center holds.
-                        if is_wheelchair_veh(base, veh) {
-                            (Seat::Passenger, vt, true)
-                        } else {
-                            (classify_driver_seat(vt), vt, false)
-                        }
-                    }
-                    Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
-                }
-            }
-        }
-    };
+    // SAFETY: a registered Native host or keyboard hook supplies the checked build.
+    let (seat, veh_type, wheelchair) = unsafe { seat_in(base) }.unwrap_or((Seat::None, None, false));
     let code = seat as u8;
     if LAST.swap(code, Ordering::Relaxed) != code {
         tracing::debug!(?seat, ?veh_type, wheelchair, "vehicle controls: seat changed");
@@ -431,6 +537,180 @@ pub fn seat() -> Seat {
         );
     }
     seat
+}
+
+/// Which pair of trigger settings counts now ([`trigger_place`]).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TriggerPlace {
+    /// On foot or a passenger (a wheelchair too): Aim and Shoot Trigger.
+    OnFoot,
+    /// The driver's seat of any vehicle: Brake and Gas Trigger.
+    Driving,
+    /// Out of play, or the seat cannot be read surely: Trigger Strength.
+    Unsure,
+}
+
+/// Where the player is for the triggers: the driver's seat of a car, bike,
+/// boat or aircraft, and flying a drone, is driving; a passenger's seat and a
+/// wheelchair are on foot, as the title's own L2 and R2 are there.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+#[cfg_attr(test, allow(dead_code))]
+pub(crate) unsafe fn trigger_place(base: usize) -> TriggerPlace {
+    if base == 0 || !in_play(base) {
+        return TriggerPlace::Unsure;
+    }
+    // SAFETY: the caller's.
+    match unsafe { seat_in(base) } {
+        Some((Seat::Driver | Seat::BoatDriver | Seat::AircraftPilot | Seat::DronePilot, ..)) => TriggerPlace::Driving,
+        Some((Seat::Passenger, ..)) => TriggerPlace::OnFoot,
+        // No vehicle found: on foot only if the vehicle data says so too.
+        // SAFETY: the caller's.
+        Some((Seat::None, ..)) => match unsafe { in_vehicle(base) } {
+            Ok(false) => TriggerPlace::OnFoot,
+            Ok(true) => TriggerPlace::Unsure,
+            Err(Unknown { check, values }) => {
+                /// The checks that were logged, by [`Check`].
+                static LOGGED: AtomicU8 = AtomicU8::new(0);
+                let bit = 1 << check as u8;
+                if LOGGED.fetch_or(bit, Ordering::Relaxed) & bit == 0 {
+                    tracing::warn!(
+                        "adaptive triggers: not sure whether the player is on foot, so Trigger strength counts meanwhile: {} ({})",
+                        check.text(),
+                        values.map(|(name, value)| format!("{name}={value:#x}")).join(" "),
+                    );
+                }
+                TriggerPlace::Unsure
+            }
+        },
+        None => TriggerPlace::Unsure,
+    }
+}
+
+/// What [`in_vehicle`] could not make sense of.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Check {
+    Player,
+    Handle,
+    Tables,
+    Component,
+    AltComponent,
+    Vehicle,
+    AltVehicle,
+}
+
+impl Check {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Player => "the player is not a ped",
+            Self::Handle => "the player's handle is not a ped's",
+            Self::Tables => "the component tables cannot be read",
+            Self::Component => "the vehicle component cannot be read",
+            Self::AltComponent => "the second vehicle component cannot be read",
+            Self::Vehicle => "the vehicle component's vehicle is not one",
+            Self::AltVehicle => "the second vehicle component's vehicle is not one",
+        }
+    }
+}
+
+/// The check that failed and the values it read, for the log.
+#[derive(Debug)]
+struct Unknown {
+    check: Check,
+    values: [(&'static str, u64); 3],
+}
+
+/// Whether the local player is in a vehicle, from the same data as
+/// [`vehicle_ped_is_in`]; an error where that cannot be read or makes no sense.
+/// A component that says "in a vehicle" with an empty pointer is in none, as
+/// there.
+///
+/// # Safety
+/// `base` is the title's image of build 1.0.2.1.
+unsafe fn in_vehicle(base: usize) -> Result<bool, Unknown> {
+    let unknown = |check, values| Err(Unknown { check, values });
+    // SAFETY: `.data` globals of build 1.0.2.1, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        let kind = |entity: u64| if ptr_ok(entity) { ((entity + 0x30) as *const u8).read() } else { 0 };
+        if kind(player) != ENTITY_TYPE_PED {
+            return unknown(Check::Player, [("player", player), ("type", kind(player).into()), ("expected", ENTITY_TYPE_PED.into())]);
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        let ent_idx = (handle & INVALID_HANDLE_IDX) as usize;
+        if (handle & 0x003e_0000) != 0x0006_0000 || ent_idx >= 0x1_0000 {
+            return unknown(Check::Handle, [("handle", handle.into()), ("type", u64::from(handle >> 17 & 0x1f)), ("index", ent_idx as u64)]);
+        }
+        let stride = ((base + PED_COMP_STRIDE) as *const u32).read_unaligned() as usize;
+        let map = ((base + PED_COMP_MAP) as *const u64).read_unaligned();
+        let pools = ((base + PED_COMP_POOLS) as *const u64).read_unaligned();
+        if !(PED_COMP_VEHICLE + 1..=0x400).contains(&stride) || !ptr_ok_u16(map) || !ptr_ok(pools) {
+            return unknown(Check::Tables, [("stride", stride as u64), ("map", map), ("pools", pools)]);
+        }
+        // Each: the component, where it says so, the vehicle, and its checks. A
+        // vehicle in either counts, whatever the other says.
+        let mut answer = Ok(false);
+        for (comp_id, flag, bit, vehicle, readable, sensible) in [
+            (PED_COMP_VEHICLE, 0x10, PED_IN_VEHICLE_BIT as u8, 0x898, Check::Component, Check::Vehicle),
+            (PED_COMP_VEH_ALT, 0xdb2, 1, 0xda0, Check::AltComponent, Check::AltVehicle),
+        ] {
+            let slot = (map as *const u16).add(ent_idx * stride + comp_id).read_unaligned();
+            if slot == 0xffff {
+                continue; // a ped without the component
+            }
+            let Some(comp) = ped_comp(base, handle, comp_id) else {
+                let pool = (pools + (comp_id * 16) as u64) as *const u64;
+                let (start, size) = (pool.read_unaligned(), pool.add(1).read_unaligned());
+                answer = answer.and(unknown(readable, [("slot", slot.into()), ("pool", start), ("size", size)]));
+                continue;
+            };
+            let flags = ((comp + flag) as *const u8).read();
+            let veh = ((comp + vehicle) as *const u64).read_unaligned();
+            if flags & bit == 0 || veh == 0 {
+                continue;
+            }
+            if kind(veh) == ENTITY_TYPE_VEHICLE {
+                return Ok(true);
+            }
+            answer = answer.and(unknown(sensible, [("flags", flags.into()), ("vehicle", veh), ("type", kind(veh).into())]));
+        }
+        answer
+    }
+}
+
+/// The seat, the vehicle's type and whether it is a wheelchair; `None` out of
+/// play.
+///
+/// # Safety
+/// `base` is 0 or the title's image of build 1.0.2.1.
+unsafe fn seat_in(base: usize) -> Option<(Seat, Option<u32>, bool)> {
+    if base == 0 || !in_play(base) {
+        return None;
+    }
+    // SAFETY: build 1.0.2.1 local player & ECS state, pointer-checked at every step.
+    unsafe {
+        let player = ((base + LOCAL_PLAYER) as *const u64).read_unaligned();
+        if !ptr_ok(player) {
+            return None;
+        }
+        let handle = ((player + 0x9c) as *const u32).read_unaligned();
+        Some(match vehicle_ped_is_in(base, player, handle) {
+            None => (Seat::None, None, false),
+            Some(veh) if is_driver_of(base, veh, player) => {
+                let vt = vehicle_model_type(veh);
+                // Wheelchairs keep the player in seat 0 while using on-foot
+                // LT/RT aim & shoot controls (matching `0x144efb330`); report
+                // `Passenger` so driving remaps stay off and auto-center holds.
+                if vehicle_has_tag(base, veh, VEH_TAG_WHEELCHAIR) {
+                    (Seat::Passenger, vt, true)
+                } else {
+                    (classify_driver_seat(vt, || vehicle_has_tag(base, veh, VEH_TAG_DRONE)), vt, false)
+                }
+            }
+            Some(veh) => (Seat::Passenger, vehicle_model_type(veh), false),
+        })
+    }
 }
 
 unsafe fn director_rendering(dir: u64, dominant: u64) -> bool {
@@ -468,7 +748,7 @@ unsafe fn cinematic_camera_active_in(base: usize) -> (bool, &'static str) {
     }
 }
 
-/// Whether GTA VI's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
+/// Whether the title's vehicle Cinematic Camera (`camCinematicDirector`) or a non-gameplay
 /// camera director is currently active.
 pub fn is_cinematic_camera_active() -> bool {
     static LAST: AtomicBool = AtomicBool::new(false);
@@ -665,12 +945,26 @@ unsafe fn is_driver_of(base: usize, veh: u64, player: u64) -> bool {
     }
 }
 
-fn classify_driver_seat(veh_type: Option<u32>) -> Seat {
+fn classify_driver_seat(veh_type: Option<u32>, is_drone: impl FnOnce() -> bool) -> Seat {
     match veh_type {
-        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => Seat::AircraftPilot,
+        Some(t) if t <= 31 && (VEH_TYPE_AIRCRAFT_MASK >> t) & 1 != 0 => {
+            if is_drone() { Seat::DronePilot } else { Seat::AircraftPilot }
+        }
         Some(t) if t <= 31 && (VEH_TYPE_BOAT_MASK >> t) & 1 != 0 => Seat::BoatDriver,
         _ => Seat::Driver,
     }
+}
+
+// The two vehicle tags share a table. Remember just an index, never a table
+// pointer or a vehicle's membership. A rebuilt table can move or drop a tag.
+fn tag_bit(hint: &AtomicU32, count: u32, hash: u32, read: impl Fn(u32) -> u32) -> Option<u32> {
+    let cached = hint.load(Ordering::Relaxed);
+    if cached < count && read(cached) == hash {
+        return Some(cached);
+    }
+    let bit = (0..count).find(|&i| read(i) == hash)?;
+    hint.store(bit, Ordering::Relaxed);
+    Some(bit)
 }
 
 unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
@@ -703,15 +997,15 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
         if count == 0 || count > 8192 || !ptr_ok(hashes) {
             return false;
         }
-        let max_bits = (limit as u32).min(4096);
-        let Some(bit) = (0..count).find(|&i| {
-            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned() == tag_hash
+        static WHEELCHAIR: AtomicU32 = AtomicU32::new(u32::MAX);
+        static DRONE: AtomicU32 = AtomicU32::new(u32::MAX);
+        let hint = if tag_hash == VEH_TAG_DRONE { &DRONE } else { &WHEELCHAIR };
+        let count = count.min(limit as u32).min(4096);
+        let Some(bit) = tag_bit(hint, count, tag_hash, |i| {
+            ((hashes + u64::from(i) * 4) as *const u32).read_unaligned()
         }) else {
             return false;
         };
-        if bit >= max_bits {
-            return false;
-        }
         let word_off = VEH_TAGS_BITSET_OFF + u64::from(bit >> 5) * 4;
         if word_off.checked_add(4).is_none_or(|end| end > elem_size) {
             return false;
@@ -721,7 +1015,7 @@ unsafe fn veh_has_tag(base: usize, veh_handle: u32, tag_hash: u32) -> bool {
     }
 }
 
-unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
+unsafe fn vehicle_has_tag(base: usize, veh: u64, tag_hash: u32) -> bool {
     let veh = veh & !0x0f;
     if !ptr_ok(veh) {
         return false;
@@ -729,7 +1023,7 @@ unsafe fn is_wheelchair_veh(base: usize, veh: u64) -> bool {
     // SAFETY: pointer-checked `CVehicle`; `+0x9c` is its ECS handle.
     unsafe {
         let veh_handle = ((veh + 0x9c) as *const u32).read_unaligned();
-        veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR)
+        veh_has_tag(base, veh_handle, tag_hash)
     }
 }
 
@@ -751,6 +1045,24 @@ unsafe fn vehicle_model_type(veh: u64) -> Option<u32> {
 }
 
 #[cfg(test)]
+pub(super) fn pause_samples(player: u64) -> [InputWorld; 4] {
+    let last = USER_PAUSE.max(MENU_PAUSE).max(SYS_PAUSE).max(LOCAL_PLAYER + 7).max(UI_FRONTEND_ACTIVE);
+    let mut image = vec![0u8; last + 1];
+    image[LOCAL_PLAYER..LOCAL_PLAYER + 8].copy_from_slice(&player.to_ne_bytes());
+    [None, Some(USER_PAUSE), Some(MENU_PAUSE), Some(SYS_PAUSE)].map(|flag| {
+        if let Some(i) = flag {
+            image[i] = 1;
+        }
+        let world = input_world_at(image.as_ptr() as usize);
+        assert_eq!(in_play(image.as_ptr() as usize), flag.is_none() && player != 0);
+        if let Some(i) = flag {
+            image[i] = 0;
+        }
+        world
+    })
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -763,18 +1075,118 @@ mod tests {
     }
 
     #[test]
+    fn wanted_stars_count_only_when_level_and_copy_agree_within_six() {
+        for stars in 0..=6 {
+            assert_eq!(wanted_stars_of(Some((stars, stars))), Some(stars as u8));
+        }
+        for fields in [None, Some((7, 7)), Some((u32::MAX, u32::MAX)), Some((2, 3)), Some((0, 5)), Some((5, 0))] {
+            assert_eq!(wanted_stars_of(fields), None, "{fields:?}");
+        }
+        // SAFETY: no image: nothing is read.
+        assert_eq!(unsafe { wanted_stars(0) }, None);
+    }
+
+    #[test]
+    fn the_character_is_told_only_by_both_names() {
+        let mut arena = vec![0u8; LOCAL_PLAYER + 8];
+        let mut model = vec![0u32; 0x200 / 4];
+        let mut player = vec![0u64; 32];
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[4] = model.as_ptr() as u64; // +0x20
+        let base = arena.as_ptr() as usize;
+        // SAFETY: every table is local to this test.
+        let read = |model: &mut Vec<u32>, names: (u32, u32)| unsafe {
+            (model[0x174 / 4], model[0x110 / 4]) = names;
+            character(base)
+        };
+        // SAFETY: as above.
+        assert_eq!(unsafe { character(0) }, None);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "no player");
+        write_u64(&mut arena, LOCAL_PLAYER, player.as_ptr() as u64);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), Some(Character::Jason));
+        assert_eq!(read(&mut model, (0xd058_819f, 0x2fe5_af54)), Some(Character::Lucia));
+        // Half of one and half of the other, or anyone else: nobody.
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x2fe5_af54)), None);
+        assert_eq!(read(&mut model, (0, 0)), None);
+        player[6] = u64::from(ENTITY_TYPE_VEHICLE);
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "not a ped");
+        player[6] = u64::from(ENTITY_TYPE_PED);
+        player[4] = 0x20;
+        assert_eq!(read(&mut model, (0x072b_3ff4, 0x257e_5bac)), None, "no model");
+    }
+
+    #[test]
     fn classify_driver_seat_separates_aircraft_boats_and_land_vehicles() {
         for air in [1, 5, 6] {
-            assert_eq!(classify_driver_seat(Some(air)), Seat::AircraftPilot);
+            assert_eq!(classify_driver_seat(Some(air), || false), Seat::AircraftPilot);
+            assert_eq!(classify_driver_seat(Some(air), || true), Seat::DronePilot);
         }
         for boat in [9, 10, 11] {
-            assert_eq!(classify_driver_seat(Some(boat)), Seat::BoatDriver);
+            assert_eq!(classify_driver_seat(Some(boat), || unreachable!()), Seat::BoatDriver);
         }
         for land in [0, 2, 7, 8, 12, 13] {
-            assert_eq!(classify_driver_seat(Some(land)), Seat::Driver);
+            assert_eq!(classify_driver_seat(Some(land), || unreachable!()), Seat::Driver);
         }
-        assert_eq!(classify_driver_seat(None), Seat::Driver);
-        assert_eq!(classify_driver_seat(Some(99)), Seat::Driver);
+        assert_eq!(classify_driver_seat(None, || unreachable!()), Seat::Driver);
+        assert_eq!(classify_driver_seat(Some(99), || unreachable!()), Seat::Driver);
+    }
+
+    #[test]
+    fn f8_keeps_the_camera_and_panel_unchanged_if_the_file_is_locked() {
+        use std::os::windows::fs::OpenOptionsExt;
+        let this = concat!(module_path!(), "::f8_keeps_the_camera_and_panel_unchanged_if_the_file_is_locked");
+        let Some(path) = crate::mnk::tests::alone_with_bindings(this, false) else { return };
+        let saved = std::fs::read(&path).unwrap();
+        let lock = std::fs::OpenOptions::new().read(true).share_mode(1).open(&path).unwrap();
+        press_f8(true);
+        assert!(crate::mnk::set_vehicle_auto_center_mode(AutoCenterMode::On).is_err());
+        drop(lock);
+        assert_auto_center(AutoCenterMode::Auto);
+        assert_eq!(std::fs::read(&path).unwrap(), saved);
+        for mode in [AutoCenterMode::Off, AutoCenterMode::On, AutoCenterMode::Auto] {
+            press_f8(true);
+            assert_auto_center(mode);
+            let line = format!("VehicleAutoCenter = {}", mode.as_str());
+            assert!(std::fs::read_to_string(&path).unwrap().lines().any(|s| s == line));
+        }
+        crate::mnk::set_vehicle_auto_center_mode(AutoCenterMode::Off).unwrap();
+        assert_auto_center(AutoCenterMode::Off);
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        let _ = crate::mnk::window_message(std::ptr::null_mut(), WM_KEYDOWN, 0x77, 1 << 30);
+        assert_auto_center(AutoCenterMode::Off);
+        press_f8(true);
+        assert_auto_center(AutoCenterMode::On);
+    }
+
+    fn press_f8(hooked: bool) {
+        use windows_sys::Win32::UI::WindowsAndMessaging::WM_KEYDOWN;
+        AC_HOOKED.store(hooked, Ordering::Release);
+        let _ = crate::mnk::window_message(std::ptr::null_mut(), WM_KEYDOWN, 0x77, 0);
+    }
+
+    fn assert_auto_center(expected: AutoCenterMode) {
+        assert_eq!(AutoCenterMode::from_u8(AUTO_CENTER_MODE.load(Ordering::Acquire)), expected);
+        assert_eq!(crate::mnk::vehicle_auto_center_mode(), expected);
+        assert_eq!(should_bypass_auto_center(), expected == AutoCenterMode::Off);
+    }
+
+    #[test]
+    fn f8_cycles_the_latest_valid_edit_before_the_watcher_runs() {
+        let this = concat!(module_path!(), "::f8_cycles_the_latest_valid_edit_before_the_watcher_runs");
+        let Some(path) = crate::mnk::tests::alone_with_bindings(this, false) else { return };
+        let edited = "MoveUp = S\nvehicle_auto_center = off\n";
+        std::fs::write(&path, edited).unwrap();
+        press_f8(false);
+        assert_auto_center(AutoCenterMode::Auto);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), edited);
+        press_f8(true);
+        assert_auto_center(AutoCenterMode::On);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), "MoveUp = S\nVehicleAutoCenter = on\n");
+        let invalid = "MoveUp = S\nVehicleAutoCenter = invalid\n";
+        std::fs::write(&path, invalid).unwrap();
+        press_f8(true);
+        assert_auto_center(AutoCenterMode::On);
+        assert_eq!(std::fs::read_to_string(&path).unwrap(), invalid);
     }
 
     #[test]
@@ -792,10 +1204,9 @@ mod tests {
             1_000_000,
             2_500_000
         ));
-        AUTO_CENTER_MODE.store(AutoCenterMode::On as u8, Ordering::SeqCst);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Auto);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::Off);
-        assert_eq!(cycle_auto_center(), AutoCenterMode::On);
+        assert_eq!(AutoCenterMode::On.cycled(), AutoCenterMode::Auto);
+        assert_eq!(AutoCenterMode::Auto.cycled(), AutoCenterMode::Off);
+        assert_eq!(AutoCenterMode::Off.cycled(), AutoCenterMode::On);
     }
 
     #[test]
@@ -872,7 +1283,22 @@ mod tests {
     }
 
     #[test]
-    fn wheelchair_tag_matches_engine_bitset_layout_and_bounds() {
+    fn vehicle_tag_hint_rechecks_moved_missing_and_truncated_entries() {
+        let hint = AtomicU32::new(u32::MAX);
+        let find = |hashes: &[u32]| {
+            tag_bit(&hint, hashes.len() as u32, VEH_TAG_DRONE, |i| hashes[i as usize])
+        };
+        assert_eq!(find(&[1, 2, VEH_TAG_DRONE]), Some(2));
+        assert_eq!(find(&[1, VEH_TAG_DRONE, 2]), Some(1));
+        assert_eq!(find(&[1]), None);
+        assert_eq!(find(&[]), None);
+        assert_eq!(find(&[1, 2]), None);
+        assert_eq!(find(&[VEH_TAG_DRONE]), Some(0));
+        assert_eq!(find(&[VEH_TAG_DRONE]), Some(0));
+    }
+
+    #[test]
+    fn vehicle_tags_match_engine_bitset_layout_and_bounds() {
         let mut arena = vec![0u8; VEH_COMP_POOLS + 16];
         let base = arena.as_ptr() as usize;
         let stride = 0x10usize;
@@ -888,9 +1314,10 @@ mod tests {
         pools[VEH_COMP_TAGS * 2] = pool_buf.as_ptr() as u64;
         pools[VEH_COMP_TAGS * 2 + 1] = elem_size;
 
-        let mut hashes = [0x1111_1111u32; 40];
+        let mut hashes = [0x1111_1111u32; 48];
         hashes[37] = VEH_TAG_WHEELCHAIR; // word 1, bit 5
 
+        hashes[47] = VEH_TAG_DRONE;
         let mut table = vec![0u64; 8];
         let table_bytes = unsafe {
             std::slice::from_raw_parts_mut(table.as_mut_ptr().cast::<u8>(), table.len() * 8)
@@ -927,6 +1354,16 @@ mod tests {
             );
             write_u32(pool_bytes, word_off, 1u32 << (37 & 31));
             assert!(veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+
+            // The drone shares the aircraft type. Only its own tag bit selects its layout.
+            let pilot = || classify_driver_seat(Some(5), || veh_has_tag(base, veh_handle, VEH_TAG_DRONE));
+            assert_eq!(pilot(), Seat::AircraftPilot);
+            write_u32(pool_bytes, word_off, 1 << (47 & 31));
+            assert_eq!(pilot(), Seat::DronePilot);
+            assert!(!veh_has_tag(base, veh_handle, VEH_TAG_WHEELCHAIR));
+            write_u32(mgr_bytes, 0x3c, 47);
+            assert_eq!(pilot(), Seat::AircraftPilot);
+            write_u32(pool_bytes, word_off, 1 << (37 & 31));
 
             // Bit index past manager limit -> rejected.
             write_u32(mgr_bytes, 0x3c, 37);

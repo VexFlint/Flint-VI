@@ -7,6 +7,82 @@ use std::{borrow::Cow, net::Ipv6Addr, path::Path, sync::LazyLock};
 static SEPARATORS: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"/+").unwrap());
 static EXTENDED: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)/{2,}\?/+(?:unc/+)?").unwrap());
+
+/// `text` without the user's name in the path of their folder. The same as
+/// `without_user` in larp-core's logging.rs, which the launcher does not link.
+pub(crate) fn without_user(text: &str) -> Cow<'_, str> {
+    let line = text.as_bytes();
+    let separator = |b: &u8| matches!(b, b'/' | b'\\');
+    let mut out = Vec::new();
+    let mut done = 0;
+    let mut at = 0;
+    while let Some(slash) = line[at..].iter().position(|b| separator(b)).map(|i| at + i) {
+        let folder = slash + line[slash..].iter().take_while(|b| separator(b)).count();
+        at = folder;
+        // Only at the start of a path: after a drive, a space or a quote.
+        if slash > 0 && (line[slash - 1].is_ascii_alphanumeric() || matches!(line[slash - 1], b'.' | b'_' | b'-' | b')' | b'>')) {
+            continue;
+        }
+        let Some(length) = ["users", "home"].iter().map(|f| f.as_bytes())
+            .find(|f| line[folder..].get(..f.len()).is_some_and(|part| part.eq_ignore_ascii_case(f)))
+            .map(<[u8]>::len)
+        else {
+            continue;
+        };
+        let between = line[folder + length..].iter().take_while(|b| separator(b)).count();
+        if between == 0 {
+            continue;
+        }
+        let start = folder + length + between;
+        let rest = &line[start..];
+        // Apostrophes are valid inside a folder name. A closing quote also
+        // delimits a multiword name when the path ends at the profile root.
+        let path = if slash >= 2 && line[slash - 1] == b':' { slash - 2 } else { slash };
+        let quote = line[..path].last().copied();
+        let end = rest.iter().position(|b| separator(b) || matches!(b, b'"' | b'<' | b'>' | b'|' | b':' | b'*' | b'?' | b'\r' | b'\n'))
+            .unwrap_or(rest.len());
+        let end = if rest.get(end).is_some_and(separator) || (quote == Some(b'"') && rest.get(end) == Some(&b'"')) {
+            end
+        } else if quote == Some(b'\'') && let Some(close) = rest[..end].iter().rposition(|&b| b == b'\'') {
+            close
+        } else {
+            rest[..end].iter().position(|b| matches!(b, b' ' | b',' | b';' | b')')).unwrap_or(end)
+        };
+        at = start + end;
+        if end == 0 || rest[..end].eq_ignore_ascii_case(b"public") {
+            continue;
+        }
+        out.extend_from_slice(&line[done..start]);
+        out.extend_from_slice(b"<user>");
+        done = at;
+    }
+    if done == 0 {
+        return Cow::Borrowed(text);
+    }
+    out.extend_from_slice(&line[done..]);
+    // Every cut is beside an ASCII byte, so this is still UTF-8.
+    Cow::Owned(String::from_utf8_lossy(&out).into_owned())
+}
+
+#[test]
+fn the_launchers_log_keeps_the_folders_of_a_path_and_not_the_users_name() {
+    for (line, expected) in [
+        (r"[stderr] folder=Z:\home\jane\Games usable=97", r"[stderr] folder=Z:\home\<user>\Games usable=97"),
+        (r#"at "C:\\Users\\Jane Doe\\AppData" and C:/users/jane/x"#, r#"at "C:\\Users\\<user>\\AppData" and C:/users/<user>/x"#),
+        (r"\\?\C:\Users\jänë\x", r"\\?\C:\Users\<user>\x"),
+        ("log: /home/jane/.cache/vodka", "log: /home/<user>/.cache/vodka"),
+        (r"C:\Users\jane not found", r"C:\Users\<user> not found"),
+        (r"C:\Users\Public\x D:\Games\Users\save assets/home/menu", r"C:\Users\Public\x D:\Games\Users\save assets/home/menu"),
+        (r"dir=Z:\Users\A'B\logs", r"dir=Z:\Users\<user>\logs"),
+        (r#"root="Z:\\Users\\Two Words" ok"#, r#"root="Z:\\Users\\<user>" ok"#),
+        (r"dir='/home/Two Words' ok", r"dir='/home/<user>' ok"),
+        (r"Z:\Users\Public's\logs", r"Z:\Users\<user>\logs"),
+        ("nothing", "nothing"),
+    ] {
+        assert_eq!(without_user(line), expected);
+    }
+}
+
 static OTHER_PATH: LazyLock<Regex> = LazyLock::new(|| {
     // A masked address inside a path must not expose the rest of it.
     Regex::new(r#"(?i)(?:[a-z]:/+|//+|(?:^|[\s=:(\["'])/(?:<ADDRESS>|[^/\s])|(?:^|[\s=:(\["'])~/)(?:<ADDRESS>|[^"<>\r\n])*"#)
@@ -18,7 +94,15 @@ static PROFILE: LazyLock<Regex> = LazyLock::new(|| {
         .unwrap()
 });
 static PRIVATE_LINE: LazyLock<Regex> = LazyLock::new(|| {
-    Regex::new(r"(?i)\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|computername|machine[_-]?name|user|userprofile)\s*[:=]|(?:^|\s)host\s*[:=]|\bbearer\s+").unwrap()
+    // Accept quoted keys in structured logs. Keep the stricter boundary on
+    // host so a Rust module path ending in ::host: stays useful.
+    Regex::new(concat!(
+        r"(?i)(?:\b(?:wineprefix|wine|protonpath|pressure_vessel_filesystems_rw|xdg_[a-z_]+|",
+        r"larp_linux_data|larp_linux_cache|steam_compat_install_path|authorization|cookie|",
+        r"password|passwd|(?:access[_-]?)?token|secret|api[_-]?key|username|hostname|",
+        r#"computername|machine[_-]?name|user|userprofile)|(?:^|[\s"'])host)["']?\s*[:=]|\bbearer\s+"#,
+    ))
+    .unwrap()
 });
 static ADDRESS: LazyLock<Regex> =
     LazyLock::new(|| Regex::new(r"(?i)[\w.+%-]+@[\w.-]+|\b(?:\d{1,3}\.){3}\d{1,3}\b").unwrap());
@@ -285,6 +369,22 @@ mod tests {
             "info std::thread::Builder video::decoder::ffmpeg",
             "0xC0000005 amdxc64.dll+0x1234",
         ] {
+            assert_eq!(s.line(line), line);
+        }
+    }
+
+    #[test]
+    fn quoted_private_fields_are_scrubbed_like_plain_assignments() {
+        let s = scrubber();
+        for line in [
+            r#"{"access_token":"sample"}"#,
+            r#"context={"Host" : "sample"}"#,
+            r#"'username' = 'sample'"#,
+            r#""API-Key": "sample""#,
+        ] {
+            assert_eq!(s.line(line), "<PRIVATE>");
+        }
+        for line in [r#"{"token_count":2}"#, "larp_gpu::host: device lost"] {
             assert_eq!(s.line(line), line);
         }
     }

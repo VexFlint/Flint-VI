@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-28. Adapt Sinkleberg's launcher and tool fixes from #442 (10467411).
 //! The tool for `render.pack` and `render.pipelines`, the two files the game's PC program draws with.
 mod pack;
 mod pipelines;
@@ -25,8 +26,15 @@ README.txt says more.";
 
 type Result<T> = std::result::Result<T, String>;
 
+#[path = "../../runner_hint.rs"]
+mod runner_hint;
+
 fn main() -> ExitCode {
     let args: Vec<String> = std::env::args().skip(1).collect();
+    if let Some(message) = runner_hint::explain_wrong_program(env!("CARGO_BIN_NAME"), &args) {
+        eprintln!("{message}");
+        return ExitCode::FAILURE;
+    }
     let args: Vec<&str> = args.iter().map(String::as_str).collect();
     let done = match args[..] {
         ["list", file] | [file] if file != "help" && Path::new(file).exists() => list(Path::new(file), ""),

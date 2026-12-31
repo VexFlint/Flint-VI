@@ -1,3 +1,4 @@
+// VODKA Continued, 2026-12-26. Check piece extents without cloning the heap.
 //! The game's memory ("Memory" in docs/PC_SYSTEM.md): ranges of addresses from Windows, with memory behind what is in use.
 //!
 //! The console's program puts its ranges together from pages of 64 KiB by hand, some of them at two addresses, one for each processor. Here a
@@ -140,7 +141,7 @@ impl Heap {
                 n = end + 1;
             }
         }
-        if first != last && pieces::around(at).is_none_or(|piece| piece.to < self.at + to) {
+        if first != last && pieces::end_at(at).is_none_or(|end| end < self.at + to) {
             self.across.fetch_add(1, Relaxed);
         }
         true
@@ -201,8 +202,10 @@ pub(crate) fn line() -> String {
 
 // ---- The render targets' pool --------------------------------------------------------------------------------------------------------------
 
-/// How many pages the game may lay its render targets over at one time: 2 GiB of them, enough for every size of picture.
-const POOL_PAGES: usize = 0x8000;
+// Adapted from TrustNo1/Darner 1427d030 (GPL-3.0-or-later).
+/// The table represents 3 GiB of aliased render targets. At 3840x2160 with DLAA and Ultra settings,
+/// a scene needs 2406 MiB at once or the engine hits int3 at +0x2473E88.
+const POOL_PAGES: usize = 0xC000;
 /// The table of the pages' numbers, moved to where that many fit.
 static POOL_TABLE: AtomicUsize = AtomicUsize::new(0);
 
@@ -452,6 +455,17 @@ mod tests {
             assert!(is_there(at) && at.is_multiple_of(2 << 20));
             assert_eq!(pieces::around(at).map(|p| (p.from, p.to)), piece.then_some((at, at + 0x30_0000)));
         }
+    }
+
+    #[test]
+    fn the_render_targets_have_room_for_the_largest_scene() {
+        let mut table = vec![0u64; POOL_PAGES];
+        POOL_TABLE.store(table.as_mut_ptr() as usize, Relaxed);
+        let pages = pool() as usize;
+        POOL_TABLE.store(0, Relaxed);
+        assert_eq!(pages, table.len());
+        assert!(pages << 16 > 2406 << 20);
+        assert!(table.iter().zip(1..).all(|(page, number)| *page == number));
     }
 
     #[test]

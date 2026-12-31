@@ -1,12 +1,16 @@
+// VODKA Continued, 2026-12-29. Match Normal's save admission and shutdown deadline (ad61e457).
+// VODKA Continued, 2026-12-29. Serve both game save interfaces through the Native slot store.
+// VODKA Continued, 2026-12-29. Admit direct operations before accessing saves.
 //! The game's saves on disk ("Saves" in docs/PC_SYSTEM.md): slots of named parts, each change a new folder that is there whole or not at all.
 //!
 //! `<saves>/<player>/<configuration>/<slot>~<hash of its name>/v<n>/` holds `manifest` (the names), `blobs` (how many) and the parts as `0`,
-//! `1`, … What an update leaves alone is linked, not written again. Reading never removes anything.
+//! `1`, … What an update leaves alone is linked, not written again. Reads keep every numbered version.
+//! Older saves with one file per part are converted on first access.
 use std::collections::{BTreeMap, BTreeSet};
 use std::ffi::{CString, c_char, c_void};
 use std::io::{Error, ErrorKind, Read as _, Result as Io, Write as _};
 use std::path::{Path, PathBuf};
-use std::sync::{Arc, Condvar, Mutex};
+use std::sync::{Arc, Condvar, LazyLock, Mutex};
 use std::time::{Duration, Instant, UNIX_EPOCH};
 
 use windows::Win32::Foundation::{E_INVALIDARG, S_OK};
@@ -15,8 +19,15 @@ use windows::core::{HRESULT, HSTRING};
 
 use larp_core::patience::{Patience, of_windows};
 
-use super::tasks::{self, Block, Outcome, answered, lock, outcome};
+use super::tasks::{self, Block, Outcome, answer_with, lock, result_in};
 use super::{game, put, text, user};
+
+#[allow(dead_code)]
+#[path = "../../../../../crates/larp-hle/src/modules/xgamesave/layout.rs"]
+mod layout;
+#[path = "../../../../../crates/larp-hle/src/modules/xgamesave/legacy.rs"]
+mod legacy;
+use layout::{BLOB_COUNT as COUNT, MANIFEST, QUOTA as LIMIT, container_dir as slot_folder, file_name as safe};
 
 const fn answer(number: u32) -> HRESULT {
     HRESULT(0x8083_0000_u32.wrapping_add(number) as i32)
@@ -29,84 +40,87 @@ const OVER_THE_LIMIT: HRESULT = answer(6);
 const NO_ROOM_GIVEN: HRESULT = answer(7);
 const NO_SUCH_PART: HRESULT = answer(8);
 
-/// What all slots may hold together, and what one update may write.
-const LIMIT: u64 = 256 << 20;
+/// What one update may write.
 const AT_ONCE: usize = 16 << 20;
 
 /// How long one thing the game asks for waits until others let go of a file.
 const PATIENCE: Duration = Duration::from_secs(if cfg!(test) { 1 } else { 5 });
 
-const MANIFEST: &str = "manifest";
-const COUNT: &str = "blobs";
-
 // ---- In turn -----------------------------------------------------------------------------------------------------------------------------
 
 /// Whoever touches the saves does so in the order it was asked for: a slot read after an update was handed in is read as updated.
+#[derive(Default)]
 struct Line {
-    /// Numbers given out, and the one whose turn it is.
-    turns: Mutex<(u64, u64)>,
+    turns: Mutex<Turns>,
     moved: Condvar,
 }
-static LINE: Line = Line { turns: Mutex::new((0, 0)), moved: Condvar::new() };
 
-struct Ticket(u64);
-struct Turn;
-
-fn ticket() -> Ticket {
-    let mut turns = lock(&LINE.turns);
-    turns.0 += 1;
-    Ticket(turns.0 - 1)
+#[derive(Default)]
+struct Turns {
+    issued: u64,
+    finished: u64,
+    deadline: Option<Instant>,
 }
 
-fn turn() -> Turn {
-    ticket().come()
-}
+static LINE: LazyLock<Line> = LazyLock::new(Line::default);
 
-impl Ticket {
-    fn come(self) -> Turn {
-        let _turns = LINE.moved.wait_while(lock(&LINE.turns), |turns| turns.1 != self.0).unwrap_or_else(|e| e.into_inner());
-        Turn
+struct Ticket<'a>(&'a Line, u64);
+struct Turn<'a>(&'a Line);
+
+impl Line {
+    // Even listing, quota queries and reads can convert a legacy slot and retire its originals.
+    // Keep the conversion under its caller's ticket, including an update already accepted before close.
+    fn ticket(&self) -> Result<Ticket<'_>, HRESULT> {
+        let mut turns = lock(&self.turns);
+        if turns.deadline.is_some() {
+            return Err(HRESULT(tasks::xasync::E_ABORT));
+        }
+        turns.issued += 1;
+        Ok(Ticket(self, turns.issued - 1))
+    }
+
+    fn enter(&self) -> Result<Turn<'_>, HRESULT> {
+        Ok(self.ticket()?.come())
+    }
+
+    /// As in Normal's xgamesave/order.rs, console signals only flush. Repeated shutdowns share one deadline.
+    fn drain(&self, at_most: Duration, closing: bool) -> bool {
+        let mut turns = lock(&self.turns);
+        let through = turns.issued;
+        let timeout = if closing {
+            let deadline = *turns.deadline.get_or_insert_with(|| Instant::now() + at_most);
+            deadline.saturating_duration_since(Instant::now())
+        } else {
+            at_most
+        };
+        let (turns, _) = self.moved.wait_timeout_while(turns, timeout, |t| t.finished < through).unwrap_or_else(|e| e.into_inner());
+        turns.finished >= through
     }
 }
 
-impl Drop for Turn {
+impl<'a> Ticket<'a> {
+    fn come(self) -> Turn<'a> {
+        let _ready = self.0.moved.wait_while(lock(&self.0.turns), |turns| turns.finished != self.1).unwrap_or_else(|e| e.into_inner());
+        Turn(self.0)
+    }
+}
+
+impl Drop for Turn<'_> {
     fn drop(&mut self) {
-        lock(&LINE.turns).1 += 1;
-        LINE.moved.notify_all();
+        lock(&self.0.turns).finished += 1;
+        self.0.moved.notify_all();
     }
 }
 
-/// Before the process ends: what was handed in goes to disk, for as long as that may take. Says whether all of it did.
 pub fn settle(at_most: Duration) -> bool {
-    let turns = lock(&LINE.turns);
-    let last = turns.0;
-    let until = Instant::now() + at_most;
-    let (turns, _) = LINE
-        .moved
-        .wait_timeout_while(turns, until - Instant::now(), |turns| turns.1 < last)
-        .unwrap_or_else(|e| e.into_inner());
-    turns.1 >= last
+    LINE.drain(at_most, false)
+}
+
+pub(super) fn shutdown(at_most: Duration) -> bool {
+    LINE.drain(at_most, true)
 }
 
 // ---- On disk -----------------------------------------------------------------------------------------------------------------------------
-
-/// Letters, digits, `-` and `_` stay; every other byte becomes `%XX`. (Never a dot, never a separator.)
-fn safe(name: &str) -> String {
-    name.bytes()
-        .map(|b| match b {
-            b'A'..=b'Z' | b'a'..=b'z' | b'0'..=b'9' | b'-' | b'_' => char::from(b).to_string(),
-            _ => format!("%{b:02X}"),
-        })
-        .collect()
-}
-
-/// A slot's folder: what can be read of its name, and FNV-1a of all of it.
-fn slot_folder(root: &Path, name: &str) -> PathBuf {
-    let hash = name.bytes().fold(0xCBF2_9CE4_8422_2325_u64, |hash, b| (hash ^ u64::from(b)).wrapping_mul(0x100_0000_01B3));
-    let mut readable = safe(name);
-    readable.truncate(100);
-    root.join(format!("{readable}~{hash:016x}"))
-}
 
 fn is_slot_folder(file: &str) -> bool {
     file.rsplit_once('~').is_some_and(|(_, hash)| hash.len() == 16 && hash.bytes().all(|b| b.is_ascii_hexdigit()))
@@ -204,6 +218,9 @@ fn whole(folder: &Path) -> Io<Option<Saved>> {
 /// The versions in a slot's folder, the newest first.
 fn versions(slot: &Path) -> Io<Vec<u64>> {
     let mut found = Vec::new();
+    if itself(slot)?.is_none() {
+        return Ok(found);
+    }
     match std::fs::read_dir(slot) {
         Ok(entries) => {
             for entry in entries {
@@ -228,22 +245,49 @@ fn latest(slot: &Path) -> Io<Option<Saved>> {
     if versions.is_empty() { Ok(None) } else { Err(Error::new(ErrorKind::InvalidData, "none of its versions is whole")) }
 }
 
-/// The folders of all slots.
-fn folders(root: &Path) -> Io<Vec<PathBuf>> {
-    match std::fs::read_dir(root) {
-        Ok(entries) => {
-            let mut all = Vec::new();
-            for entry in entries {
-                let entry = entry?;
-                if is_slot_folder(&entry.file_name().to_string_lossy()) {
-                    all.push(entry.path());
-                }
-            }
-            Ok(all)
-        }
-        Err(e) if e.kind() == ErrorKind::NotFound => Ok(Vec::new()),
-        Err(e) => Err(e),
+/// Called only when there are no numbered versions, even incomplete ones.
+fn migrate(root: &Path, name: &str, slot: &Path, patience: &Patience) -> Io<Option<Saved>> {
+    let Some(old) = legacy::legacy_dir(root, name)? else { return Ok(None) };
+    let migrated = legacy::migrate_files(&old, |shown, blobs| {
+        let parts: Vec<_> = blobs.iter().map(|(n, _, data)| (n.as_str(), Part::New(data))).collect();
+        commit(slot, 1, name, shown, &parts, patience)
+    })?;
+    if !migrated {
+        return Ok(None);
     }
+    let saved = patience.with(|| latest(slot))?.ok_or_else(|| Error::other("missing converted save"))?;
+    Ok(Some(saved))
+}
+
+/// Retry the entire lookup, checking for a committed version before every conversion attempt.
+fn lookup(root: &Path, slot: &Path, name: Option<&str>, patience: &Patience) -> Io<Option<Saved>> {
+    patience.with(|| match (latest(slot)?, name) {
+        (None, Some(name)) => migrate(root, name, slot, patience),
+        (saved, _) => Ok(saved),
+    })
+}
+
+/// A numbered folder and an older slot may refer to the same Windows path with different casing.
+fn folders(root: &Path) -> Io<Vec<(PathBuf, Option<String>)>> {
+    let entries = match std::fs::read_dir(root) {
+        Ok(entries) => entries,
+        Err(e) if e.kind() == ErrorKind::NotFound => return Ok(Vec::new()),
+        Err(e) => return Err(e),
+    };
+    let mut all = BTreeMap::<String, (PathBuf, Option<String>)>::new();
+    for entry in entries {
+        let entry = entry?;
+        let file = entry.file_name();
+        let Some(file) = file.to_str() else { continue };
+        if is_slot_folder(file) {
+            all.entry(file.to_ascii_lowercase()).or_default().0 = entry.path();
+        } else if let Some(name) = layout::legacy_name(file) {
+            let slot = slot_folder(root, &name);
+            let key = slot.file_name().unwrap().to_string_lossy().to_ascii_lowercase();
+            all.entry(key).or_insert((slot, None)).1 = Some(name);
+        }
+    }
+    Ok(all.into_values().collect())
 }
 
 /// Every slot that has something in it, by name.
@@ -254,10 +298,11 @@ fn folders(root: &Path) -> Io<Vec<PathBuf>> {
 /// cannot look at all the same.)
 fn slots(root: &Path, patience: &Patience, known: &Mutex<BTreeSet<PathBuf>>) -> Io<Vec<Saved>> {
     let (mut found, mut first) = (Vec::new(), None);
-    for slot in patience.with(|| folders(root))? {
+    let once = Patience::of(Duration::ZERO);
+    for (slot, name) in patience.with(|| folders(root))? {
         let left_out = lock(known).contains(&slot);
-        let look = || latest(&slot);
-        match if left_out { look().and_then(readable) } else { patience.with(look) } {
+        let saved = lookup(root, &slot, name.as_deref(), if left_out { &once } else { patience });
+        match if left_out { saved.and_then(readable) } else { saved } {
             Ok(saved) => {
                 if left_out {
                     lock(known).remove(&slot);
@@ -283,18 +328,34 @@ fn slots(root: &Path, patience: &Patience, known: &Mutex<BTreeSet<PathBuf>>) -> 
 
 /// (A look at a slot reads its names, and only asks how large its parts are.)
 fn readable(saved: Option<Saved>) -> Io<Option<Saved>> {
-    let parts = saved.iter().flat_map(|saved| (0..saved.parts.len()).map(|n| saved.folder.join(n.to_string())));
-    parts.map(|part| std::fs::read(part).map(drop)).collect::<Io<()>>()?;
+    if let Some(slot) = &saved {
+        for (n, (_, size)) in slot.parts.iter().enumerate() {
+            if part_size(*size).is_err() {
+                return Err(Error::new(ErrorKind::InvalidData, "part too large"));
+            }
+            let mut part = std::fs::File::open(slot.folder.join(n.to_string()))?.take(size + 1);
+            if std::io::copy(&mut part, &mut std::io::sink())? != *size {
+                return Err(Error::new(ErrorKind::InvalidData, "a part changed while it was read"));
+            }
+        }
+    }
     Ok(saved)
 }
 
 /// Those that could not be looked at, or of which the game could not have a part.
 static OUT_OF_REACH: Mutex<BTreeSet<PathBuf>> = Mutex::new(BTreeSet::new());
 
+fn usage(root: &Path, patience: &Patience) -> (usize, u64) {
+    folders(root)
+        .unwrap_or_default()
+        .into_iter()
+        .filter_map(|(slot, name)| lookup(root, &slot, name.as_deref(), patience).ok()?)
+        .fold((0, 0), |(count, bytes), saved| (count + 1, bytes + saved.bytes()))
+}
+
 /// How many bytes all slots have together that can be looked at now.
 fn used(root: &Path) -> u64 {
-    let all = folders(root).unwrap_or_default();
-    all.iter().filter_map(|slot| latest(slot).ok()?).map(|saved| saved.bytes()).sum()
+    usage(root, &Patience::of(Duration::ZERO)).1
 }
 
 fn failed(what: &str, e: &Error) -> HRESULT {
@@ -336,13 +397,19 @@ static AS_IT_BEGAN: Mutex<BTreeMap<PathBuf, u64>> = Mutex::new(BTreeMap::new());
 /// Writes a slot's next version beside the one there is, then puts it in its place. What stays is linked.
 fn write(root: &Path, name: &str, shown: Option<&str>, changes: &Changes) -> Result<(), HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
-    let (before, highest) = match patience.with(|| latest(&slot)) {
+    let (before, highest) = match lookup(root, &slot, Some(name), &patience) {
         Ok(before) => {
-            let highest = before.as_ref().map_or(0, |before| before.highest);
+            let highest = before.as_ref().map_or(0, |saved| saved.highest);
             (before, highest)
         }
-        // (Or the slot could never be saved to again.)
-        Err(e) if e.kind() == ErrorKind::InvalidData => (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?),
+        Err(e) if e.kind() == ErrorKind::InvalidData => {
+            if versions(&slot).map_err(|e| failed(name, &e))?.is_empty()
+                || legacy::legacy_with_blobs(root, name).map_err(|e| failed(name, &e))?.is_some()
+            {
+                return Err(NO_ACCESS);
+            }
+            (None, set_aside(&slot, &patience).map_err(|e| failed(name, &e))?)
+        }
         Err(e) => return Err(failed(name, &e)),
     };
     if before.as_ref().is_some_and(|before| before.name != name) {
@@ -434,8 +501,17 @@ fn commit(slot: &Path, number: u64, name: &str, shown: &str, parts: &[(&str, Par
 /// A slot goes at once under another name, then for good.
 fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
     let slot = slot_folder(root, name);
+    let patience = Patience::of(PATIENCE);
+    let saved = patience.with(|| latest(&slot)).map_err(|e| failed(name, &e))?;
+    if saved.as_ref().is_some_and(|saved| saved.name != name) {
+        return Err(NO_ACCESS);
+    }
+    patience.with(|| legacy::quarantine_legacy(root, name, &slot)).map_err(|e| failed(name, &e))?;
+    if saved.is_none() {
+        return Ok(());
+    }
     let gone = slot.with_extension("gone");
-    let moved = Patience::of(PATIENCE).with(|| {
+    let moved = patience.with(|| {
         let _ = std::fs::remove_dir_all(&gone);
         std::fs::rename(&slot, &gone)
     });
@@ -449,6 +525,12 @@ fn remove(root: &Path, name: &str) -> Result<(), HRESULT> {
     }
 }
 
+// As in Normal's XGameSave read checks from borxR, reject an unrepresentable
+// part before allocating a buffer or returning any matches to the caller.
+fn part_size(bytes: u64) -> Result<u32, HRESULT> {
+    u32::try_from(bytes).map_err(|_| NO_ACCESS)
+}
+
 /// Parts of a slot with what they hold: those asked for, in that order, or all.
 fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(String, Vec<u8>)>, HRESULT> {
     let (slot, patience) = (slot_folder(root, name), Patience::of(PATIENCE));
@@ -459,7 +541,7 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
         }
         failed(name, &e)
     };
-    let saved = patience.with(|| latest(&slot)).map_err(&failed)?.ok_or(NO_SUCH_PART)?;
+    let saved = lookup(root, &slot, Some(name), &patience).map_err(&failed)?.ok_or(NO_SUCH_PART)?;
     let wanted: Vec<usize> = match wanted {
         None => (0..saved.parts.len()).collect(),
         Some(names) => {
@@ -467,9 +549,13 @@ fn read(root: &Path, name: &str, wanted: Option<Vec<String>>) -> Result<Vec<(Str
             names.iter().map(place).collect::<Option<_>>().ok_or(NO_SUCH_PART)?
         }
     };
+    for &n in &wanted {
+        part_size(saved.parts[n].1)?;
+    }
     let read = |n: usize| {
         let (part, size) = &saved.parts[n];
-        let mut bytes = Vec::with_capacity(*size as usize + 1);
+        let mut bytes = Vec::new();
+        bytes.try_reserve_exact(*size as usize + 1).map_err(Error::other)?;
         std::fs::File::open(saved.folder.join(n.to_string()))?.take(size + 1).read_to_end(&mut bytes)?;
         if bytes.len() as u64 != *size {
             return Err(Error::new(ErrorKind::InvalidData, "a part changed while it was read"));
@@ -517,6 +603,7 @@ pub(super) struct PartInfo {
 struct PartRead {
     name: usize,
     bytes: u32,
+    padding: u32,
     data: usize,
 }
 
@@ -566,27 +653,26 @@ pub(super) extern "system" fn open_async(_user: usize, configuration: *const c_c
         let configuration = text(configuration).filter(|name| !name.is_empty()).unwrap_or_else(|| "default".into());
         let root = game().saves.join(format!("{:016X}", user::ID)).join(safe(&configuration));
         let patience = Patience::of(PATIENCE);
+        let _turn = LINE.enter()?;
         patience.with(|| std::fs::create_dir_all(&root)).map_err(|e| failed(&configuration, &e))?;
-        let _turn = turn();
         for entry in std::fs::read_dir(&root).into_iter().flatten().flatten() {
             let file = entry.file_name().to_string_lossy().into_owned();
             if file.strip_suffix(".gone").is_some_and(is_slot_folder) {
                 // The rest of a slot that was removed.
                 let _ = std::fs::remove_dir_all(entry.path());
-            } else if !is_slot_folder(&file) {
-                tracing::warn!("saves: {file} is no slot of ours and is left alone");
             }
         }
-        let slots = folders(&root).map_or(0, |all| all.len());
-        tracing::info!("saves: {slots} slots, {} bytes, in {}", used(&root), root.display());
-        Ok(Outcome::of(give(Store { root })))
+        let (slots, bytes) = usage(&root, &patience);
+        tracing::info!("saves: {slots} slots, {bytes} bytes, in {}", root.display());
+        Ok(Outcome::sized(Store { root }, size_of::<usize>()))
     };
-    answered(block, open())
+    answer_with(block, open)
 }
 
-/// What came out of a call that gives a handle.
+/// Allocate the caller's handle only when it has space to receive it.
 pub(super) extern "system" fn opened(block: *mut Block, out: *mut usize) -> HRESULT {
-    outcome(block).map_or_else(|e| e, |store: usize| put(out, store))
+    let capacity = if out.is_null() { 0 } else { size_of::<usize>() };
+    result_in::<Store>(block, capacity).map_or_else(|e| e, |store| put(out, give(store)))
 }
 
 pub(super) extern "system" fn close_store(store: *mut Store) {
@@ -603,34 +689,36 @@ pub(super) extern "system" fn close_update(update: *mut Arc<Update>) {
 }
 
 pub(super) extern "system" fn room_async(store: *const Store, block: *mut Block) -> HRESULT {
-    // SAFETY: the game's handle.
-    let store = unsafe { held(store) };
-    answered(
-        block,
-        store.map(|store| {
-            let _turn = turn();
-            Outcome::of(room_left(&store.root) as i64)
-        }),
-    )
+    answer_with(block, || {
+        // SAFETY: the game's handle.
+        let store = unsafe { held(store) }?;
+        let _turn = LINE.enter()?;
+        Ok(Outcome::of(room_left(&store.root) as i64))
+    })
 }
 pub(super) extern "system" fn room(block: *mut Block, out: *mut i64) -> HRESULT {
-    outcome(block).map_or_else(|e| e, |bytes: i64| put(out, bytes))
+    let capacity = if out.is_null() { 0 } else { size_of::<i64>() };
+    result_in::<i64>(block, capacity).map_or_else(|e| e, |bytes| put(out, bytes))
 }
 
 pub(super) extern "system" fn remove_async(store: *const Store, name: *const c_char, block: *mut Block) -> HRESULT {
-    // SAFETY: the game's handle.
-    let gone = unsafe { held(store) }.and_then(|store| {
+    answer_with(block, || {
+        // SAFETY: the game's handle.
+        let store = unsafe { held(store) }?;
         let name = slot_name(name)?;
-        let _turn = turn();
+        let _turn = LINE.enter()?;
         let gone = remove(&store.root, &name);
         tracing::info!("saves: {name} removed: {gone:?}");
-        gone
-    });
-    answered(block, gone.map(|()| Outcome::nothing()))
+        gone.map(|()| Outcome::nothing())
+    })
 }
 /// The answer of work that has no more to say.
 pub(super) extern "system" fn plain_answer(block: *mut Block) -> HRESULT {
-    tasks::status(block, false)
+    // Delete and submit have no payload. A different operation can still have
+    // a provider handle, quota or read waiting for its own result method.
+    let mut bytes = 0;
+    let hr = tasks::size(block, &mut bytes);
+    if hr.is_ok() && bytes != 0 { E_INVALIDARG } else { hr }
 }
 
 fn tell_of(root: &Path, which: Option<&str>, context: *mut c_void, tell: OfSlot) -> HRESULT {
@@ -640,12 +728,16 @@ fn tell_of(root: &Path, which: Option<&str>, context: *mut c_void, tell: OfSlot)
         (c_string(&saved.name), c_string(&saved.shown), saved.parts.len(), saved.bytes(), since)
     };
     let found: Vec<_> = {
-        let _turn = turn();
+        let _turn = match LINE.enter() {
+            Ok(turn) => turn,
+            Err(e) => return e,
+        };
         let patience = Patience::of(PATIENCE);
         let slots = match which {
             Some(name) => {
                 let slot = slot_folder(root, name);
-                patience.with(|| latest(&slot)).map(|saved| saved.into_iter().filter(|saved| saved.name == name).collect::<Vec<_>>())
+                let found = lookup(root, &slot, Some(name), &patience);
+                found.map(|saved| saved.into_iter().filter(|saved| saved.name == name).collect::<Vec<_>>())
             }
             None => slots(root, &patience, &OUT_OF_REACH),
         };
@@ -683,6 +775,9 @@ pub(super) extern "system" fn each_slot(store: *const Store, context: *mut c_voi
 }
 
 pub(super) extern "system" fn slot(store: *const Store, name: *const c_char, out: *mut usize) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the game's handle.
     let slot = unsafe { held(store) }.and_then(|store| Ok(Slot { root: store.root.clone(), name: slot_name(name)? }));
     slot.map_or_else(|e| e, |slot| put(out, give(slot)))
@@ -694,9 +789,12 @@ pub(super) extern "system" fn each_part(slot: *const Slot, begins: *const c_char
     let (Ok(slot), Some(tell)) = (unsafe { held(slot) }, tell) else { return E_INVALIDARG };
     let begins = text(begins).unwrap_or_default();
     let saved = {
-        let _turn = turn();
+        let _turn = match LINE.enter() {
+            Ok(turn) => turn,
+            Err(e) => return e,
+        };
         let folder = slot_folder(&slot.root, &slot.name);
-        Patience::of(PATIENCE).with(|| latest(&folder))
+        lookup(&slot.root, &folder, Some(&slot.name), &Patience::of(PATIENCE))
     };
     let parts = match saved {
         Ok(saved) => saved.map_or_else(Vec::new, |saved| saved.parts),
@@ -705,8 +803,16 @@ pub(super) extern "system" fn each_part(slot: *const Slot, begins: *const c_char
             return S_OK;
         }
     };
-    for (name, bytes) in parts.iter().filter(|(name, _)| name.starts_with(&begins)) {
-        let Ok(bytes) = u32::try_from(*bytes) else { return NO_ACCESS };
+    report_parts(&parts, &begins, context, tell)
+}
+
+fn report_parts(parts: &[(String, u64)], begins: &str, context: *mut c_void, tell: OfPart) -> HRESULT {
+    let matches = parts.iter().filter(|(name, _)| name.starts_with(begins));
+    if matches.clone().any(|(_, bytes)| part_size(*bytes).is_err()) {
+        return NO_ACCESS;
+    }
+    for (name, bytes) in matches {
+        let bytes = *bytes as u32;
         let name = c_string(name);
         if !tell(&PartInfo { name: name.as_ptr(), bytes }, context) {
             break;
@@ -750,7 +856,7 @@ unsafe fn lay_out(parts: &Parts, out: *mut u8, size: usize) -> Result<u32, HRESU
             name_at.copy_from_nonoverlapping(name.as_ptr(), name.len());
             name_at.add(name.len()).write(0);
             data_at.copy_from_nonoverlapping(bytes.as_ptr(), bytes.len());
-            let record = PartRead { name: name_at as usize, bytes: bytes.len() as u32, data: data_at as usize };
+            let record = PartRead { name: name_at as usize, bytes: bytes.len() as u32, padding: 0, data: data_at as usize };
             out.cast::<PartRead>().add(n).write_unaligned(record);
         }
         at += name.len() + 1 + bytes.len();
@@ -763,47 +869,56 @@ unsafe fn lay_out(parts: &Parts, out: *mut u8, size: usize) -> Result<u32, HRESU
 unsafe fn read_now(slot: *const Slot, names: *const *const c_char, count: u32) -> Result<Parts, HRESULT> {
     // SAFETY: the game's handle, and by contract.
     let (slot, names) = unsafe { (held(slot)?, wanted(names, count)) };
-    let _turn = turn();
+    read_slot(&LINE, slot, names)
+}
+
+fn read_slot(line: &Line, slot: &Slot, names: Option<Vec<String>>) -> Result<Parts, HRESULT> {
+    let _turn = line.enter()?;
     read(&slot.root, &slot.name, names)
 }
 
 pub(super) extern "system" fn read_parts(slot: *const Slot, names: *const *const c_char, count: *mut u32, size: usize, out: *mut u8) -> HRESULT {
+    if count.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the caller's count (how many are asked for, then how many there are), names and room.
     let laid = unsafe {
-        let asked = count.as_ref().copied().unwrap_or(0);
-        read_now(slot, names, asked).and_then(|parts| lay_out(&parts, out, size))
+        let asked = count.read();
+        read_now(slot, names, asked).and_then(|parts| {
+            if out.is_null() { Err(NO_ROOM_GIVEN) } else { lay_out(&parts, out, size) }
+        })
     };
     laid.map_or_else(|e| e, |parts| put(count, parts))
 }
 
 pub(super) extern "system" fn read_async(slot: *const Slot, names: *const *const c_char, count: u32, block: *mut Block) -> HRESULT {
-    // SAFETY: the caller's names.
-    let parts = unsafe { read_now(slot, names, count) };
-    answered(
-        block,
-        parts.map(|parts| {
-            let room = room_for(&parts);
-            Outcome::sized(parts, room)
-        }),
-    )
+    answer_with(block, || {
+        // SAFETY: the caller's names.
+        let parts = unsafe { read_now(slot, names, count) }?;
+        let room = room_for(&parts);
+        Ok(Outcome::sized(parts, room))
+    })
 }
 
 pub(super) extern "system" fn parts_read(block: *mut Block, size: usize, out: *mut u8, count: *mut u32) -> HRESULT {
-    let mut needed = 0;
-    let answer = tasks::size(block, &mut needed);
-    if answer.is_err() {
-        return answer;
+    if count.is_null() {
+        return E_INVALIDARG;
     }
-    // (Too little room leaves them there for the next try.)
-    if size < needed || (out.is_null() && needed > 0) {
-        return NO_ROOM_GIVEN;
-    }
-    // SAFETY: the caller's room.
-    let laid = outcome::<Parts>(block).and_then(|parts| unsafe { lay_out(&parts, out, size) });
+    let capacity = if out.is_null() { 0 } else { size };
+    let parts = match result_in::<Parts>(block, capacity) {
+        Ok(parts) => parts,
+        Err(hr) if hr.0 == tasks::xasync::E_NOT_SUFFICIENT_BUFFER => return NO_ROOM_GIVEN,
+        Err(hr) => return hr,
+    };
+    // SAFETY: the caller's room was checked against this result before consumption.
+    let laid = unsafe { lay_out(&parts, out, size) };
     laid.map_or_else(|e| e, |parts| put(count, parts))
 }
 
 pub(super) extern "system" fn update(slot: *const Slot, shown: *const c_char, out: *mut usize) -> HRESULT {
+    if out.is_null() {
+        return E_INVALIDARG;
+    }
     // SAFETY: the game's handle.
     let Ok(slot) = (unsafe { held(slot) }) else { return E_INVALIDARG };
     let update = Update { root: slot.root.clone(), name: slot.name.clone(), shown: text(shown), changes: Vec::new() };
@@ -825,20 +940,42 @@ pub(super) extern "system" fn write_part(update: *mut Arc<Update>, name: *const 
     S_OK
 }
 
+pub(super) fn delete_part(update: *mut Arc<Update>, name: *const c_char) -> HRESULT {
+    // SAFETY: as in write_part, one caller owns the handle. Submitted snapshots stay immutable.
+    let (Some(update), Some(name)) = (unsafe { update.as_mut() }, text(name)) else { return E_INVALIDARG };
+    if name.is_empty() {
+        return E_INVALIDARG;
+    }
+    Arc::make_mut(update).changes.push((name, None));
+    S_OK
+}
+
 /// The update goes to disk behind the game's back, in the order it was handed in; from then on nothing can call it off.
 pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mut Block) -> HRESULT {
     // SAFETY: the game's handle; the update itself is shared, not copied.
     let update = match unsafe { held(update) } {
         Ok(update) => update.clone(),
-        Err(e) => return e,
+        Err(e) => return answer_with(block, || Err(e)),
     };
     let call = match tasks::begin(block) {
         Ok(call) => call,
         Err(e) => return e,
     };
-    call.take();
-    let (asked, ticket) = (Instant::now(), ticket());
-    tasks::on_the_pool(Box::new(move || {
+    dispatch_write(&LINE, call, update, tasks::on_the_pool);
+    S_OK
+}
+
+fn dispatch_write(line: &'static Line, call: Arc<tasks::Call>, update: Arc<Update>, submit: impl FnOnce(Box<dyn FnOnce() + Send>)) {
+    // Cancellation may already have handed the block back to the caller.
+    if !call.take() {
+        return;
+    }
+    let asked = Instant::now();
+    let ticket = match line.ticket() {
+        Ok(ticket) => ticket,
+        Err(error) => return call.finish(Err(error)),
+    };
+    submit(Box::new(move || {
         let done = {
             let _turn = ticket.come();
             write(&update.root, &update.name, update.shown.as_deref(), &update.changes)
@@ -848,7 +985,6 @@ pub(super) extern "system" fn write_async(update: *const Arc<Update>, block: *mu
         tracing::info!("saves: {}: {} parts, {bytes} bytes, after {after} ms: {done:?}", update.name, update.changes.len());
         call.finish(done.map(|()| Outcome::nothing()));
     }));
-    S_OK
 }
 
 #[cfg(test)]
@@ -881,6 +1017,351 @@ mod tests {
     }
     fn listed(root: &Path) -> Vec<Saved> {
         slots(root, &Patience::of(PATIENCE), &OUT_OF_REACH).unwrap()
+    }
+    #[test]
+    fn shutdown_counts_a_legacy_read_already_in_progress() {
+        let folder = Folder::new();
+        let old = folder.0.join("slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"before").unwrap();
+        let line = Line::default();
+        let reading = line.enter().unwrap();
+        assert!(!line.drain(Duration::ZERO, true));
+        assert_eq!(all(&folder.0, "slot"), [("part".into(), b"before".to_vec())]);
+        assert!(!old.join("part").exists());
+        drop(reading);
+        assert!(line.drain(Duration::ZERO, true));
+    }
+
+    #[test]
+    fn shutdown_counts_no_late_legacy_read() {
+        let folder = Folder::new();
+        let old = folder.0.join("slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"before").unwrap();
+        let line = Line::default();
+        assert!(line.drain(Duration::ZERO, true));
+        let slot = Slot { root: folder.0.clone(), name: "slot".into() };
+        let late = read_slot(&line, &slot, None);
+        assert!(old.join("part").is_file());
+        assert!(!slot_folder(&folder.0, "slot").exists());
+        assert_eq!(late, Err(HRESULT(tasks::xasync::E_ABORT)));
+    }
+
+    #[test]
+    fn shutdown_keeps_the_admitted_update_and_refuses_the_next_one() {
+        use std::ptr::{null, null_mut};
+        static ISOLATED: LazyLock<Line> = LazyLock::new(Line::default);
+        let folder = Folder::new();
+        let old = folder.0.join("slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"legacy").unwrap();
+        let update = |bytes: &[u8]| Arc::new(Update {
+            root: folder.0.clone(), name: "slot".into(), shown: None, changes: vec![new("header", bytes)],
+        });
+        let first = block(null(), null_mut(), None);
+        let late = block(null(), null_mut(), None);
+        let mut held = None;
+        assert!(ISOLATED.drain(Duration::ZERO, false));
+        dispatch_write(&ISOLATED, tasks::begin(first).unwrap(), update(b"before"), |job| held = Some(job));
+        assert!(!ISOLATED.drain(Duration::ZERO, false));
+        assert!(!ISOLATED.drain(Duration::ZERO, true));
+        let deadline = lock(&ISOLATED.turns).deadline.unwrap();
+        assert!(!ISOLATED.drain(Duration::from_millis(10), true));
+        assert_eq!(lock(&ISOLATED.turns).deadline, Some(deadline));
+        dispatch_write(&ISOLATED, tasks::begin(late).unwrap(), update(b"after"), |_| panic!("late writer"));
+        assert_eq!(tasks::status(late, false).0, tasks::xasync::E_ABORT);
+        assert_eq!(tasks::status(first, false).0, tasks::xasync::E_PENDING);
+        assert_eq!(lock(&ISOLATED.turns).issued, 1);
+        held.unwrap()();
+        assert_eq!(tasks::status(first, true), S_OK);
+        assert!(ISOLATED.drain(Duration::ZERO, true));
+        assert_eq!(all(&folder.0, "slot"), [("header".into(), b"before".to_vec()), ("part".into(), b"legacy".to_vec())]);
+        assert!(!old.join("part").exists());
+        // SAFETY: both calls are finished, without callbacks.
+        unsafe {
+            drop(Box::from_raw(first));
+            drop(Box::from_raw(late));
+        }
+    }
+
+    #[test]
+    fn console_flush_leaves_the_line_open_and_shutdown_wakes_after_the_last_change() {
+        let line = Line::default();
+        let first = line.enter().unwrap();
+        assert!(!line.drain(Duration::ZERO, false));
+        let second = line.ticket().unwrap();
+        drop(first);
+        let writing = second.come();
+        std::thread::scope(|scope| {
+            let closing = scope.spawn(|| line.drain(Duration::from_secs(5), true));
+            let until = Instant::now() + Duration::from_secs(2);
+            while lock(&line.turns).deadline.is_none() {
+                assert!(Instant::now() < until);
+                std::thread::yield_now();
+            }
+            assert!(!closing.is_finished());
+            assert!(matches!(line.ticket(), Err(e) if e.0 == tasks::xasync::E_ABORT));
+            drop(writing);
+            assert!(closing.join().unwrap());
+        });
+    }
+
+    #[test]
+    fn refused_delete_and_write_leave_the_slot_intact() {
+        use std::ptr::{null, null_mut};
+        use tasks::xasync;
+        let folder = Folder::new();
+        let store = Store { root: folder.0.clone() };
+        write(&store.root, "slot", None, &vec![new("header", b"before")]).unwrap();
+        let update = Arc::new(Update { root: store.root.clone(), name: "slot".into(), shown: None, changes: vec![new("header", b"after")] });
+        let mut queue = null();
+        assert_eq!(tasks::create_queue(0, 0, &mut queue), S_OK);
+        let at = block(queue, null_mut(), None);
+        let (send, recv) = std::sync::mpsc::channel();
+        assert_eq!(xasync::pending_with(at, null(), move || {
+            recv.recv().unwrap();
+            Ok(Vec::new())
+        }), 0);
+        assert_eq!(remove_async(&store, c"slot".as_ptr(), at).0, xasync::E_ILLEGAL_METHOD_CALL);
+        assert_eq!(tasks::status(at, false).0, xasync::E_PENDING);
+        send.send(()).unwrap();
+        assert_eq!(tasks::status(at, true), S_OK);
+        assert_eq!(tasks::end_queue(queue, true, null_mut(), None), S_OK);
+        assert_eq!(remove_async(&store, c"slot".as_ptr(), at).0, xasync::E_ABORT);
+        assert_eq!(write_async(&update, at).0, xasync::E_ABORT);
+        assert_eq!(tasks::status(at, false), S_OK);
+        assert_eq!(all(&store.root, "slot"), [("header".into(), b"before".to_vec())]);
+        tasks::close_queue(queue);
+        // SAFETY: no callbacks and no outstanding operations.
+        unsafe { drop(Box::from_raw(at)) };
+    }
+
+    #[test]
+    fn queue_termination_waits_for_an_admitted_write_and_its_callback() {
+        use std::ptr::{null, null_mut};
+        use std::sync::mpsc::{channel, RecvTimeoutError};
+        static DELIVERED: AtomicU32 = AtomicU32::new(0);
+        extern "system" fn done(_: *mut Block) {
+            DELIVERED.fetch_add(1, Relaxed);
+        }
+        let folder = Folder::new();
+        let update = Arc::new(Update { root: folder.0.clone(), name: "slot".into(), shown: None, changes: vec![new("header", b"new")] });
+        let mut queue = null();
+        assert_eq!(tasks::create_queue(0, 0, &mut queue), S_OK);
+        let at = block(queue, null_mut(), Some(done));
+        let mut write = None;
+        dispatch_write(&LINE, tasks::begin(at).unwrap(), update, |job| write = Some(job));
+        tasks::cancel(at);
+        assert_eq!(tasks::status(at, false).0, tasks::xasync::E_PENDING);
+        assert_eq!(tasks::end_queue(queue, false, null_mut(), None), S_OK);
+        let (send, recv) = channel();
+        let handle = queue as usize;
+        let waiter = std::thread::spawn(move || {
+            let hr = tasks::end_queue(handle as *const _, true, null_mut(), None);
+            send.send((hr, DELIVERED.load(Relaxed))).unwrap();
+        });
+        let before_write = recv.recv_timeout(Duration::from_millis(50));
+        write.unwrap()();
+        assert_eq!(before_write, Err(RecvTimeoutError::Timeout));
+        assert_eq!(recv.recv_timeout(Duration::from_secs(5)), Ok((S_OK, 1)));
+        waiter.join().unwrap();
+        assert_eq!(tasks::status(at, true), S_OK);
+        assert_eq!(all(&folder.0, "slot"), [("header".into(), b"new".to_vec())]);
+        tasks::close_queue(queue);
+        // SAFETY: termination waited for the write and its callback.
+        unsafe { drop(Box::from_raw(at)) };
+    }
+
+
+    #[test]
+    fn the_first_update_keeps_the_rest_of_a_legacy_save() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("slot%2F1");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join(".display"), "Checkpoint").unwrap();
+        std::fs::write(old.join("Save%20Data"), b"progress").unwrap();
+        std::fs::write(old.join("header"), b"before").unwrap();
+        std::fs::write(old.join("other.bak"), b"untouched").unwrap();
+        write(root, "slot/1", None, &vec![new("header", b"after")]).unwrap();
+        assert_eq!(all(root, "slot/1"), [("Save Data".into(), b"progress".to_vec()), ("header".into(), b"after".to_vec())]);
+        assert_eq!(listed(root)[0].shown, "Checkpoint");
+        assert_eq!(std::fs::read(slot_folder(root, "slot/1").join("v1/1")).unwrap(), b"before");
+        assert_eq!(std::fs::read(old.join("other.bak")).unwrap(), b"untouched");
+        assert!(!old.join("Save%20Data").exists() && !old.join(".display").exists());
+    }
+
+    #[test]
+    fn a_bad_legacy_part_blocks_a_partial_update() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("slot");
+        std::fs::create_dir_all(old.join("data")).unwrap();
+        std::fs::write(old.join("header"), b"before").unwrap();
+        assert_eq!(write(root, "slot", None, &vec![new("header", b"after")]), Err(NO_ACCESS));
+        assert!(!slot_folder(root, "slot").exists());
+        assert_eq!(std::fs::read(old.join("header")).unwrap(), b"before");
+    }
+
+    #[test]
+    fn discovery_retries_a_failed_conversion_and_uses_exact_names() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("Slot");
+        let slot = slot_folder(root, "Slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"old").unwrap();
+        std::fs::write(old.join(".display"), "Original").unwrap();
+        let held = held_open(&old.join("part"), 0);
+        write(root, "slot", None, &vec![new("part", b"new")]).unwrap();
+        assert!(slots(root, &Patience::of(PATIENCE), &OUT_OF_REACH).is_err());
+        assert_eq!(listed(root).len(), 1);
+        assert_eq!(write(root, "Slot", None, &vec![new("more", b"partial")]), Err(NO_ACCESS));
+        drop(held);
+        std::fs::create_dir(&slot).unwrap();
+        std::fs::write(slot.join("v1.new"), b"blocked").unwrap();
+        assert_eq!(listed(root).len(), 1);
+        assert_eq!(std::fs::read(old.join("part")).unwrap(), b"old");
+        assert_eq!(std::fs::read(old.join(".display")).unwrap(), b"Original");
+        std::fs::remove_file(slot.join("v1.new")).unwrap();
+        let found = listed(root);
+        assert_eq!(found.len(), 2);
+        assert_eq!((&*found[0].name, &*found[0].shown), ("Slot", "Original"));
+        assert_eq!(used(root), 6);
+        assert_eq!(all(root, "Slot")[0].1, b"old");
+        assert_eq!(all(root, "slot")[0].1, b"new");
+        assert!(!old.exists());
+    }
+
+    #[test]
+    fn discovery_waits_for_a_legacy_part_and_counts_a_slot_once() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("SARC0015");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"save").unwrap();
+        std::fs::create_dir(root.join("SARC0015~F3AD35E1A05A7DA0")).unwrap();
+        let held = held_open(&old.join("part"), 0);
+        let release = std::thread::spawn(move || {
+            std::thread::sleep(Duration::from_millis(100));
+            drop(held);
+        });
+        let found = listed(root);
+        release.join().unwrap();
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].bytes(), 4);
+        assert_eq!(used(root), 4);
+    }
+
+    #[test]
+    fn a_case_variant_of_the_destination_does_not_double_the_quota_used() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        std::fs::create_dir(root.join("SARC0015")).unwrap();
+        std::fs::write(root.join("SARC0015/part"), b"save").unwrap();
+        std::fs::create_dir(root.join("SARC0015~F3AD35E1A05A7DA0")).unwrap();
+        assert_eq!(used(root), 4);
+    }
+
+    #[test]
+    fn direct_reads_retry_legacy_conversion_without_a_list() {
+        extern "system" fn count(_: *const PartInfo, context: *mut c_void) -> bool {
+            // SAFETY: this test's number.
+            unsafe { *context.cast::<u32>() += 1 };
+            true
+        }
+        for name in ["read", "parts"] {
+            let folder = Folder::new();
+            let root = &folder.0;
+            let old = root.join(name);
+            std::fs::create_dir(&old).unwrap();
+            std::fs::write(old.join("part"), b"save").unwrap();
+            let held = held_open(&old.join("part"), 0);
+            assert_eq!(used(root), 0);
+            drop(held);
+            if name == "parts" {
+                let slot = Slot { root: root.clone(), name: name.into() };
+                let mut told = 0_u32;
+                assert_eq!(each_part(&slot, std::ptr::null(), (&raw mut told).cast(), Some(count)), S_OK);
+                assert_eq!(told, 1);
+            }
+            assert_eq!(all(root, name), [("part".into(), b"save".to_vec())]);
+        }
+    }
+
+    #[test]
+    fn a_torn_version_cannot_hide_a_legacy_slot_behind_a_new_save() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("slot");
+        let slot = slot_folder(root, "slot");
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"old").unwrap();
+        std::fs::create_dir_all(slot.join("v3")).unwrap();
+        std::fs::write(slot.join("v3/0"), b"torn").unwrap();
+        assert!(listed(root).is_empty());
+        assert_eq!(write(root, "slot", None, &vec![new("other", b"partial")]), Err(NO_ACCESS));
+        assert_eq!(remove(root, "slot"), Err(NO_ACCESS));
+        assert_eq!(versions(&slot).unwrap(), [3]);
+        assert_eq!(std::fs::read(slot.join("v3/0")).unwrap(), b"torn");
+        assert_eq!(std::fs::read(old.join("part")).unwrap(), b"old");
+        std::fs::rename(old.join("part"), old.join("part.bak")).unwrap();
+        write(root, "slot", None, &vec![new("other", b"fresh")]).unwrap();
+        assert_eq!(std::fs::read(slot.join("v3.broken/0")).unwrap(), b"torn");
+        assert_eq!(std::fs::read(old.join("part.bak")).unwrap(), b"old");
+        assert_eq!(all(root, "slot")[0].1, b"fresh");
+    }
+
+    #[test]
+    fn deleting_a_slot_with_older_files_cannot_bring_it_back() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let old = root.join("slot");
+        let slot = slot_folder(root, "slot");
+        write(root, "slot", None, &vec![new("part", b"current")]).unwrap();
+        std::fs::create_dir(&old).unwrap();
+        std::fs::write(old.join("part"), b"old").unwrap();
+        std::fs::write(slot.with_extension("legacy"), b"backup").unwrap();
+        assert_eq!(listed(root).len(), 1);
+        let held = held_open(&old.join("part"), 0);
+        assert_eq!(remove(root, "slot"), Err(NO_ACCESS));
+        assert_eq!(all(root, "slot")[0].1, b"current");
+        drop(held);
+        remove(root, "slot").unwrap();
+        assert!(listed(root).is_empty());
+        assert_eq!(std::fs::read(slot.with_extension("legacy")).unwrap(), b"backup");
+        assert_eq!(std::fs::read(slot.with_extension("legacy.1").join("part")).unwrap(), b"old");
+        std::fs::create_dir_all(old.join("broken")).unwrap();
+        remove(root, "slot").unwrap();
+        assert!(slot.with_extension("legacy.2").join("broken").is_dir());
+        write(root, "slot", None, &vec![new("next", b"fresh")]).unwrap();
+        assert_eq!(all(root, "slot"), [("next".into(), b"fresh".to_vec())]);
+    }
+
+    #[test]
+    fn legacy_conversion_follows_neither_source_nor_destination_junctions() {
+        let folder = Folder::new();
+        let root = &folder.0;
+        let elsewhere = Folder::new();
+        let old = root.join("slot");
+        let slot = slot_folder(root, "slot");
+        std::fs::write(elsewhere.0.join("part"), b"unrelated").unwrap();
+        for link in [&old, &slot] {
+            let made = std::process::Command::new("cmd").args(["/c", "mklink", "/J"]).arg(link).arg(&elsewhere.0).output().unwrap();
+            assert!(made.status.success(), "{made:?}");
+            assert!(listed(root).is_empty());
+            assert_eq!(write(root, "slot", None, &vec![new("other", b"partial")]), Err(NO_ACCESS));
+            assert_eq!(remove(root, "slot"), Err(NO_ACCESS));
+            std::fs::remove_dir(link).unwrap();
+            assert_eq!(std::fs::read(elsewhere.0.join("part")).unwrap(), b"unrelated");
+            assert!(!elsewhere.0.join("v1").exists());
+            if link == &old {
+                std::fs::create_dir(&old).unwrap();
+                std::fs::write(old.join("part"), b"old").unwrap();
+            }
+        }
+        assert_eq!(std::fs::read(old.join("part")).unwrap(), b"old");
     }
 
     #[test]
@@ -1125,6 +1606,68 @@ mod tests {
             assert_eq!(c(bad), Err(BAD_NAME), "{bad}");
         }
         assert_eq!(slot_name(std::ptr::null()), Err(E_INVALIDARG));
+    }
+
+    #[test]
+    fn a_save_cancelled_before_dispatch_cannot_finish_a_reused_ui_block() {
+        use super::super::tasks::xasync;
+        use std::ptr::{null, null_mut};
+        let folder = Folder::new();
+        let update = Arc::new(Update { root: folder.0.clone(), name: "slot".into(), shown: None, changes: vec![new("header", b"old")] });
+        let at = block(null(), null_mut(), None);
+        let save = tasks::begin(at).unwrap();
+        tasks::cancel(at);
+        assert_eq!(tasks::status(at, false).0, xasync::E_ABORT);
+        let (release, wait) = std::sync::mpsc::channel();
+        assert_eq!(xasync::pending_with(at, null(), move || {
+            wait.recv().unwrap();
+            Ok(vec![42, 0])
+        }), 0);
+        let mut submitted = false;
+        dispatch_write(&LINE, save, update, |_| submitted = true);
+        let pending = tasks::status(at, false);
+        release.send(()).unwrap();
+        assert_eq!(tasks::status(at, true), S_OK);
+        let mut bytes = [0u8; 2];
+        assert_eq!(xasync::XAsyncGetResult(at, null(), 2, bytes.as_mut_ptr().cast(), null_mut()), 0);
+        assert_eq!(bytes, [42, 0]);
+        assert_eq!(pending.0, 0x8000_000Au32 as i32);
+        // SAFETY: the UI result has been consumed, with no outstanding callback.
+        unsafe { drop(Box::from_raw(at)) };
+        assert!(!submitted);
+    }
+
+    #[test]
+    fn oversized_parts_fail_before_any_callback_and_do_not_affect_other_prefixes() {
+        extern "system" fn count(_: *const PartInfo, context: *mut c_void) -> bool {
+            // SAFETY: the synchronous caller owns this counter.
+            unsafe { *context.cast::<usize>() += 1 };
+            true
+        }
+        let limit = u64::from(u32::MAX);
+        assert_eq!(part_size(limit), Ok(u32::MAX));
+        assert_eq!(part_size(limit + 1), Err(NO_ACCESS));
+        let parts = [("safe".into(), 1), ("duplicate".into(), 2), ("duplicate".into(), limit + 1)];
+        let mut seen = 0usize;
+        let context = (&raw mut seen).cast();
+        assert_eq!(report_parts(&parts, "", context, count), NO_ACCESS);
+        assert_eq!(report_parts(&parts, "dup", context, count), NO_ACCESS);
+        assert_eq!(seen, 0);
+        assert_eq!(report_parts(&parts, "safe", context, count), S_OK);
+        assert_eq!(seen, 1);
+    }
+
+    #[test]
+    fn retry_checks_the_discovered_length_without_accepting_oversized_parts() {
+        let folder = Folder::new();
+        std::fs::write(folder.0.join("0"), b"abc").unwrap();
+        let version = |size| Some(Saved {
+            folder: folder.0.clone(), number: 1, highest: 1, name: "slot".into(), shown: "".into(), parts: vec![("data".into(), size)],
+        });
+        assert!(readable(version(3)).is_ok());
+        for length in [2, 4, u64::MAX] {
+            assert_eq!(readable(version(length)).unwrap_err().kind(), ErrorKind::InvalidData);
+        }
     }
 
     #[test]

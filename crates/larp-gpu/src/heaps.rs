@@ -861,6 +861,7 @@ fn grow(device: &ID3D12Device, kind: Kind, len: u64) -> Option<(ID3D12Heap, usiz
     // A sweep may have run while a speculative CreateHeap was in the driver.
     if len == 0 && kind == Kind::Upload && !upload_growth_allowed() {
         drop(pool);
+        drop(heap);
         release(kind, Some(made));
         return None;
     }
@@ -961,9 +962,11 @@ fn put_back(kind: Kind, heap: usize, at: u64, len: u64) {
 
 fn release(kind: Kind, released: Option<Heap>) {
     if let Some(h) = released {
-        crate::hostmem::heap_of_pieces_gone(kind.place(), h.size);
-        COUNT[2].fetch_add(1, Ordering::Relaxed);
+        // Driver teardown can block. Keep the heap charged until Release returns.
+        let size = h.size;
         drop(h);
+        crate::hostmem::heap_of_pieces_gone(kind.place(), size);
+        COUNT[2].fetch_add(1, Ordering::Relaxed);
     }
 }
 
@@ -1519,6 +1522,42 @@ mod tests {
 
     #[test]
     #[ignore = "requires a D3D12 device and a fresh process for the global heap pool"]
+    fn retired_heap_is_counted_only_after_driver_release() {
+        use windows::Win32::Graphics::Direct3D::{D3D_FEATURE_LEVEL_12_0, ID3DDestructionNotifier};
+
+        static DURING_RELEASE: AtomicU64 = AtomicU64::new(u64::MAX);
+        static HELD: AtomicU64 = AtomicU64::new(u64::MAX);
+        unsafe extern "system" fn destroyed(_: *mut c_void) {
+            DURING_RELEASE.store(COUNT[2].load(Ordering::Relaxed), Ordering::Relaxed);
+            HELD.store(crate::hostmem::pc().0, Ordering::Relaxed);
+        }
+
+        let mut device: Option<ID3D12Device> = None;
+        // SAFETY: a live output slot for the default device.
+        unsafe { D3D12CreateDevice(None, D3D_FEATURE_LEVEL_12_0, &mut device) }.unwrap();
+        let device = device.unwrap();
+        let kind = Kind::ReadBack;
+        let tile = tiles(&device, kind, crate::hostmem::Pool::Copies, STEP).unwrap();
+        let notifier = tile.heap().cast::<ID3DDestructionNotifier>().unwrap();
+        // SAFETY: the callback uses only a static counter and no context.
+        unsafe { notifier.RegisterDestructionCallback(Some(destroyed), std::ptr::null()).unwrap() };
+        drop(notifier);
+        // A second spare makes the tile's heap surplus. Force synchronous retirement.
+        drop(grow(&device, kind, 0).unwrap());
+        CARD_SHORT.store(true, Ordering::Relaxed);
+        let charged = crate::hostmem::pc().0;
+        let before = COUNT[2].load(Ordering::Relaxed);
+        drop(tile);
+        assert_eq!(
+            (DURING_RELEASE.load(Ordering::Relaxed), HELD.load(Ordering::Relaxed)),
+            (before, charged)
+        );
+        assert_eq!(COUNT[2].load(Ordering::Relaxed), before + 1);
+        assert_eq!(crate::hostmem::pc().0, charged - heap_size_of(kind));
+    }
+
+    #[test]
+    #[ignore = "requires a D3D12 device and a fresh process for the global heap pool"]
     fn card_heap_places_largest_buffer_and_reuses_its_space() {
         use windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_12_0;
         let mut device: Option<ID3D12Device> = None;
@@ -1779,6 +1818,8 @@ fn buffer_with(
     let mut made: Option<ID3D12Resource> = None;
     // SAFETY: a heap of ours and a piece of it nothing else lies in.
     let placed = unsafe { device.CreatePlacedResource(&heap, at, &desc, state, None, &mut made) };
+    // The pool owns the heap while the piece is live, including both rollback paths.
+    drop(heap);
     let Some(buffer) = placed.as_ref().ok().and(made) else {
         give(kind, number, at, len);
         static SAID: std::sync::Once = std::sync::Once::new();
@@ -1829,7 +1870,13 @@ fn buffer_with(
 /// aliasing barrier there ("the synchronization definition of ExecuteCommandLists is equivalent
 /// to an aliasing barrier", `CreatePlacedResource`), and a buffer needs no initialization.
 pub(crate) struct Tiles {
+    // Fields drop in order. Release this reference before returning the range
+    // can retire the pool's last reference to the heap.
     heap: ID3D12Heap,
+    range: TileRange,
+}
+
+struct TileRange {
     number: usize,
     at: u64,
     len: u64,
@@ -1850,11 +1897,11 @@ impl Tiles {
 
     /// Its offset in the heap, in bytes (on 64 KiB, a tile's size).
     pub(crate) fn at(&self) -> u64 {
-        self.at
+        self.range.at
     }
 }
 
-impl Drop for Tiles {
+impl Drop for TileRange {
     fn drop(&mut self) {
         crate::hostmem::piece_back(self.pool, self.kind.place(), self.len);
         put_back(self.kind, self.number, self.at, self.len);
@@ -1871,7 +1918,7 @@ pub(crate) fn tiles(device: &ID3D12Device, kind: Kind, pool: crate::hostmem::Poo
     let kind = fixed_kind(kind, pool, len);
     let (heap, number, at) = take(device, kind, len)?;
     crate::hostmem::piece(pool, kind.place(), len);
-    Some(Tiles { heap, number, at, len, kind, pool })
+    Some(Tiles { heap, range: TileRange { number, at, len, kind, pool } })
 }
 
 /// The kind a chunk of `len` bytes for `pool` asked of `kind` is taken from: the card's

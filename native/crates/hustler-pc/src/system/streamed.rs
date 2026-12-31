@@ -26,7 +26,7 @@ const KEPT: usize = 256 << 20;
 const PATIENCE: u32 = 16;
 const MOMENT: Duration = Duration::from_millis(1);
 
-// ---- The engine's list ---------------------------------------------------------------------------------------------------------------------
+// The engine's list
 
 /// How many chunks there are for the processor and for the card (a byte each), how many slots of the processor's last one stay when the list is
 /// given back (two bytes), from byte 8 on the address of the first, and from byte 16 on for each chunk three words: what it came from, where it is
@@ -102,7 +102,7 @@ fn pages_of(bytes: u64) -> u32 {
     slots_of(bytes).div_ceil(SLOTS)
 }
 
-// ---- Room ----------------------------------------------------------------------------------------------------------------------------------
+// Room
 
 /// The pages nobody has, in blocks of powers of two that begin at multiples of their size.
 struct Free([BTreeSet<u32>; ORDERS]);
@@ -266,7 +266,7 @@ fn first_run(used: u16, n: u32) -> Option<u32> {
     (0..=SLOTS - n).find(|&slot| used & mask(slot, n) == 0)
 }
 
-// ---- The pool ------------------------------------------------------------------------------------------------------------------------------
+// The pool
 
 /// What the engine keeps about the pool, and reads in many places: the bytes in use and the most there have been, how many there may be, and
 /// whether something was refused because of that.
@@ -561,7 +561,9 @@ fn wrong(what: std::fmt::Arguments) {
     }
 }
 
-// ---- In the place of the engine's ----------------------------------------------------------------------------------------------------------
+// In the place of the engine's
+
+const KINDS: usize = 10;
 
 /// Where the engine keeps what it knows of the pool.
 mod place {
@@ -577,6 +579,8 @@ mod place {
     pub const STARVED: usize = 0x98D_26D0;
     /// The budgets of ten kinds of things.
     pub const SHARES: usize = 0x98D_26E0;
+    /// Bytes in use for each kind, in the same order as the budgets.
+    pub const OF_KINDS: usize = 0x9C3_E120;
 }
 
 static POOL: OnceLock<Mutex<Pool>> = OnceLock::new();
@@ -627,7 +631,7 @@ extern "system" fn begin(bytes: usize, _memory: usize) -> bool {
         // The engine shows less detail of what matters least of a kind that is over its budget. The pool itself stays as large as it is: what has to
         // be there, such as a map or a phone, comes out of it too, and has nobody to make room for it.
         if let Some(target) = asked.and_then(|asked| asked.target).filter(|&target| target < budget) {
-            for i in 0..10 {
+            for i in 0..KINDS {
                 let share = figure(place::SHARES + 8 * i);
                 share.store(lowered(share.load(Relaxed), target, budget), Relaxed);
             }
@@ -679,12 +683,20 @@ extern "system" fn no_pages(_address: usize, _bytes: usize) -> u32 {
 /// card gets what is streamed as a copy.
 extern "system" fn nothing_to_write_back(_list: usize) {}
 
+fn full_line(refused: u64, used: [u64; KINDS]) -> String {
+    if refused == 0 {
+        return String::new();
+    }
+    let kinds: Vec<_> = used.iter().map(|bytes| (bytes >> 20).to_string()).collect();
+    format!("; the pool is full: the ten kinds have {} MiB of it ({})", used.iter().sum::<u64>() >> 20, kinds.join(", "))
+}
+
 /// How it stands, for the log.
 pub(super) fn line() -> String {
     let Some(mut pool) = pool() else { return "streamed memory: none yet".into() };
     let counts = std::mem::take(&mut pool.counts);
     let mb = |bytes: &AtomicU64| bytes.load(Relaxed) >> 20;
-    format!(
+    let mut line = format!(
         "streamed memory: {} of {} MiB in use, {} at the most, {} MiB more kept; since the last line {} lists out, {} back, {} refused for the budget and {} for want \
          of room, {} blocks came back before their data had arrived",
         mb(pool.figures.used),
@@ -696,7 +708,15 @@ pub(super) fn line() -> String {
         counts.over_budget,
         counts.no_room,
         counts.landed_late,
-    )
+    );
+    drop(pool);
+    if counts.over_budget != 0 {
+        let at = (super::base() + place::OF_KINDS) as *mut u64;
+        // SAFETY: the engine maintains ten contiguous, aligned counters and updates each atomically.
+        let used = std::array::from_fn(|i| unsafe { AtomicU64::from_ptr(at.add(i)) }.load(Relaxed));
+        line.push_str(&full_line(counts.over_budget, used));
+    }
+    line
 }
 
 /// # Safety

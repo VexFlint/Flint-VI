@@ -50,6 +50,9 @@ pub(crate) fn input_with_pad_ids(
         return (false, 0);
     };
     s.menu.pad_buttons = buttons;
+    if let Some(taken) = pathtracing::poll(s, held, raw_vks, Instant::now()) {
+        return (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources));
+    }
     let taken = poll_with_pad_ids(s, held, anything, raw_vks, ids);
     (taken, s.menu.swallow.as_ref().map_or(0, |hold| hold.sources))
 }
@@ -57,6 +60,9 @@ pub(crate) fn input_with_pad_ids(
 /// Another window is in front, though pads still report. F10 stays up but
 /// takes no input. False if it is closed.
 pub(crate) fn suspend() -> bool {
+    if pathtracing::suspend() {
+        return true;
+    }
     let mut guard = state();
     let Some(s) = guard.as_mut().filter(|s| s.menu.open) else { return false };
     suspend_at(s, Instant::now());
@@ -189,7 +195,7 @@ pub(super) fn poll_requested(
     true
 }
 
-fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
+pub(super) fn repeat(menu: &mut Menu, held: u32, pressed: u32, now: Instant) -> u32 {
     let mut act = pressed;
     match menu.repeat {
         _ if pressed & DIRECTIONS != 0 => {
@@ -211,7 +217,7 @@ fn navigation(menu: &Menu, keys: u32) -> Option<Action> {
         return Some(Action::Close(BACK_SOURCES));
     }
     if keys & (NEXT_PAGE | PREV_PAGE) != 0 {
-        let count = Tab::ALL.len();
+        let count = Tab::shown().len();
         let step = if keys & PREV_PAGE != 0 { count - 1 } else { 1 };
         return Some(Action::Tab((menu.page + step) % count));
     }
