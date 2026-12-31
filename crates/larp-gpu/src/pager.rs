@@ -731,6 +731,14 @@ const EIGHT_GB_AUTO_CEIL: u64 = 3600 << 20;
 /// active, leaving VRAM headroom so startup category budgets fit from frame 1.
 /// Adapted from sh4rron/vcrr (34c0c4e1d0, GPL-3.0-or-later).
 const EIGHT_GB_FG_HIGHRES_AUTO_CEIL: u64 = 3200 << 20;
+
+/// The floors of the startup plan were chosen for 8 GB. On a card under 7 GiB they are
+/// above half its budget, so the room set aside for Ray Reconstruction, frame generation
+/// or Frame Warp came to nothing. There the floor is two fifths of the budget.
+/// `LARP_SMALL_CARD_RESERVE=0` keeps the 8 GB floor.
+fn startup_floor(floor: u64, avail: u64, physical: u64, on: bool) -> u64 {
+    if on && physical < (7 << 30) { floor.min(avail / 5 * 2) } else { floor }
+}
 const EIGHT_GB_HIGHRES_AUTO_FLOOR: u64 = 2432 << 20;
 const EIGHT_GB_ULTRAWIDE_AUTO_CEIL: u64 = 2816 << 20;
 const EIGHT_GB_UHD_AUTO_CEIL: u64 = 2560 << 20;
@@ -1104,6 +1112,12 @@ fn lower_categories() {
         (0, AUTO_FLOOR, EIGHT_GB_FG_HIGHRES_AUTO_CEIL),
         |p| (p.reserve, p.floor, p.ceil),
     );
+    let floor = startup_floor(
+        floor,
+        process.min(effective_physical),
+        effective_physical,
+        crate::enabled_by_default("LARP_SMALL_CARD_RESERVE"),
+    );
     let asked = auto_category_target_for_bounds(
         requested,
         process,
@@ -1124,11 +1138,11 @@ fn lower_categories() {
             frame_warp = p.warp,
             rr = p.rr,
             reserve_mb = p.reserve >> 20,
-            floor_mb = p.floor >> 20,
+            floor_mb = floor >> 20,
             ceil_mb = p.ceil >> 20,
             effective_mb = effective_physical >> 20,
             target_mb = asked >> 20,
-            "streamed memory: 8 GB feature/resolution startup reserve applied"
+            "streamed memory: small card feature/resolution startup reserve applied"
         );
     }
     if asked == 0 {
@@ -3755,6 +3769,31 @@ mod tests {
         assert!(!is_highres_output(Some([1920, 1200])));
         assert!(!is_highres_output(Some([2560, 1080])));
         assert!(!is_highres_output(None));
+    }
+
+    #[test]
+    fn a_six_gb_card_sets_room_aside_and_an_eight_gb_card_is_unchanged() {
+        let mb = 1u64 << 20;
+        let target = |budget: u64, physical: u64, reserve: u64, floor: u64, ceil: u64, on: bool| {
+            let floor = startup_floor(floor, budget.min(physical), physical, on);
+            auto_category_target_for_bounds(0, budget, physical, false, reserve, floor, ceil)
+        };
+        let (budget, card) = (5226 * mb, 5996 * mb);
+        let plain = (budget / 2) & !0xFFFF;
+        for tier in [OutputTier::Standard, OutputTier::Qhd, OutputTier::Ultrawide, OutputTier::Uhd] {
+            let six = |reserve, on| target(budget, card, reserve, tier.floor(), tier.ceil(), on);
+            assert_eq!(six(0, true), plain, "nothing asked for, nothing set aside");
+            assert_eq!(six(512 * mb, true), ((budget - 512 * mb) / 2) & !0xFFFF);
+            assert_eq!(six(4096 * mb, true), (budget / 5 * 2) & !0xFFFF, "never under two fifths");
+            for reserve in [0, 512 * mb, 1024 * mb, 2048 * mb] {
+                for eight in [7168 * mb, 7957 * mb, 8176 * mb] {
+                    let at = |on| target(7167 * mb, eight, reserve, tier.floor(), tier.ceil(), on);
+                    assert_eq!(at(true), at(false), "{eight} {reserve}");
+                }
+            }
+        }
+        // Before, and with the switch off, the room never came.
+        assert_eq!(target(budget, card, 512 * mb, AUTO_FLOOR, EIGHT_GB_FG_HIGHRES_AUTO_CEIL, false), plain);
     }
 
     #[test]
