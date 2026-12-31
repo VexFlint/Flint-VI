@@ -74,7 +74,9 @@ class BuildIdentity(unittest.TestCase):
                 paths = run.call_args.args[0]
                 for source in ("native", "third-party", ".cargo", "crates/larp-formats/src/bcpack",
                                "crates/larp-gpu/src/frame/framepace.rs", "crates/larp-game", "crates/larp-ultrawide",
-                               "crates/larp-hle/src/settings/menu", "crates/larp-hle/src/beer/title.rs",
+                               "crates/larp-hle/src/settings/menu", "crates/larp-hle/src/settings/pause.rs",
+                               "crates/larp-hle/src/settings/pause", "crates/larp-hle/src/scriptevents.rs",
+                               "crates/larp-hle/src/beer/title.rs",
                                "crates/larp-hle/src/mapmark.rs",
                                "crates/larp-hle/src/modules/gameinput", "crates/larp-loader/src/detour.rs",
                                "crates/larp-hle/src/modules/speech.rs", "crates/larp-hle/src/modules/xgame_abi.rs",

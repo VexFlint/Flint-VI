@@ -118,7 +118,7 @@ pub(super) extern "C" fn argv() -> *mut *mut *mut c_char {
     arguments().argv as *mut *mut *mut c_char
 }
 
-pub(super) extern "system" fn language(out: *mut u16, room: i32) -> i32 {
+pub(crate) extern "system" fn language(out: *mut u16, room: i32) -> i32 {
     static WISH: OnceLock<Option<String>> = OnceLock::new();
     let wish = WISH.get_or_init(|| shared::parse_game_language(std::env::var("LARP_GAME_LANGUAGE").ok().as_deref()));
     if let Some(locale) = wish {

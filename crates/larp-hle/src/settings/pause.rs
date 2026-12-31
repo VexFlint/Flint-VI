@@ -1,5 +1,10 @@
-//! Adds a native pause menu entry which opens LARP settings.
+//! The pause menu rows of the Flint layer: its settings and Exit Game.
+//!
+//! Normal and Native build this same file. What differs between them (opening
+//! the panel, ending the game, the title's language) is in `super::pause_host`.
 
+// The path holds for both hosts: Native reads this file through a path of its own.
+#[path = "pause/resources.rs"]
 mod resources;
 
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -85,7 +90,7 @@ pub unsafe fn install(image: &LoadedImage) -> Result<(), &'static str> {
     }
     ACTIVE.store(true, Ordering::Release);
     // The pause menu's own open event, through the shared dispatcher.
-    crate::scriptevents::register(takes_event);
+    super::pause_host::register(takes_event);
     Ok(())
 }
 
@@ -306,8 +311,7 @@ fn exit_text(locale: &str) -> &'static str {
 /// (`LARP_GAME_LANGUAGE`, else the host's user locale).
 fn title_locale() -> String {
     let mut buffer = [0u16; 85];
-    let written =
-        crate::modules::kernel::GetUserDefaultLocaleName(buffer.as_mut_ptr(), buffer.len() as i32);
+    let written = super::pause_host::locale_name(buffer.as_mut_ptr(), buffer.len() as i32);
     match usize::try_from(written) {
         Ok(len) if len > 1 => String::from_utf16_lossy(&buffer[..len - 1]),
         _ => String::new(),
@@ -341,13 +345,13 @@ fn takes_event(event: u32) -> bool {
         return false;
     }
     if event == OPEN_LARP_SETTINGS {
-        tracing::info!("pause menu: opening LARP settings");
-        super::menu::request_open();
+        tracing::info!("pause menu: opening Flint settings");
+        super::pause_host::open_settings();
         return true;
     }
     if event == EXIT_LARP_GAME {
         tracing::info!("pause menu: exiting game");
-        crate::modules::lifecycle::end_title("pause menu: exit game", Box::new(|| {}));
+        super::pause_host::exit_game("pause menu: exit game");
         return true;
     }
     false

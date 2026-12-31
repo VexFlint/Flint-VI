@@ -32,6 +32,17 @@ pub(crate) use menu::cycle_overlay;
 mod panels;
 pub mod pause;
 
+/// What the pause menu rows ask of this host.
+mod pause_host {
+    pub(super) use super::menu::request_open as open_settings;
+    pub(super) use crate::modules::kernel::GetUserDefaultLocaleName as locale_name;
+    pub(super) use crate::scriptevents::register;
+
+    pub(super) fn exit_game(why: &'static str) {
+        crate::modules::lifecycle::end_title(why, Box::new(|| {}));
+    }
+}
+
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
 use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU32, Ordering};

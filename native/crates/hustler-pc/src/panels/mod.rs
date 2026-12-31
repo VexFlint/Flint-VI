@@ -60,6 +60,7 @@ pub(crate) mod pointer;
 mod load;
 mod menu;
 mod paint;
+pub(crate) mod pause;
 mod progress;
 pub(crate) mod waiting;
 
@@ -124,6 +125,13 @@ fn tell(event: Event) {
 pub(crate) fn toggle() {
     if THREAD.get().is_some() {
         OPEN.fetch_xor(true, Relaxed);
+        tell(Event::Changed);
+    }
+}
+
+/// Opens the menu; one that is open stays so.
+pub(crate) fn show() {
+    if THREAD.get().is_some() && !OPEN.swap(true, Relaxed) {
         tell(Event::Changed);
     }
 }
