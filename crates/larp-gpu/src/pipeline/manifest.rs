@@ -461,6 +461,12 @@ const RUNTIME_ONLY: &[&str] = &[
     "LARP_LATEWARP_PATH",
     // Run-time only; no shader or blob changes.
     "LARP_KIND_LOOKUP_GUARD",
+    "LARP_EVENT_POOL_GUARD",
+    "LARP_VEHICLE_LOD_GUARD",
+    "LARP_INTERIOR_BOUNDS_GUARD",
+    "LARP_ENTITY_PART_GUARD",
+    "LARP_CHILD_GUARD",
+    "LARP_FIRST_SPEED",
     // Exit policy has no effect on pipeline descriptions.
     "LARP_CLEAN_EXIT",
     "LARP_CLEAN_EXIT_TIMEOUT_MS",
