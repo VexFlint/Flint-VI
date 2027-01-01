@@ -62,6 +62,9 @@ function Get-Text([string]$Path) { [Text.Encoding]::GetEncoding(28591).GetString
 
 $version = (Get-Content -Raw -LiteralPath "$repo\launcher\package.json" | ConvertFrom-Json).version
 if ($version -cnotmatch '^\d+\.\d+\.\d+-beta\.\d+$') { throw "'$version' is not a beta." }
+foreach ($manifest in 'apps\larp\Cargo.toml', 'launcher\src-tauri\Cargo.toml') {
+    if ((Get-Content -Raw -LiteralPath "$repo\$manifest") -cnotmatch "(?m)^version = `"$([regex]::Escape($version))`"") { throw "$manifest is not at $version." }
+}
 $name = "Flint-VI-v$version-windows"
 $stage = Join-Path $Out $name
 
