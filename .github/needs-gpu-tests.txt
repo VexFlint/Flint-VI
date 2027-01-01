@@ -5,6 +5,9 @@
 # the copy happened. They were not checked on Windows with a card.
 resource::idle::tests::default_off_skips_stamps
 resource::idle::tests::only_noted_idle_copies_lower_and_next_use_raises_once
+resource::idle::tests::default_on_lowers_across_calm_and_pressure_windows_and_raises_on_next_draw # came with Vodka 1.1.4, not run on a card yet
+resource::idle::tests::opt_out_skips_stamps # came with Vodka 1.1.4, not run on a card yet
+resource::idle::tests::tight_budget_sweep_uses_pressure_window # came with Vodka 1.1.4, not run on a card yet
 resource::placed_unmap_tests::last_anchor_detaches_views_and_tick_reaps_after_copy_release
 rr::tests::gather_clears_stale_gap_even_when_rr_is_off
 texevents::arena_tests::failed_arena_creation_rechecks_space_and_permission_once
@@ -18,6 +21,7 @@ rrraw::energy::tests::rrraw_energy_blends_toward_unit_factor
 rrraw::guides::glass::tests::rrraw_glass_attenuates_room_albedo_at_two_roughnesses
 rrraw::guides::glass::tests::rrraw_glass_preserves_room_albedo_without_a_pane
 rrraw::guides::glass::tests::rrraw_glass_roughness_reads_five_bits_above_the_low_x_normal
+rrraw::guides::glass::tests::rrraw_glass_without_reflector_matches_all_four_guides # came with Vodka 1.1.4, not run on a card yet
 rrraw::guides::specular_motion::tests::rrraw_camera_motion_reprojects_reflector_and_keeps_rough_primary_motion
 rrraw::guides::surfaces::tests::a_clear_that_was_never_sent_leaves_no_older_frame_behind_a_skipped_copy # fails on the RX 9070 XT
 rrraw::guides::surfaces::tests::a_list_the_title_called_for_first_is_ahead_whichever_is_translated_first
