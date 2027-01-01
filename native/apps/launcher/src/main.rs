@@ -603,10 +603,12 @@ impl std::fmt::Display for GameExit {
 
 impl std::error::Error for GameExit {}
 
+/// The code the game ended with where it says why: a lost card, or a crash
+/// (an NTSTATUS error). The desktop launcher picks its advice by it.
 #[cfg(windows)]
-fn gpu_exit(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
+fn told_exit(error: &(dyn std::error::Error + 'static)) -> Option<i32> {
     let code = error.downcast_ref::<GameExit>()?.0.code()?;
-    matches!(code as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007).then_some(code)
+    matches!(code as u32, 0x887A_0005 | 0x887A_0006 | 0x887A_0007 | 0xC000_0000..).then_some(code)
 }
 
 // A matching runtime asks this helper to start the next game after the old
@@ -1767,7 +1769,7 @@ fn main() -> ExitCode {
                 "{e}\nNative launch stopped. For the other renderer, select Normal under Settings > Graphics > Renderer in the desktop launcher."
             );
             #[cfg(windows)]
-            if let Some(code) = gpu_exit(e.as_ref()) {
+            if let Some(code) = told_exit(e.as_ref()) {
                 std::process::exit(code);
             }
             ExitCode::FAILURE

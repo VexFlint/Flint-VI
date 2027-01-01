@@ -413,6 +413,7 @@ fn only_an_unsupported_failed_preparation_can_fall_back_and_never_balanced() {
         let mut diagnostics = Diagnostics::default();
         diagnostics.observe(kind, &Line { source: "stderr", text: String::from(line) }, line);
         let report = RunReport {
+            refused: None,
             exit: ExitStatus::from_raw(code),
             pid: 0,
             started: 0,

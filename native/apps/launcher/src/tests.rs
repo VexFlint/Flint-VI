@@ -1461,7 +1461,7 @@ fn native_replacements_report_their_own_exit_and_keep_one_log() {
         let contents = fs::read_to_string(folder.0.join(name)).unwrap();
         assert_eq!(contents.matches("test game ").count(), actions.len());
         assert_eq!(
-            result.as_ref().err().and_then(|e| gpu_exit(e.as_ref())),
+            result.as_ref().err().and_then(|e| told_exit(e.as_ref())),
             (actions.last() == Some(&"gpu")).then_some(0x887A_0005_u32 as i32)
         );
         if actions.last() == Some(&"fail") {
@@ -2315,5 +2315,18 @@ fn a_standalone_folder_requires_an_explicit_request_and_is_never_used_for_valida
             let active = !check && !env::var("LARP_NO_MODS").is_ok_and(|v| v.trim() == "1");
             assert_eq!(cmd.get_envs().any(|(k, v)| k == "LARP_MODS_DIR" && v == Some(dir.0.as_os_str())), active);
         }
+    }
+}
+
+#[test]
+#[cfg(windows)]
+fn a_crash_of_the_game_reaches_the_desktop_launcher() {
+    use std::os::windows::process::ExitStatusExt;
+    let told = |code| told_exit(&GameExit(std::process::ExitStatus::from_raw(code)));
+    for code in [0x887A_0005, 0xC000_0005, 0xC000_001D, 0xC000_0409_u32] {
+        assert_eq!(told(code), Some(code as i32), "{code:#x}");
+    }
+    for code in [1, 23, 0x8000_0003] {
+        assert_eq!(told(code), None, "{code:#x}");
     }
 }

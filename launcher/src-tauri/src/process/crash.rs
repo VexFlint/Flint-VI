@@ -624,6 +624,7 @@ mod tests {
         );
         fs::write(data.join("crashes.log"), records).unwrap();
         let report = RunReport {
+            refused: None,
             exit: ExitStatus::from_raw(FAST_FAIL),
             pid: 42,
             started: 17,

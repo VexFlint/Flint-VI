@@ -650,7 +650,7 @@ pub(crate) fn whea_errors(hours: u64) -> Option<usize> {
 /// file name and the offset in it. A fast-fail (0xC0000409 from a driver or a
 /// library that stopped itself) skips every handler in the process, so the game
 /// cannot report it.
-pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
+pub(crate) fn recorded_crash(exes: &[&str]) -> Option<(String, u64)> {
     let query = "/q:*[System[Provider[@Name='Application Error'] and (EventID=1000) and TimeCreated[timediff(@SystemTime) <= 120000]]]";
     // The entry can follow the end of the process by a moment.
     for attempt in 0..3 {
@@ -659,7 +659,7 @@ pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
         }
         let mut cmd = command(system_directory()?.join("wevtutil.exe"));
         cmd.args(["qe", "Application", query, "/f:xml", "/rd:true", "/c:8"]);
-        let found = recorded_crash_in(&String::from_utf8_lossy(&output_within(cmd, WHEA_WAIT)?), exe);
+        let found = recorded_crash_in(&String::from_utf8_lossy(&output_within(cmd, WHEA_WAIT)?), exes);
         if found.is_some() {
             return found;
         }
@@ -667,9 +667,9 @@ pub(crate) fn recorded_crash(exe: &str) -> Option<(String, u64)> {
     None
 }
 
-/// The newest entry of `exe` in `wevtutil qe /f:xml` output, newest first.
+/// The newest entry of one of `exes` in `wevtutil qe /f:xml` output, newest first.
 /// Only the module's name is taken, never its path.
-fn recorded_crash_in(xml: &str, exe: &str) -> Option<(String, u64)> {
+fn recorded_crash_in(xml: &str, exes: &[&str]) -> Option<(String, u64)> {
     let field = |event: &str, name: &str| {
         let at = [format!("<Data Name='{name}'>"), format!("<Data Name=\"{name}\">")]
             .iter()
@@ -679,7 +679,7 @@ fn recorded_crash_in(xml: &str, exe: &str) -> Option<(String, u64)> {
     };
     xml.split("<Event ").skip(1).find_map(|event| {
         let app = field(event, "AppName")?;
-        if !app.eq_ignore_ascii_case(exe) {
+        if !exes.iter().any(|exe| app.eq_ignore_ascii_case(exe)) {
             return None;
         }
         let module = field(event, "ModuleName")?.to_ascii_lowercase();
@@ -1113,10 +1113,12 @@ mod tests {
             event("Flint-VI.exe", "sl.dlss_g.dll", "000000000004a2f0"),
             event("flint-vi.exe", "older.dll", "0000000000000002"),
         ].concat();
-        assert_eq!(recorded_crash_in(&xml, "flint-vi.exe"), Some(("sl.dlss_g.dll".into(), 0x4a2f0)));
-        assert_eq!(recorded_crash_in(&event("flint-vi.exe", "a.dll", "x"), "flint-vi.exe"), None);
-        assert_eq!(recorded_crash_in(&event("flint-vi.exe", "C:\\Users\\a.dll", "1"), "flint-vi.exe"), None);
-        assert_eq!(recorded_crash_in("", "flint-vi.exe"), None);
+        assert_eq!(recorded_crash_in(&xml, &["flint-vi.exe"]), Some(("sl.dlss_g.dll".into(), 0x4a2f0)));
+        assert_eq!(recorded_crash_in(&event("flint-vi.exe", "a.dll", "x"), &["flint-vi.exe"]), None);
+        assert_eq!(recorded_crash_in(&event("flint-vi.exe", "C:\\Users\\a.dll", "1"), &["flint-vi.exe"]), None);
+        assert_eq!(recorded_crash_in("", &["flint-vi.exe"]), None);
+        let native = [event("larp.exe", "amdxc64.dll", "10"), xml].concat();
+        assert_eq!(recorded_crash_in(&native, &["flint-vi.exe", "larp.exe"]), Some(("amdxc64.dll".into(), 0x10)));
     }
 
     #[test]
