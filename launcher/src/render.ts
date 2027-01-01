@@ -177,7 +177,7 @@ function selectedRuntimes() {
     customUnlocker: !!state.config.launch.mfgUnlocker,
     frameWarp: settingValue('frame_warp'), 
     // Native, the engine on Windows, has none yet.
-    rayRegeneration: state.boot?.platform?.profile === true ? 'off' : settingValue('ray_regeneration'),
+    rayRegeneration: settingValue('ray_regeneration'),
   }, state.boot?.platform?.agility)
 }
 

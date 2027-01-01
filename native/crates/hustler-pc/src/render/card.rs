@@ -38,6 +38,8 @@ pub(super) struct Card {
     pub(super) device: ID3D12Device,
     pub(super) graphics: ID3D12CommandQueue,
     amd: bool,
+    /// Radeon RX 9000 and AI PRO R9700: what Ray Regeneration runs on.
+    pub(super) rdna4: bool,
     pub(super) nvidia: bool,
     pub(super) memory: u64,
     /// (Kept, so that the samplers keep their places.)
@@ -267,6 +269,10 @@ pub(super) fn has_amd() -> bool {
     get().map_or_else(preferred_amd_adapter, |card| card.amd)
 }
 
+pub(super) fn rdna4(vendor: u32, device: u32) -> bool {
+    vendor == AMD && matches!(device, 0x7550 | 0x7551 | 0x7590)
+}
+
 pub(super) fn is_amd() -> bool {
     get().is_some_and(|card| card.amd)
 }
@@ -443,7 +449,7 @@ pub(super) fn make() -> Result<(), String> {
         if !super::only_collects() && super::only_compiles().is_none() && std::env::var_os("VODKA_NATIVE_VALIDATE").is_none() {
             observed::adapter(name, said.VendorId, driver);
         }
-        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
+        let _ = CARD.set(Card { device, graphics, amd: said.VendorId == AMD, rdna4: rdna4(said.VendorId, said.DeviceId), nvidia: said.VendorId == driver_profile::NVIDIA, memory: said.DedicatedVideoMemory as u64, _samplers: samplers });
         return Ok(());
     }
     Err(if refused.is_empty() { "this PC has no graphics card".into() } else { refused.join("; ") })

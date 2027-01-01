@@ -48,6 +48,8 @@ const SHADERS: &[(&str, &str, &str)] = &[
         "-T cs_6_0 -E main",
     ),
     ("rr_guides.hlsl", "rr_guides.dxil", "-T cs_6_0 -E main -Gis"),
+    ("rr_amd_prepare.hlsl", "rr_amd_prepare.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
+    ("rr_amd_compose.hlsl", "rr_amd_compose.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_energy.hlsl", "rr_raw_energy.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_distance.hlsl", "rr_raw_distance.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),
     ("rr_raw_layers.hlsl", "rr_raw_layers.dxil", "-T cs_6_0 -E main -HV 2018 -Gis"),

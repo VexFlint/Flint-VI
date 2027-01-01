@@ -781,6 +781,7 @@ fn tell(o: &Opt) {
         Target::NeuralTuning(_) => nr::configure(o.def.key, value),
         Target::Upscaler => dlss::choose(value),
         Target::RayReconstruction => dlss::choose_rr(value),
+        Target::RayRegeneration => crate::render::rr::amd::choose(value),
         Target::RayReconstructionPreset => dlss::choose_rr_preset(value),
         Target::Sharpening => sharpen::ask(value.unwrap_or(0.2)),
         Target::Sharpener => sharpen::ask_mode(value.unwrap_or(0.0) as u32),
@@ -861,7 +862,7 @@ pub(crate) fn vram_revision() -> u64 {
 }
 
 fn affects_vram(key: &str) -> bool {
-    matches!(key, "vram_limit" | "upscaler" | "upscaler_mode" | "scaling_mode" | "ray_reconstruction"
+    matches!(key, "vram_limit" | "upscaler" | "upscaler_mode" | "scaling_mode" | "ray_reconstruction" | "ray_regeneration"
         | "frame_generation" | "frame_generator" | "texture_detail" | "frame_warp" | "neural_rendering"
         | "neural_rendering_scale" | "neural_rendering_passes" | "bvh_quality" | "vehicle_max_texture_quality")
 }
@@ -1117,7 +1118,8 @@ fn shown_for(opts: &[Opt]) -> Vec<Shown> {
         // Keep Off and reset accessible. The catalog handles conditional rows.
         let preference = matches!(o.def.target, Target::FrameGenerator | Target::FrameGeneration
             | Target::Reflex | Target::AntiLag
-            | Target::Upscaler | Target::UpscalerScale | Target::Sharpener | Target::Sharpening | Target::RayReconstruction);
+            | Target::Upscaler | Target::UpscalerScale | Target::Sharpener | Target::Sharpening | Target::RayReconstruction)
+            || (o.def.target == Target::RayRegeneration && o.value() == Some(1.0));
         if o.def.at_launch() || o.def.ini_only() || (!preference && idle(o.def)) {
             return None;
         }
@@ -1191,6 +1193,7 @@ fn idle(of: &Setting) -> bool {
         FrameGeneration | FrameGenerator => return !framegen::available(),
         Upscaler | UpscalerScale | Sharpener | Sharpening => return !dlss::any(),
         RayReconstruction | RayReconstructionPreset => return !dlss::rr_there(),
+        RayRegeneration => return crate::render::rr::amd::missing().is_some(),
         // The preferences apply before model discovery. F10 reports
         // whether the upscaler and model can actually run this frame.
         NeuralRendering | NeuralRenderingScale | NeuralTuning(_) => return false,
@@ -3390,11 +3393,13 @@ mod tests {
     #[test]
     fn options_only_other_versions_had_are_no_surprise() {
         use before::Says::*;
-        for key in ["fov_third_on_foot", "film_grain", "hud_scale", "ray_regeneration"] {
+        for key in ["fov_third_on_foot", "film_grain", "hud_scale"] {
             assert_eq!(before::says(key, "default"), Nothing, "{key}");
             assert_eq!(before::says(key, "on"), NotYet, "{key}");
         }
-        assert_eq!(before::says("ray_regeneration", "off"), Nothing);
+        assert_eq!(opt(&mut opts("ray_regeneration = on"), "ray_regeneration").value(), Some(1.0));
+        // (Without the card or its library it can still be turned off.)
+        assert!(shown_for(&opts("ray_regeneration = on")).iter().any(|s| s.def.key == "ray_regeneration"));
         assert_eq!(before::says("preload_threads", "4"), Nothing);
     }
 

@@ -59,6 +59,7 @@ fn driver_feedback(key: &str) -> String {
         "scaling_mode" => crate::render::dlss::taau_status().into(),
         "reflex" => crate::render::reflex::status(),
         "anti_lag" => crate::render::antilag::status(),
+        "ray_regeneration" => crate::render::rr::amd::status(),
         _ => crate::render::dlss::feedback::status(key),
     }
 }
@@ -357,7 +358,7 @@ impl Menu {
                     status = Some(Status { text: "Frame generation is not running.".into(), problem: true });
                 }
                 if matches!(item.key, "reflex" | "anti_lag" | "upscaler" | "upscaler_mode" | "scaling_mode" | "upscaler_sharpening"
-                    | "upscaler_sharpener" | "ray_reconstruction" | "raw_reflections" | "full_reflections" | "reflection_quality")
+                    | "upscaler_sharpener" | "ray_reconstruction" | "ray_regeneration" | "raw_reflections" | "full_reflections" | "reflection_quality")
                     && !matches!(item.is, Is::Unavailable(_)) && !confirm
                     && !matches!(self.said, Some((_, Notice::Failed(_)))) {
                     let message = driver_feedback(item.key);

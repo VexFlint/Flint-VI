@@ -42,6 +42,12 @@ const DLSS_RR: (&str, &str) = (
     "b49435ae346f227feafe7bbe937d88277ea0ee7323975ec06488f377fdb46cee",
 );
 
+/// Ray Regeneration for Radeon RX 9000: a download of its own in the launcher, from the same commit as the "amd" package.
+const FSR_RR: (&str, &str) = (
+    "fsr/amd_fidelityfx_denoiser_dx12.dll",
+    "4ca5182d5c8a855441e0c82673716e4776f9afcfadfdb4225d2fc6113b0f853c",
+);
+
 enum Source {
     Archive(&'static str, Option<&'static str>),
     Files(&'static str),
@@ -192,10 +198,10 @@ fn stage_optional(source: &Path, bin: &Path, relative: &str, digest: &str) -> Re
     put(&to, |new| std::fs::write(new, &bytes).map_err(at(new)))
 }
 
-/// Play can add just Ray Reconstruction to an already verified generation.
+/// Play can add just Ray Reconstruction or Ray Regeneration to an already verified generation.
 pub fn stage(source: &Path, bin: &Path, name: &str) -> Result<()> {
-    let files = if name == "dlss-rr" { &[][..] } else { installed_files(name)? };
-    stage_files(source, bin, name, files, DLSS_RR)
+    let files = if matches!(name, "dlss-rr" | "fsr-rr") { &[][..] } else { installed_files(name)? };
+    stage_files(source, bin, name, files, if matches!(name, "amd" | "fsr-rr") { FSR_RR } else { DLSS_RR })
 }
 
 fn stage_files(source: &Path, bin: &Path, name: &str, files: &[Wanted], rr: (&str, &str)) -> Result<()> {
@@ -210,10 +216,10 @@ fn stage_files(source: &Path, bin: &Path, name: &str, files: &[Wanted], rr: (&st
         }
         stage_file(&path, &bin.join(relative), digest)?;
     }
-    if matches!(name, "nvidia" | "dlss-rr") {
+    if matches!(name, "nvidia" | "dlss-rr" | "amd" | "fsr-rr") {
         let path = source.join(rr.0);
         if path.is_file() && stage_file(&path, &bin.join(rr.0), rr.1).is_err() {
-            eprintln!("Warning: could not verify or stage nvngx_dlssd.dll. Skipping Ray Reconstruction.");
+            eprintln!("Warning: could not verify or stage {}. Skipping it.", rr.0);
         }
     }
     if name == "nvidia" {
@@ -428,6 +434,33 @@ mod tests {
         assert_eq!(fs::read(bin.join(rr)).unwrap(), b"verified fixture");
         fs::write(sdk.join(sr), b"unverified").unwrap();
         assert!(stage_files(&sdk, &bin, "nvidia", &files, DLSS_RR).is_err());
+        fs::remove_dir_all(root).unwrap();
+    }
+
+    #[test]
+    fn amd_stages_ray_regeneration_only_when_it_is_there_and_verified() {
+        use std::fs;
+        let root = std::env::temp_dir().join(format!("shadermaker-fsr-rr-{}-{}", std::process::id(),
+            std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).unwrap().as_nanos()));
+        let (sdk, bin) = (root.join("sdk"), root.join("generation"));
+        fs::create_dir_all(sdk.join("fsr")).unwrap();
+        let pin = sha256(b"verified fixture");
+        for name in ["amd", "fsr-rr"] {
+            let stage_it = || stage_files(&sdk, &bin, name, &[], (FSR_RR.0, &pin)).unwrap();
+            stage_it();
+            assert!(!bin.join(FSR_RR.0).exists());
+            fs::write(sdk.join(FSR_RR.0), b"unverified").unwrap();
+            stage_it();
+            assert!(!bin.join(FSR_RR.0).exists());
+            // The real pin does not take the fixture either.
+            fs::write(sdk.join(FSR_RR.0), b"verified fixture").unwrap();
+            stage(&sdk, &bin, "fsr-rr").unwrap();
+            assert!(!bin.join(FSR_RR.0).exists());
+            stage_it();
+            assert_eq!(fs::read(bin.join(FSR_RR.0)).unwrap(), b"verified fixture");
+            fs::remove_file(bin.join(FSR_RR.0)).unwrap();
+            fs::remove_file(sdk.join(FSR_RR.0)).unwrap();
+        }
         fs::remove_dir_all(root).unwrap();
     }
 

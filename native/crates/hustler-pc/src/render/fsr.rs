@@ -198,7 +198,7 @@ pub(super) struct ProviderVersion {
     pub name: *const u8,
 }
 
-type Handle = *mut c_void;
+pub(super) type Handle = *mut c_void;
 pub(super) type Create = unsafe extern "C" fn(*mut Handle, *mut Header, *const c_void) -> u32;
 pub(super) type Destroy = unsafe extern "C" fn(*mut Handle, *const c_void) -> u32;
 pub(super) type Query = unsafe extern "C" fn(*mut Handle, *mut Header) -> u32;
@@ -286,14 +286,55 @@ pub(super) fn title_version(desc: *const u8) -> Option<u32> {
     None
 }
 
-struct Api {
-    create: Create,
-    destroy: Destroy,
+pub(super) struct Api {
+    pub(super) create: Create,
+    pub(super) destroy: Destroy,
     query: Query,
-    dispatch: Dispatch,
+    pub(super) dispatch: Dispatch,
 }
 
 static API: OnceLock<Api> = OnceLock::new();
+/// Ray Regeneration. The player installs it apart from the rest, so it may be missing.
+const DENOISER: &str = "amd_fidelityfx_denoiser_dx12.dll";
+
+/// Its file is in the folder the rest was found in.
+pub(super) fn denoiser_there() -> bool {
+    static THERE: OnceLock<bool> = OnceLock::new();
+    *THERE.get_or_init(|| folder("fsr", &[FILES[0], FILES[1], DENOISER]).is_some())
+}
+
+pub(super) fn api() -> Option<&'static Api> {
+    API.get()
+}
+
+impl Api {
+    /// The names of the providers the device has for descriptions of this kind.
+    pub(super) fn versions(&self, device: &ID3D12Device, kind: u64) -> Vec<String> {
+        let mut count = 0u64;
+        let mut q = GetVersions {
+            header: Header::new(QUERY_GET_VERSIONS),
+            create_desc_type: kind,
+            device: device.as_raw(),
+            count: &mut count,
+            ids: std::ptr::null_mut(),
+            names: std::ptr::null_mut(),
+        };
+        // SAFETY: a global query with the live device and a writable count.
+        if unsafe { (self.query)(std::ptr::null_mut(), &mut q.header) } != 0 || count == 0 {
+            return Vec::new();
+        }
+        let mut ids = vec![0u64; count as usize];
+        let mut names = vec![std::ptr::null::<u8>(); count as usize];
+        (q.ids, q.names) = (ids.as_mut_ptr(), names.as_mut_ptr());
+        // SAFETY: as above, with room for as many as were said.
+        if unsafe { (self.query)(std::ptr::null_mut(), &mut q.header) } != 0 {
+            return Vec::new();
+        }
+        names.truncate(count as usize);
+        // SAFETY: terminated names the SDK keeps.
+        names.into_iter().filter(|n| !n.is_null()).map(|n| unsafe { std::ffi::CStr::from_ptr(n.cast()) }.to_string_lossy().into_owned()).collect()
+    }
+}
 
 pub(super) fn there() -> bool {
     API.get().is_some()
@@ -309,6 +350,12 @@ pub(super) fn prepare(device: &ID3D12Device) -> Result<(), String> {
     }
     let Some(dir) = folder("fsr", &FILES) else { return Ok(()) };
     load(&dir, FILES[1])?;
+    // The loader only offers what is there when it first looks.
+    if dir.join(DENOISER).is_file()
+        && let Err(why) = load(&dir, DENOISER)
+    {
+        tracing::warn!("FSR Ray Regeneration: {why}");
+    }
     let module = load(&dir, FILES[0])?;
     // SAFETY: ffx_api.h, Win64. Both modules stay loaded.
     let api = unsafe {

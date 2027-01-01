@@ -141,7 +141,6 @@ pub(super) const LATER: &[&str] = &[
     "film_grain",
     "lens_flares",
     "weather_fix",
-    "ray_regeneration",
 ];
 
 /// Nothing is missing without them.
@@ -174,7 +173,7 @@ pub(super) fn says(key: &str, value: &str) -> Says {
         Says::Nothing
     } else if !LATER.contains(&key) {
         Says::Unknown
-    } else if value.eq_ignore_ascii_case("default") || (key == "ray_regeneration" && value.eq_ignore_ascii_case("off")) {
+    } else if value.eq_ignore_ascii_case("default") {
         Says::Nothing
     } else {
         Says::NotYet

@@ -90,7 +90,7 @@ pub(crate) mod framegen;
 mod fsrfg;
 mod xefg;
 mod int8;
-mod rr;
+pub(crate) mod rr;
 pub(crate) mod sharpen;
 pub(crate) mod framewarp;
 pub(crate) mod reflex;

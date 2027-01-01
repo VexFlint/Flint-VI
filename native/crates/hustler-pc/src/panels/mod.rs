@@ -465,6 +465,7 @@ fn arrange_with(options: Vec<Item>, pads: Vec<Item>, follow: Option<Item>, plays
                                 "anti_lag" | "anti_lag_2" => "AMD Anti-Lag unavailable",
                                 _ if key.starts_with("neural_rendering") => "Neural rendering unavailable",
                                 _ if key.starts_with("ray_reconstruction") => "Ray Reconstruction unavailable",
+                                "ray_regeneration" => crate::render::rr::amd::missing().unwrap_or("Ray Regeneration unavailable"),
                                 _ => "Unavailable in Native",
                             };
                             let about = if key == "raw_reflections" {

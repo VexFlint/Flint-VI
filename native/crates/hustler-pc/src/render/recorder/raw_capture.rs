@@ -58,8 +58,8 @@ pub(super) fn observed(hash: u64) -> bool {
     )
 }
 
-struct Capture<'a> {
-    rec: &'a mut Recorder,
+pub(super) struct Capture<'a> {
+    pub(super) rec: &'a mut Recorder,
     roots: Roots,
     made: &'a Made,
     compute: bool,
@@ -110,7 +110,11 @@ impl Recorder {
 
 impl<'a> Capture<'a> {
     unsafe fn new(rec: &'a mut Recorder, pipe: Pipe, made: &'a Made) -> Option<Self> {
-        let size = raw::size()?;
+        // SAFETY: the caller's.
+        unsafe { Self::sized(rec, pipe, made, raw::size()?) }
+    }
+
+    pub(super) unsafe fn sized(rec: &'a mut Recorder, pipe: Pipe, made: &'a Made, size: [u32; 2]) -> Option<Self> {
         let frame = Frame::now(rec.r.ends.all());
         // SAFETY: this context and its root layout are live until the intercepted call returns.
         let roots = unsafe { pipe.roots(rec.ctx) }?;
@@ -146,17 +150,23 @@ impl<'a> Capture<'a> {
                     .any(|v| (v.slot, v.entry) == (slot, entry))
             }
         });
-        if !used {
-            return None;
-        }
+        if used { self.entry((slot, dwords)) } else { None }
+    }
+
+    /// What is bound there, whether or not this program reads it. Of a place no
+    /// program vouches for, the caller checks the size and the format.
+    pub(super) fn entry(&mut self, (slot, dwords): Slot) -> Option<Says> {
+        let record = self.record((slot, dwords))?;
+        // SAFETY: a non-null, live record provided by the engine's root layout.
+        unsafe { self.rec.r.views.read(record) }
+    }
+
+    pub(super) fn record(&mut self, (slot, dwords): Slot) -> Option<u64> {
+        let entry = dwords / 8;
         let table = self.roots.table_at(slot)?;
         // SAFETY: Capture borrows the just-bound tables for this whole call.
         let record = unsafe { self.rec.cell(usize::from(self.compute), table, entry) }.record;
-        if record == 0 {
-            return None;
-        }
-        // SAFETY: a non-null, live record provided by the engine's root layout.
-        unsafe { self.rec.r.views.read(record) }
+        (record != 0).then_some(record)
     }
 
     fn surface(
@@ -167,6 +177,11 @@ impl<'a> Capture<'a> {
         formats: &[u32],
     ) -> Option<Surface> {
         let bound = self.slot(slot, Some(write))?;
+        self.shown(bound, write).filter(|view| view.matches(size, formats))
+    }
+
+    /// The texture a record is of, as it shows it.
+    pub(super) fn shown(&mut self, bound: Says, write: bool) -> Option<Surface> {
         let textures = &self.rec.r.textures;
         let (object, shape, desc) = match bound {
             Says::Shader { resource, desc } if !write => {
@@ -186,23 +201,36 @@ impl<'a> Capture<'a> {
                 resource,
                 desc,
             } if unordered == write => {
-                let address = u64::from(desc[10]) | (u64::from(desc[11]) << 32);
+                if resource[0] == D3D12_RESOURCE_DIMENSION_BUFFER.0 as u32 {
+                    return None;
+                }
+                let address = self.rec.r.space.title_address(u64::from(desc[10]) | (u64::from(desc[11]) << 32));
                 let target = textures.target_at(address);
                 let copy = textures.copied_at(address);
                 if matches!((target, copy), (Some(a), Some(b)) if a != b) {
                     return None;
                 }
-                (
-                    target.or(copy)?,
-                    resource,
-                    Some(desc[..10].try_into().ok()?),
-                )
+                // What is there now says itself what it is, as for the title's own views. By the record's word, which can be an
+                // older one, [`Textures::fitting`] would take a live texture for another and let it go.
+                let object = target.or(copy)?;
+                let Some(What::Texture { desc: shape, .. }) = resources::what(object) else { return None };
+                (object, shape, Some(desc[..10].try_into().ok()?))
             }
             _ => return None,
         };
         let tex = textures.fitting(object, &shape)?;
-        let view = Surface::checked(object, tex, desc, write)?;
-        view.matches(size, formats).then_some(view)
+        Surface::checked(object, tex, desc, write)
+    }
+
+    /// The first words of the bytes bound there, constants or not.
+    pub(super) fn words<const N: usize>(&mut self, slot: Slot) -> Option<[u32; N]> {
+        let record = self.record(slot)?;
+        // SAFETY: a live record of the engine's.
+        let (address, len) = unsafe { self.rec.r.views.bytes_shown(record) }?;
+        let mut words = [0; N];
+        let bytes = size_of_val(&words) as u64;
+        // SAFETY: bytes bound to this dispatch, copied into room for as many.
+        (address != 0 && len >= bytes && unsafe { self.rec.r.space.read(address, words.as_mut_ptr().cast(), bytes) }).then_some(words)
     }
 
     fn buffer(&mut self, slot: Slot, len: u32) -> Option<u64> {

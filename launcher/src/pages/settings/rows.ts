@@ -98,7 +98,7 @@ function renderAppearanceSection(): string {
 function fields(keys: string[], filtering = false): string {
   // What the only engine on Windows does not read yet: `LATER` in its `settings/before.rs`, and the core's own preparation.
   const native = state.boot?.platform?.profile === true
-  const notInNative = ['ray_regeneration', 'prepareMode', 'lazyPipelines', 'shaderReplace']
+  const notInNative = ['prepareMode', 'lazyPipelines', 'shaderReplace']
   return `<div class="flat-rows">${keys.map(key => {
     if (native && (notInNative.includes(key) || key.startsWith('pad:'))) return ''
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''

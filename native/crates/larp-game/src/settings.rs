@@ -75,6 +75,8 @@ pub enum Target {
     Sharpener,
     /// DLSS Ray Reconstruction: 0 off, 1 on.
     RayReconstruction,
+    /// AMD's denoiser of ray-traced reflections.
+    RayRegeneration,
     RayReconstructionPreset,
     RawReflections,
     /// DLSS 5 neural rendering on the finished picture
@@ -201,7 +203,7 @@ impl Target {
             Target::Upscaler => Some("auto"),
             Target::UpscalerScale => None, // F10 and the renderer use the launch console and optional host override.
             Target::Sharpening => Some("0.2"),
-            Target::RayReconstruction | Target::RawReflections => Some("off"),
+            Target::RayReconstruction | Target::RayRegeneration | Target::RawReflections => Some("off"),
             Target::RayReconstructionPreset => Some("auto"),
             Target::NeuralRendering => Some("off"),
             Target::NeuralTuning(target) => target.layer_default(),
@@ -269,6 +271,7 @@ impl Target {
             | Target::Sharpening
             | Target::Sharpener
             | Target::RayReconstruction
+            | Target::RayRegeneration
             | Target::RayReconstructionPreset
             | Target::RawReflections
             | Target::NeuralRendering
@@ -905,6 +908,16 @@ pub const SETTINGS: &[Setting] = &[
         choices: &[c("rcas", 0.0), c("cas", 1.0), c("nis", 2.0)],
         when: When::Now,
         env: Some("LARP_SHARPENER"),
+    },
+    Setting {
+        key: "ray_regeneration",
+        page: Page::Picture,
+        label: "Ray Regeneration (AMD)",
+        about: "Use AMD's FSR denoiser on ray-traced reflections. Experimental. Needs a Radeon RX 9000 and amd_fidelityfx_denoiser_dx12.dll.",
+        target: Target::RayRegeneration,
+        choices: &[c("off", 0.0), c("on", 1.0)],
+        when: When::Now,
+        env: Some("LARP_FSR_RR"),
     },
     Setting {
         key: "ray_reconstruction",

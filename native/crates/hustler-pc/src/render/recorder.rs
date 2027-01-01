@@ -68,6 +68,7 @@ use super::textures::{Shape, Tex, Textures};
 use super::views::{BLOCK, Blocks, DrawBuffer, Mapped, NULL, SYSTEM, TITLE, Views, WORDS, short_word};
 use crate::d3d::err;
 
+mod amd_capture;
 mod raw_capture;
 use crate::title::get;
 
@@ -1461,8 +1462,9 @@ impl Recorder {
                 return;
             };
             let active = crate::settings::raw_running();
-            let hash = (active || crate::settings::raw_watching()).then(|| made.compute_hash()).flatten();
-            let filter = hash.and_then(raw::filter);
+            let regenerates = super::rr::amd::wanted();
+            let hash = (active || regenerates || crate::settings::raw_watching()).then(|| made.compute_hash()).flatten();
+            let filter = hash.filter(|_| active || crate::settings::raw_watching()).and_then(raw::filter);
             let mut raw_hash = hash.filter(|&h| active && raw_capture::observed(h));
             // As in Normal, a predicated compute trace cannot establish a
             // camera stamp. Only direct traces and verified draws can do so.
@@ -1494,6 +1496,14 @@ impl Recorder {
             if !self.arguments(pipe, made, 0) {
                 r.counts.left_out.fetch_add(1, Relaxed);
                 self.write_down(pipe, "LEFT OUT (arguments)", None, None, None);
+                return;
+            }
+            if regenerates
+                && let Some(hash) = super::rr::amd::filter(hash)
+                && self.regenerate(pipe, made, hash)
+                && !self.arguments(pipe, made, 0)
+            {
+                r.counts.left_out.fetch_add(1, Relaxed);
                 return;
             }
             let list = commands(&self.open);
@@ -1852,7 +1862,7 @@ impl Recorder {
             unsafe {
                 commands(&self.open).OMSetRenderTargets(colours, (colours != 0).then_some(handles.as_ptr()), false, depth.as_ref().map(std::ptr::from_ref));
             }
-            if depth.is_some() && count == colours && super::dlss::rr_requested() {
+            if depth.is_some() && count == colours && (super::dlss::rr_requested() || super::rr::amd::wanted()) {
                 r.rr.capture(r.ends.all(), &targets[..colours as usize], &self.bound);
             }
             self.targets_of = Some((views, colours));
@@ -2638,4 +2648,4 @@ fn rectangles(how: Rectangles, work: Work) -> Option<Work> {
 
 #[cfg(test)]
 #[path = "recorder_tests.rs"]
-mod tests;
+pub(super) mod tests;

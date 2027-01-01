@@ -119,7 +119,7 @@ Get the log from the launcher (**System → Logs → Open Logs Folder**). The Li
 ## What Flint-VI adds to VODKA
 
 - **Flint-Launcher** for Windows and Linux: updates and rollback from inside it, recommended settings by VRAM and RAM, and no automatic downloads.
-- **Ray Regeneration (AMD), experimental:** AMD's denoiser for ray-traced reflections, on Radeon RX 9000 cards. Linux only for now. Off by default, in **Settings → Graphics → Experimental** and `F10`.
+- **Ray Regeneration (AMD), experimental:** AMD's denoiser for ray-traced reflections, on Radeon RX 9000 cards. Off by default, in **Settings → Graphics → Experimental** and `F10`.
 - **Linux scripts:** `--hd`, `--2k` and `--4k` (with `gamescope` when the screen is smaller), `--light` and `--4gb`, shader preparation, Proton selection by card, and Proton's `SDL3.dll` for controllers.
 - **Light mode (Linux scripts)** starts Series S at 1080p with `F10` defaults you can still change, and never overwrites the settings of your normal mode.
 - **"Exit Game" in the pause menu.**

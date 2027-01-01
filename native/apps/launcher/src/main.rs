@@ -1206,6 +1206,18 @@ impl Session {
         Some(cmd)
     }
 
+    /// Ray Regeneration may be downloaded after the generation was made.
+    fn ray_regeneration_stage(&self, dir: &Path) -> Option<Command> {
+        const DLL: &str = "fsr/amd_fidelityfx_denoiser_dx12.dll";
+        let sdk = self.sdk();
+        if !self.optional.contains(&"amd") || dir.join(DLL).is_file() || !sdk.join(DLL).is_file() {
+            return None;
+        }
+        let mut cmd = self.tool("flint-shadermaker.exe");
+        cmd.arg("stage").arg(sdk).arg(dir).arg("fsr-rr");
+        Some(cmd)
+    }
+
     fn fetch_packages(&self) -> Result<()> {
         for package in self.packages() {
             if self.optional.contains(&package) {
@@ -1688,6 +1700,11 @@ impl Session {
         if let Some(mut stage) = self.ray_reconstruction_stage(&dir) {
             if run(&mut stage).is_err() {
                 eprintln!("Warning: could not stage optional DLSS Ray Reconstruction.");
+            }
+        }
+        if let Some(mut stage) = self.ray_regeneration_stage(&dir) {
+            if run(&mut stage).is_err() {
+                eprintln!("Warning: could not stage optional FSR Ray Regeneration.");
             }
         }
         if let Some(benchmark) = &self.benchmark {

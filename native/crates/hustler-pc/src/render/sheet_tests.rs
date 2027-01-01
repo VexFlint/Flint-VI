@@ -10,7 +10,7 @@ pub(super) fn fill(d: &Desk, list: &ID3D12GraphicsCommandList7, tex: &Tex, value
     fill_texture(&d.gpu.device, list, tex, value);
 }
 
-pub(super) fn fill_texture(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4]) {
+pub(in crate::render) fn fill_texture(device: &ID3D12Device, list: &ID3D12GraphicsCommandList7, tex: &Tex, value: [f32; 4]) {
     let deep = tex.flags & DEPTH != 0;
     let there = if deep { D3D12_BARRIER_LAYOUT_DEPTH_STENCIL_WRITE } else { D3D12_BARRIER_LAYOUT_RENDER_TARGET };
     let turn = |before, after| {

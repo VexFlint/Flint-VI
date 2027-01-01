@@ -864,13 +864,13 @@ test('Windows hides what Native does not read yet, and Linux keeps it', () => {
   }
   runHandlers(s, 'fields')
   const later = rust('../../native/crates/hustler-pc/src/settings/before.rs').match(/LATER: &\[&str\] = &\[([^\]]+)\]/)[1]
-  assert.ok(later.includes('"ray_regeneration"') && later.includes('"controller_remap_cross"'))
-  const hidden = ['ray_regeneration', 'prepareMode', 'lazyPipelines', 'shaderReplace', 'pad:0']
+  assert.ok(!later.includes('"ray_regeneration"') && later.includes('"controller_remap_cross"'))
+  const hidden = ['prepareMode', 'lazyPipelines', 'shaderReplace', 'pad:0']
   for (const profile of [true, false]) {
     s.boot.platform = { profile }
-    const html = s.fields([...hidden, 'vsync'], true)
+    const html = s.fields([...hidden, 'ray_regeneration', 'vsync'], true)
     for (const key of hidden) assert.equal(html.includes(`[${key}]`), !profile, `${key} ${profile}`)
-    assert.ok(html.includes('[vsync]'))
+    assert.ok(html.includes('[vsync]') && html.includes('[ray_regeneration]'))
   }
 })
 

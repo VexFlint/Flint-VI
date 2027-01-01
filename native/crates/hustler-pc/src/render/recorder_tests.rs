@@ -1760,7 +1760,7 @@ mod device;
 mod hooks;
 
 #[path = "sheet_tests.rs"]
-mod sheet;
+pub(in crate::render) mod sheet;
 
 #[path = "structures_tests.rs"]
 mod structures;

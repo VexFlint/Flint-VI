@@ -86,7 +86,7 @@ impl Passes {
     }
 }
 
-fn run(
+pub(super) fn run(
     p: &Pipeline,
     views: &Views,
     list: &List,
@@ -208,7 +208,7 @@ pub(in crate::render) fn transition(
     }
 }
 
-fn texture(
+pub(super) fn texture(
     device: &ID3D12Device,
     [w, h]: Size,
     format: DXGI_FORMAT,

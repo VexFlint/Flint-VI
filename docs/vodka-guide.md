@@ -166,6 +166,7 @@ On Windows, Flint always plays with **Native**, which draws straight from the ga
 - **It needs** Windows 11 24H2 or newer and a card with mesh shaders and DXR 1.1. Every Radeon card is tried. RX 6000 cards may crash at the start. If something is missing, the launcher's log says what.
 - **Resizable BAR** is used if it is on in your BIOS. Without it native keeps that data in normal memory, which is new and not measured yet. You can turn it off under **Settings → Advanced → Resizable BAR**.
 - **Graphics options** depend on the card, display and installed runtimes. Use F10 to check which options are available.
+- **Ray Regeneration (AMD)** cleans up ray-traced reflections on Radeon RX 9000 cards. It is experimental, costs some frames per second and is off by default. Download it on the launcher's **System** page, then turn it on in F10. F10 also says whether it is active.
 - **The first start takes long.** Native prepares its own shaders and then opens the game once to find out which ones it needs. Go through the menu and start the story. The game closes by itself, prepares the rest and opens again. Let that window finish: with **Play now** the game can stand still for a long time.
 - **Your saves and settings stay the same.** The launcher copies the saves before the game starts, if they changed since the last copy. You find the copies under **Saves**.
 - Its shaders and logs are in the folder `native` inside the shader cache folder.

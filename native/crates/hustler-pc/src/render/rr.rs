@@ -13,6 +13,7 @@ use super::recorder::Renderer;
 use super::textures::{Tex, Textures};
 use crate::d3d::err;
 
+pub(crate) mod amd;
 pub(in crate::render) mod raw;
 
 const BUILT_IN: &str = "pass:29/28/28/28/34/28,albedo:0,specular:2f0sq,normals:1oct24,roughness:1gloss";
@@ -164,6 +165,7 @@ fn srv(tex: &Tex, format: u32) -> Option<[u32; 10]> {
 
 #[derive(Default)]
 pub(super) struct State {
+    pub amd: amd::State,
     pub raw: raw::State,
     captures: Mutex<Cache>,
     pipeline: OnceLock<Result<Pipeline, String>>,
@@ -188,6 +190,21 @@ impl State {
         let size = [first.width as u32, first.height];
         let targets = map.slots.map(|i| (targets[i].0, Arc::downgrade(&bound[i].tex)));
         self.captures.lock().unwrap_or_else(PoisonError::into_inner).record(Capture { frame, size, targets });
+    }
+
+    /// The specular mask and the normals with gloss of the picture being drawn, with views of them, in the encoding the title has of its own.
+    pub fn materials(&self, textures: &Textures, size: [u32; 2], frame: u64) -> Option<[(Arc<Tex>, [u32; 10]); 2]> {
+        let map = mapping().filter(|m| m.decode == [2, 1, 0, 1] && m.slots[2] == m.slots[3])?;
+        let cache = self.captures.lock().unwrap_or_else(PoisonError::into_inner);
+        let capture = cache.latest(size, frame)?;
+        let find = |i: usize| {
+            let (object, weak) = &capture.targets[i];
+            let tex = weak.upgrade()?;
+            let view = srv(&tex, map.formats[map.slots[i]])?;
+            // (Given back, and another at its address.)
+            Arc::ptr_eq(&textures.get(*object)?, &tex).then_some((tex, view))
+        };
+        Some([find(1)?, find(2)?])
     }
 
     pub fn sources(&self, textures: &Textures, Request { size, reset, .. }: Request, frame: u64, color: &Tex, output: &Tex) -> Option<Sources> {
@@ -268,10 +285,13 @@ impl State {
 
     pub fn frame(&self, r: &Renderer) {
         self.raw.advance(r.ends.all());
+        self.amd.frame(r.ends.all());
         let mut outputs = self.outputs.lock().unwrap_or_else(PoisonError::into_inner);
         if !super::dlss::rr_on() {
             outputs.retire();
-            self.captures.lock().unwrap_or_else(PoisonError::into_inner).entries.clear();
+            if !amd::wanted() {
+                self.captures.lock().unwrap_or_else(PoisonError::into_inner).entries.clear();
+            }
         }
         outputs.old.retain(|(when, _)| !r.lists.through(*when));
     }

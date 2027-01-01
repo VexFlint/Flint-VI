@@ -427,6 +427,11 @@ pub(crate) fn menu_backend(asked: u32) -> u32 {
     frame_backend(asked, READY.load(Acquire), crate::settings::raw_running())
 }
 
+/// The upscalers' libraries were looked for: who is not there by now does not come any more.
+pub(super) fn prepared() -> bool {
+    PREPARED.load(Acquire)
+}
+
 /// A DLL on disk alone cannot justify disabling the game's reflection filters.
 pub(crate) fn raw_ready() -> bool {
     PREPARED.load(Acquire)
