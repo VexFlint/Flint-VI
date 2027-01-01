@@ -1021,21 +1021,31 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
         }
     }
     // A core without the native renderer beside it, such as v0.6.0's in a folder of its own,
-    // cannot play on Windows. Both versions read the same saved configuration.
-    let native = |core: &Path| {
-        core.parent().is_some_and(|dir| dir.join(crate::process::native::FOLDER).join(crate::process::native::EXE).is_file())
+    // cannot play on Windows. Every release reads the same saved configuration, so the core of
+    // an earlier one in another folder would also play in place of the one that came with this
+    // launcher, and its renderer with it. A later core stays.
+    let native = |core: &Path| core.parent().is_some_and(crate::process::native::beside);
+    let made = |id: &str| {
+        let (_, time) = id.rsplit_once('-')?;
+        (time.len() == 14 && time.bytes().all(|b| b.is_ascii_digit())).then(|| time.to_owned())
+    };
+    let earlier = |core: &Path| {
+        let Some(own) = made(build) else { return false };
+        crate::updater::installed_build_id(core).and_then(|id| made(&id)).is_some_and(|time| time < own)
     };
     let gone = paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file();
-    if (gone || !native(&paths.larp_exe))
-        && let Some(dir) = beside
-    {
+    if let Some(dir) = beside {
         for candidate in [
             dir.join("bin").join("flint-vi.exe"),
             dir.join("flint-vi.exe"),
             dir.join("vodka.exe"),
             dir.join("bin").join("vodka.exe"),
         ] {
-            if (gone || native(&candidate)) && replacement(&candidate) {
+            if !gone && candidate == paths.larp_exe {
+                break;
+            }
+            let better = gone || (native(&candidate) && (!native(&paths.larp_exe) || earlier(&paths.larp_exe)));
+            if better && replacement(&candidate) {
                 paths.larp_exe = candidate;
                 return true;
             }
@@ -1485,9 +1495,16 @@ mod tests {
         give_native(&new);
         assert_eq!(migrated(&old).as_ref(), Some(&new));
         assert_eq!(migrated(&new), None);
-        // A core that can play stays the player's choice.
+        // The next beta in a folder of its own plays its own renderer, not the last one's.
         give_native(&old);
-        assert_eq!(migrated(&old), None);
+        assert_eq!(migrated(&old).as_ref(), Some(&new));
+        // A later core stays the player's choice, and so does one that does not say when it was made.
+        let later = core("next", "ba9876543210-20270201000000");
+        give_native(&later);
+        assert_eq!(migrated(&later), None);
+        let own = core("own", "ba9876543210-win-native");
+        give_native(&own);
+        assert_eq!(migrated(&own), None);
     }
 
     #[test]
