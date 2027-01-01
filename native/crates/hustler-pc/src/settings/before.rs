@@ -132,6 +132,16 @@ pub(super) const LATER: &[&str] = &[
     "dlss_nr_skin",
     "dlss_nr_model",
     "dlss_nr_automask",
+    "hud_placement",
+    "hud_scale",
+    "fov_third_on_foot",
+    "fov_third_vehicle",
+    "fov_first_on_foot",
+    "fov_first_vehicle",
+    "film_grain",
+    "lens_flares",
+    "weather_fix",
+    "ray_regeneration",
 ];
 
 /// Nothing is missing without them.
@@ -141,6 +151,11 @@ pub(super) const GONE: &[&str] = &[
     // (What its menu did at once to many options, each of which stands in the file by itself.)
     "quality_preset",
     "rt_preset",
+    // (How another renderer kept and loaded its own work.)
+    "nvapi_cvv",
+    "pipeline_cache_dir",
+    "keep_graphics_pipelines",
+    "preload_threads",
 ];
 
 /// What the player should know of a key that is no option here.
@@ -159,7 +174,7 @@ pub(super) fn says(key: &str, value: &str) -> Says {
         Says::Nothing
     } else if !LATER.contains(&key) {
         Says::Unknown
-    } else if value.eq_ignore_ascii_case("default") {
+    } else if value.eq_ignore_ascii_case("default") || (key == "ray_regeneration" && value.eq_ignore_ascii_case("off")) {
         Says::Nothing
     } else {
         Says::NotYet

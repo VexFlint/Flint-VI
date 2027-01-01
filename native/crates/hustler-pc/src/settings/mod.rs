@@ -273,6 +273,8 @@ fn percent(text: &str, low: f64, high: f64) -> Option<f64> {
     Some((fraction * 100.0).round() / 100.0)
 }
 
+#[path = "../../../../../crates/larp-hle/src/settings/legacy.rs"]
+mod legacy;
 #[path = "../../../../../crates/larp-gpu/src/vram/limit.rs"]
 mod limit;
 use limit::vram_mib;
@@ -387,7 +389,13 @@ fn environment(of: &Setting) -> Option<f64> {
 }
 
 fn native_key(key: &str) -> &str {
-    if key == "antilag2" { "anti_lag" } else if key == "rr_preset" { "ray_reconstruction_preset" } else { key }
+    if key == "rr_preset" { "ray_reconstruction_preset" } else { legacy::legacy_alias(key).unwrap_or(key) }
+}
+
+/// Whether `key` is an old name whose new one is in `file` too. The new one counts then, wherever it stands, as with Normal.
+/// (`antilag2` keeps its own rule: the last line counts, and saving renames it.)
+fn outdated(file: &file::File, key: &str) -> bool {
+    key != "antilag2" && legacy::legacy_alias(key).is_some_and(|new| file.entries().any(|e| e.key == new))
 }
 
 /// The options as `file` has them. Of a key that stands there twice the last value counts that is one.
@@ -403,6 +411,9 @@ fn options_for(path: &Path, file: &file::File, shared: bool) -> Vec<Opt> {
     }
     for e in file.entries() {
         let at = format!("{} line {}", path.display(), e.line);
+        if outdated(file, e.key) {
+            continue;
+        }
         let key = native_key(e.key);
         let Some(o) = opts.iter_mut().find(|o| o.def.key == key) else {
             if controller::known(e.key) {
@@ -3354,6 +3365,37 @@ mod tests {
         assert_eq!(not_yet(&file), ["f10_menu_style = dock_right"]);
         let said: Vec<_> = file.entries().filter(|e| !SETTINGS.iter().any(|s| s.key == e.key)).map(|e| before::says(e.key, e.value)).collect();
         assert_eq!(said, [Nothing, Nothing, Nothing, NotYet, Unknown]);
+    }
+
+    #[test]
+    fn old_names_of_options_count_until_the_new_one_is_there() {
+        for &(old, new) in legacy::LEGACY_KEY_ALIASES {
+            let def = setting(new);
+            let (first, last) = (&def.choices[0], def.choices.last().unwrap());
+            let mut all = opts(&format!("{old} = {}\n", last.text));
+            assert_eq!(opt(&mut all, new).value(), Some(last.value), "{old}");
+            if old == "antilag2" {
+                continue;
+            }
+            for text in [
+                format!("{old} = {}\n{new} = {}\n", last.text, first.text),
+                format!("{new} = {}\n{old} = {}\n", first.text, last.text),
+            ] {
+                assert_eq!(opt(&mut opts(&text), new).value(), Some(first.value), "{text}");
+            }
+            assert_eq!(opt(&mut opts(&format!("{new} = default\n{old} = {}\n", last.text)), new).value(), None, "{new}");
+        }
+    }
+
+    #[test]
+    fn options_only_other_versions_had_are_no_surprise() {
+        use before::Says::*;
+        for key in ["fov_third_on_foot", "film_grain", "hud_scale", "ray_regeneration"] {
+            assert_eq!(before::says(key, "default"), Nothing, "{key}");
+            assert_eq!(before::says(key, "on"), NotYet, "{key}");
+        }
+        assert_eq!(before::says("ray_regeneration", "off"), Nothing);
+        assert_eq!(before::says("preload_threads", "4"), Nothing);
     }
 
     #[test]
