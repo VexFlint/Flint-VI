@@ -104,6 +104,20 @@ fn the_panel_says_what_is_missing_and_what_runs() {
     assert!(!crate::render::card::rdna4(0x1002, 0x744c) && !crate::render::card::rdna4(0x10de, 0x7550));
 }
 
+#[test]
+fn what_failed_for_another_size_does_not_count() {
+    let mut run = Run::default();
+    let ends = |run: &Run| while run.making.as_ref().is_some_and(|(_, t)| !t.is_finished()) { std::thread::yield_now() };
+    assert!(run.context([8, 8], || Err("too large".into())).unwrap().is_none());
+    ends(&run);
+    assert!(run.context([4, 4], || Err("no".into())).unwrap().is_none(), "the other size begins");
+    ends(&run);
+    assert_eq!(run.context([4, 4], || unreachable!()).err().as_deref(), Some("no"));
+    assert!(run.context([4, 4], || panic!("on purpose")).unwrap().is_none());
+    ends(&run);
+    assert!(run.context([4, 4], || unreachable!()).err().unwrap().contains("broke off"));
+}
+
 /// `LARP_FSR_PATH`: the folder with AMD's four libraries.
 #[test]
 #[ignore = "needs a Radeon RX 9000 and AMD's libraries"]
@@ -193,7 +207,32 @@ fn amd_takes_the_noise_out_of_reflections() {
         (mean, all.iter().map(|v| (v - mean).powi(2)).sum::<f32>() / all.len() as f32)
     };
 
+    // It is made beside the game: until then no frame waits for it, and the picture stays as it was.
     let state = State::default();
+    let (began, mut longest, mut ready) = (Instant::now(), Duration::ZERO, false);
+    while !ready {
+        assert!(began.elapsed() < Duration::from_secs(60), "the denoiser does not get ready");
+        let camera = Camera::of(0, &lens.map(f32::to_bits), &view.map(f32::to_bits)).expect("a camera");
+        let of = Inputs {
+            camera, radiance: radiance.clone(), hits: hits.clone(), depth: depth.clone(), motion: motion.clone(), rays: rays.clone(),
+            normals: plain(&normals), specular: plain(&specular),
+        };
+        let first = Views::ring_slot(views.blocks.take(), 0);
+        let mut held = None;
+        gpu.run(|list| {
+            // SAFETY: as below.
+            unsafe { list.SetDescriptorHeaps(&views.heaps()) };
+            let asked = Instant::now();
+            match state.record(device, &views, list, first, &of) {
+                Ok(kept) => (held, ready) = (Some(kept), true),
+                Err(why) => assert!(why.contains("being prepared"), "{why}"),
+            }
+            longest = longest.max(asked.elapsed());
+        });
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    println!("ready after {:?}, the longest wait of a frame {longest:?}", began.elapsed());
+    assert!(longest < Duration::from_millis(50), "a frame waited {longest:?}");
     let (mut before, mut after) = ((0.0, 0.0), (0.0, 0.0));
     let mut kept = Vec::new();
     for frame in 1..=24u64 {

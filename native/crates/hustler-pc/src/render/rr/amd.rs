@@ -8,6 +8,7 @@ use std::collections::HashSet;
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering::Relaxed};
 use std::sync::{Arc, Mutex, MutexGuard, OnceLock, PoisonError};
+use std::thread::JoinHandle;
 use std::time::{Duration, Instant};
 
 use windows::Win32::Graphics::Direct3D12::*;
@@ -314,6 +315,8 @@ struct Context {
     /// Linear depth, motion with the change of depth, normals with roughness, specular albedo, noisy reflections: as [`PREPARE_WRITES`] has them.
     inputs: [ID3D12Resource; PREPARE_WRITES as usize],
     clean: ID3D12Resource,
+    prepare: Pipeline,
+    compose: Pipeline,
 }
 
 // SAFETY: the handle is used under the state's lock, and freed by the last owner; the textures are D3D12's own, free-threaded.
@@ -334,15 +337,18 @@ impl Drop for Context {
 
 impl Context {
     fn new(device: &ID3D12Device, size: [u32; 2]) -> Result<Self, String> {
+        let began = Instant::now();
         let api = fsr::api().ok_or("the FidelityFX runtime is not there")?;
         if api.versions(device, CREATE_DENOISER).is_empty() {
             return Err("this driver or runtime offers no denoiser".into());
         }
-        // (The textures first: one that fails leaves no context behind.)
+        // (AMD's last: another one that fails leaves no context behind.)
         let make = |format| super::raw::texture(device, size, format, true).map_err(str::to_owned);
         let wide = DXGI_FORMAT_R16G16B16A16_FLOAT;
         let inputs = [make(DXGI_FORMAT_R32_FLOAT)?, make(wide)?, make(wide)?, make(wide)?, make(wide)?];
         let clean = make(wide)?;
+        let prepare = Pipeline::from_code(device, include_bytes!(concat!(env!("OUT_DIR"), "/rr_amd_prepare.dxil")))?;
+        let compose = Pipeline::from_code(device, include_bytes!(concat!(env!("OUT_DIR"), "/rr_amd_compose.dxil")))?;
         let mut backend = BackendDx12 { header: Header::new(CREATE_BACKEND_DX12), device: device.as_raw() };
         let mut desc = CreateDenoiser {
             header: Header { kind: CREATE_DENOISER, next: &mut backend.header },
@@ -358,20 +364,22 @@ impl Context {
         if code != 0 || handle.is_null() {
             return Err(format!("the denoiser does not start ({code})"));
         }
-        tracing::info!(?size, "FSR Ray Regeneration: ready for reflections");
-        Ok(Self { handle, size, inputs, clean })
+        tracing::info!(?size, "FSR Ray Regeneration: ready for reflections after {:.1} s beside the game", began.elapsed().as_secs_f32());
+        Ok(Self { handle, size, inputs, clean, prepare, compose })
     }
 }
 
-struct Passes {
-    prepare: Pipeline,
-    compose: Pipeline,
+/// The last owner of a context ends it, and nobody knows how long AMD takes for that: not a thread that draws.
+fn let_go(of: impl Send + 'static) {
+    let _ = std::thread::Builder::new().name("ray regeneration".into()).spawn(move || drop(of));
 }
 
 #[derive(Default)]
 struct Run {
     passes: Vec<Pass>,
     context: Option<Arc<Context>>,
+    /// The next one, on a thread of its own: AMD's takes seconds, and the title draws on meanwhile.
+    making: Option<([u32; 2], JoinHandle<Result<Context, String>>)>,
     frames: u32,
     before: Option<Camera>,
 }
@@ -380,12 +388,35 @@ impl Run {
     fn forget(&mut self) {
         (self.frames, self.before) = (0, None);
     }
+
+    /// The context for reflections of this size. `Ok(None)`: it is being made, one at a time.
+    fn context(&mut self, size: [u32; 2], make: impl FnOnce() -> Result<Context, String> + Send + 'static) -> Result<Option<Arc<Context>>, String> {
+        if let Some((of, thread)) = self.making.take_if(|(_, thread)| thread.is_finished()) {
+            if of == size {
+                let made = thread.join().unwrap_or_else(|_| Err("the denoiser's start broke off".into()));
+                self.forget();
+                self.context = Some(Arc::new(made?));
+            } else {
+                // (Whatever became of it says nothing of this size.)
+                let_go(thread);
+            }
+        }
+        if let Some(context) = self.context.as_ref().filter(|c| c.size == size) {
+            return Ok(Some(context.clone()));
+        }
+        self.context.take().map(let_go);
+        self.forget();
+        if self.making.is_none() {
+            let thread = std::thread::Builder::new().name("ray regeneration".into());
+            self.making = Some((size, thread.spawn(make).map_err(|e| format!("no thread for the denoiser: {e}"))?));
+        }
+        Ok(None)
+    }
 }
 
 #[derive(Default)]
 pub(in crate::render) struct State {
     run: Mutex<Run>,
-    pipelines: OnceLock<Result<Passes, String>>,
     said: Mutex<(HashSet<String>, Option<Instant>, [u64; 2])>,
 }
 
@@ -457,23 +488,15 @@ impl State {
             run.forget();
             run.passes.clear();
             // (The lists under way hold it until they are through.)
-            drop(run.context.take());
+            run.context.take().map(let_go);
+            // (One still under way stays, so that there are never two.)
+            run.making.take_if(|(_, thread)| thread.is_finished()).map(let_go);
         }
     }
 
     /// Records it: our inputs out of the title's, AMD's denoiser, and the result into the title's reflections. The list has the renderer's heaps
     /// set, and [`DESCRIPTORS`] slots from `first` on; afterwards it has others. What is given back has to live as long as the list.
     pub fn record(&self, device: &ID3D12Device, views: &Views, list: &List, first: u32, of: &Inputs) -> Result<Box<dyn Send + Sync>, String> {
-        let passes = self.pipelines.get_or_init(|| {
-            Ok(Passes {
-                prepare: Pipeline::from_code(device, include_bytes!(concat!(env!("OUT_DIR"), "/rr_amd_prepare.dxil")))?,
-                compose: Pipeline::from_code(device, include_bytes!(concat!(env!("OUT_DIR"), "/rr_amd_compose.dxil")))?,
-            })
-        });
-        let passes = passes.as_ref().map_err(|why| {
-            give_up(why.clone());
-            why.clone()
-        })?;
         // (The runtimes are prepared beside the first frames.)
         if fsr::api().is_none() {
             if crate::render::dlss::prepared() {
@@ -488,12 +511,9 @@ impl State {
             return Err("the jitter is not understood".into());
         }
         let mut run = lock(&self.run);
-        if run.context.as_ref().is_none_or(|c| c.size != size) {
-            run.context = None;
-            run.forget();
-            run.context = Some(Arc::new(Context::new(device, size).inspect_err(|why| give_up(why.clone()))?));
-        }
-        let context = run.context.clone().expect("just made");
+        let device = device.clone();
+        let context = run.context(size, move || Context::new(&device, size)).inspect_err(|why| give_up(why.clone()))?;
+        let context = context.ok_or("the denoiser is being prepared")?;
         let before = run.before.filter(|b| run.frames != 0 && camera.follows(b));
         let reset = before.is_none();
         let before = before.unwrap_or(camera);
@@ -528,7 +548,7 @@ impl State {
             f(camera.forward, 0.0),
         ];
         layouts::writable(list, &inputs, true);
-        super::raw::run(&passes.prepare, views, list, first, words.as_flattened(), size, 8);
+        super::raw::run(&context.prepare, views, list, first, words.as_flattened(), size, 8);
         layouts::writable(list, &inputs, false);
 
         layouts::writable(list, &[&context.clean], true);
@@ -559,7 +579,7 @@ impl State {
             give_up(format!("the denoiser stopped ({code})"));
         } else {
             layouts::to_write(list, &of.radiance.tex, true);
-            super::raw::run(&passes.compose, views, list, second, &[size[0], size[1], 0, 0], size, 8);
+            super::raw::run(&context.compose, views, list, second, &[size[0], size[1], 0, 0], size, 8);
             layouts::to_write(list, &of.radiance.tex, false);
             (run.frames, run.before) = (run.frames.wrapping_add(1), Some(camera));
         }
