@@ -12,7 +12,7 @@ set /p GAME=<"game-folder.txt"
 set /p DLSS=<"dlss.txt"
 echo Starting the game. Keep this window open.
 echo The first start can restart the game once. That is normal.
-"%~dp0vodka-native.exe" play "%GAME%" %DLSS% --resolution auto --warmup-learned
+"%~dp0flint-native.exe" play "%GAME%" %DLSS% --resolution auto --warmup-learned
 if errorlevel 1 echo Native play failed. Check the error above.
 echo.
 echo Use only the play log named for this launch. If none is listed, skip the log.

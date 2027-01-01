@@ -297,7 +297,7 @@ pub(crate) const RR_PRESETS: &[&str] = &["auto", "F", "E", "D", "default"];
 pub(crate) const DLSS_INT8_MODES: &[&str] = &[
     "off", "auto-precision", "auto-performance", "m-int8", "m-perf", "l-int8", "l-perf",
 ];
-/// `native` is `native/vodka-native.exe`, which draws from the game's own data. Windows only.
+/// `native` is `native/flint-native.exe`, which draws from the game's own data. Windows only.
 pub(crate) const RENDERERS: &[&str] = &["normal", "native"];
 pub(crate) const PREPARE_MODES: &[&str] = &["full", "balanced", "fast"];
 pub(crate) const MIN_MEMORY_BUDGET_MB: u64 = 512;

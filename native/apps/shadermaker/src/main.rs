@@ -29,10 +29,10 @@ use std::time::Instant;
 use larp_gpu::packmake;
 
 const HELP: &str = "\
-shadermaker: makes render.pack from your own copy of the game
+flint-shadermaker: makes render.pack from your own copy of the game
 
-  shadermaker make <folder of the game> <new render.pack> [<option> ...]
-  shadermaker fetch <bin folder> direct3d | nvidia | amd | intel
+  flint-shadermaker make <folder of the game> <new render.pack> [<option> ...]
+  flint-shadermaker fetch <bin folder> direct3d | nvidia | amd | intel
                        downloads and verifies pinned files from the vendors
 
   --work <folder>      where it keeps the finished parts until the pack is there (beside the pack)

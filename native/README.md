@@ -28,13 +28,13 @@ Run native preparation again after replacing the runtime DLL. To report a proble
 
 ## Test package
 
-`test-package` has two command files for a standalone test folder: the programs and notices from `dist/native` with `1 Prepare.cmd` and `2 Play.cmd` beside them. They ask for the game folder once, say what is downloaded before it happens and start `vodka-native.exe` with the options below.
+`test-package` has two command files for a standalone test folder: the programs and notices from `dist/native` with `1 Prepare.cmd` and `2 Play.cmd` beside them. They ask for the game folder once, say what is downloaded before it happens and start `flint-native.exe` with the options below.
 
 After standalone play, the helper names this launch's log if the game wrote output. Restarts share that file. If no name appears, report the error text instead of picking an older log. Keep full logs private and remove paths and personal details before sharing excerpts.
 
 ## Prepare and play
 
-Run these commands from the test installation. Replace the example directory with your own game folder. The launcher accepts the same explicit --native arguments. The standalone native/vodka-native.exe accepts them without --native. Normal launch, preparation and F10 settings remain independent by default.
+Run these commands from the test installation. Replace the example directory with your own game folder. The launcher accepts the same explicit --native arguments. The standalone native/flint-native.exe accepts them without --native. Normal launch, preparation and F10 settings remain independent by default.
 
 ```powershell
 .\flint-vi.exe --native plan "D:\My game"
@@ -211,13 +211,13 @@ Use plan to preview the requested features. The game checks the device and drive
 
 **F10 > Graphics > Experimental > Neural Rendering** needs a compatible NVIDIA model and DLSS, FSR or XeSS upscaling. Turn it on to see resolution (25–100%), passes (1–3), style, strength, detail, local tone, skin detail, auto mask and preset. F10 reports the active model settings and pass count. Extra passes require more than 8 GB of dedicated video memory and enough free VRAM. Under memory pressure Native drops extra passes first. If it must pause, it waits for stable frames before trying again. A different pass selection requests a new budget check. You can still turn the effect off or reset choices when the model is unavailable. **Play native** uses the active desktop profile’s ten saved Neural Rendering choices as defaults. Native overrides take priority. Reset a row to follow its launch default again.
 
-**F10 > Graphics > Smooth lamp shadows** softens the edges of ray-traced lamp shadows on Medium or higher. Restart to apply the change. The default is On. With **Play native**, Reset follows the active desktop profile. Native's `settings.ini` takes priority. When starting `larp.exe` directly, `LARP_SHADOW_SMOOTHING=0` or `1` overrides the file. The standalone helper and Play native filter inherited overrides. A change can trigger shader preparation on the next launch. F10 reports when custom shaders take priority or the device refuses the filter.
+**F10 > Graphics > Smooth lamp shadows** softens the edges of ray-traced lamp shadows on Medium or higher. Restart to apply the change. The default is On. With **Play native**, Reset follows the active desktop profile. Native's `settings.ini` takes priority. When starting `flint-vi-native.exe` directly, `LARP_SHADOW_SMOOTHING=0` or `1` overrides the file. The standalone helper and Play native filter inherited overrides. A change can trigger shader preparation on the next launch. F10 reports when custom shaders take priority or the device refuses the filter.
 
 **Reflex Frame Warp** starts off. With NVIDIA support and the Frame Warp runtime installed at launch, switch it on or off in **F10 > Graphics**. While it is on, adjust **Frame Warp reach** in **Advanced**. With **Play native**, **Reset** restores the active desktop profile’s saved switch or reach. Without a saved desktop choice, the defaults are Off and 1.9°. The Native file takes priority over desktop choices. A numeric `LARP_FRAME_WARP_MAX_DEG` overrides the file. Native skips the effect when it cannot separate the HUD. Use DLSS-G or turn off frame generation. FSR and XeSS generation pause the effect. The status line explains when the effect is unavailable.
 
 Shader preparation and play check the same GPU capabilities and use the same adapter for the session. A different GPU or a changed shader configuration may require a fresh preparation. The maker logs unsupported scan candidates in render.pack.log. A failed worker, malformed pack, or missing program required by a recorded draw stops the launch. After a missing program, prepare again to include the newly recorded data. The drawn list uses complete records, including the quad variant. The larger list of all created pipelines is discovery data only.
 
-The launcher does not change NVIDIA driver profiles by default. Adding --allow-nvidia-profile to play with --nvidia allows a persistent change to the NVIDIA shader memory setting for larp.exe, which may affect other installations using that profile. The setting can outlast uninstall. Record the previous profile first. Preparation never requests this change.
+The launcher does not change NVIDIA driver profiles by default. Adding --allow-nvidia-profile to play with --nvidia allows a persistent change to the NVIDIA shader memory setting for flint-vi-native.exe, which may affect other installations using that profile. The setting can outlast uninstall. Record the previous profile first. Preparation never requests this change.
 
 Use `--card-budget 6144` and `--stream-budget 2048` together or separately with `plan` or `play`. Both take whole MB (minimum 512, one MB is 1,048,576 bytes). They apply to one launch. Each omitted budget uses its saved value with `--launcher-config`. For automatic budgets, leave both unset in the profile or omit the profile and budget flags. Neither changes shader preparation or a saved profile.
 

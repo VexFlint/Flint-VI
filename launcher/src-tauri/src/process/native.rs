@@ -1,12 +1,12 @@
 //! The native renderer (`native/` in the repository): another program that draws
 //! from the game's own data instead of what the console version records. It
 //! understands the same settings, saves and `LARP_*` variables, so its command
-//! is the normal one with another program. `vodka-native.exe --hosted` prepares
+//! is the normal one with another program. `flint-native.exe --hosted` prepares
 //! what is missing by itself and ends everything it started with itself.
 use super::*;
 
 pub(crate) const FOLDER: &str = "native";
-pub(crate) const EXE: &str = "vodka-native.exe";
+pub(crate) const EXE: &str = "flint-native.exe";
 
 /// Whether this run is one of the native renderer's. NVIDIA's profile belongs to
 /// the normal runtime.

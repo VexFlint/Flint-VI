@@ -16,7 +16,7 @@ import tempfile
 
 ROOT = Path(__file__).resolve().parent
 TARGET = "x86_64-pc-windows-msvc"
-TOOLS = ("hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe", "vodka-native.exe")
+TOOLS = ("flint-program.exe", "flint_game.dll", "flint-shadermaker.exe", "flint-packtool.exe", "flint-native.exe")
 NOTICES = {
     "LICENSE": "LICENSE",
     "CHANGELOG.md": "CHANGELOG.md",

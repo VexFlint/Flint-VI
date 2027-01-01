@@ -1117,8 +1117,8 @@ mod tests {
         assert_eq!(recorded_crash_in(&event("flint-vi.exe", "a.dll", "x"), &["flint-vi.exe"]), None);
         assert_eq!(recorded_crash_in(&event("flint-vi.exe", "C:\\Users\\a.dll", "1"), &["flint-vi.exe"]), None);
         assert_eq!(recorded_crash_in("", &["flint-vi.exe"]), None);
-        let native = [event("larp.exe", "amdxc64.dll", "10"), xml].concat();
-        assert_eq!(recorded_crash_in(&native, &["flint-vi.exe", "larp.exe"]), Some(("amdxc64.dll".into(), 0x10)));
+        let native = [event("flint-vi-native.exe", "amdxc64.dll", "10"), xml].concat();
+        assert_eq!(recorded_crash_in(&native, &["flint-vi.exe", "flint-vi-native.exe"]), Some(("amdxc64.dll".into(), 0x10)));
     }
 
     #[test]

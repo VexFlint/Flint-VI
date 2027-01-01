@@ -32,14 +32,14 @@ class Package(unittest.TestCase):
     def test_allowlist_ignores_player_files_and_interruption(self):
         with TemporaryDirectory() as tmp:
             root = Path(tmp)
-            for name in (*package.TOOLS, "larp.exe", "render.pack", "save.dat", "extra.dll"):
+            for name in (*package.TOOLS, "flint-vi-native.exe", "render.pack", "save.dat", "extra.dll"):
                 (root / name).write_bytes(b"fixture")
             dest = root / "dist" / "native"
-            (root / "shadermaker.exe").unlink()
+            (root / "flint-shadermaker.exe").unlink()
             with self.assertRaises(ValueError):
                 package.stage(root, dest)
             self.assertFalse(dest.exists())
-            (root / "shadermaker.exe").write_bytes(b"maker")
+            (root / "flint-shadermaker.exe").write_bytes(b"maker")
             package.stage(root, dest)
             licenses = (dest / "THIRD-PARTY-LICENSES.txt").read_text(encoding="utf-8")
             self.assertIn("opus-pure 0.2.4   (BSD-3-Clause)", licenses)
@@ -249,7 +249,7 @@ class Launch(unittest.TestCase):
             copyfile(os.environ["NATIVE_TEST_BINARY"], exe)
             exe.chmod(0o700)
             for name in package.TOOLS:
-                if name == "vodka-native.exe":
+                if name == "flint-native.exe":
                     continue
                 tool = base / name
                 tool.write_text("#!" + sys.executable + "\n" + FIXTURE)

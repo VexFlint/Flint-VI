@@ -117,7 +117,7 @@ fn sha256(data: &[u8]) -> String {
     out.iter().map(|b| format!("{b:02x}")).collect()
 }
 
-/// Whether all of package `name` is below `bin`. The Direct3D runtime has to be the very one: `larp.exe` says which it wants, and Windows
+/// Whether all of package `name` is below `bin`. The Direct3D runtime has to be the very one: `flint-vi-native.exe` says which it wants, and Windows
 /// starts no other. Require the reviewed versions for the optional runtime files too.
 pub fn there(bin: &Path, name: &str) -> Result<bool> {
     // The optional helpers are installed by scripts/get-runtimes.ps1. Do

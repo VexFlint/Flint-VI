@@ -10,14 +10,14 @@ goes away where the game calls it.
 
 ## The program
 
-`hustler pc-program <the game's exe> <out> [<the version's name>]` (`system/program.rs`) writes a copy of the exe with two sections added at its end.
+`flint-program pc-program <the game's exe> <out> [<the version's name>]` (`system/program.rs`) writes a copy of the exe with two sections added at its end.
 No byte of the game's code moves.
 
 - `.pcdata`: what our library needs of the original (its hash, its headers' values), what this version is called, a new import table, exports. The name
   is there so that no two versions have the same file: what is new in one is in our library, and launchers tell programs apart by their files.
 - `.pctext`: one jump, to our beginning.
 
-The new import table begins with our library (`hustler_game.dll`, function `hustler_start`) and goes on with every function of the original's
+The new import table begins with our library (`flint_game.dll`, function `hustler_start`) and goes on with every function of the original's
 that this Windows has: 437 of 587, asked of Windows when the program is made. Their addresses go straight into the game's own slots, before
 any code of the game's runs. That matters: Windows calls the program's thread callbacks for every new thread, ours included, and they call
 plain functions of the C library.
@@ -38,9 +38,9 @@ Windows starts it; our library sets everything up on the program's first thread 
 game's program, so its thread-local storage, its exception tables and its handle are the real ones: 53,246 rewritten reads of the thread's
 storage, which mapping the exe like a library needed, are gone.
 
-The program needs beside it: `hustler_game.dll` (`apps/game`) and `render.pack` with its list `render.pipelines` (PC_RENDER.md). The game's folder is
-the program's own or `LARP_GAME_DIR`. `packtool` (`apps/packtool`) says what is in those two files, takes them apart and puts them together again; the
-binding data for programs that are new come from the old layer's writer (`geometry/pack.py`), which it starts for `packtool build`.
+The program needs beside it: `flint_game.dll` (`apps/game`) and `render.pack` with its list `render.pipelines` (PC_RENDER.md). The game's folder is
+the program's own or `LARP_GAME_DIR`. `flint-packtool` (`apps/packtool`) says what is in those two files, takes them apart and puts them together again; the
+binding data for programs that are new come from the old layer's writer (`geometry/pack.py`), which it starts for `flint-packtool build`.
 
 ## The start
 
@@ -747,7 +747,7 @@ have to stay as they are. Everything else in the log says it in its own.
 The desktop Benchmark page uses the selected renderer. Prepare shaders for Native before starting.
 The hosted helper checks the prepared generation and its packages, then holds the session lock while
 [VIrage](https://github.com/VIrage-bench/VIrage/blob/v0.7.3/virage/record.py) starts that generation's
-`larp.exe` directly. This keeps the game out of the runner's background load figures. A stale generation
+`flint-vi-native.exe` directly. This keeps the game out of the runner's background load figures. A stale generation
 requires preparation again. The helper never falls back to Normal.
 
 VIrage uses the Native shader cache and a new data folder with the run's settings. Frame generation is

@@ -328,7 +328,7 @@ pub(crate) fn report() {
                 s.highest,
                 chain(&key.0),
                 match layers_frame(&key.0) {
-                    Some(off) => format!(" (the layer's write, at hustler.exe+{off:#x})"),
+                    Some(off) => format!(" (the layer's write, at flint-vi-native.exe+{off:#x})"),
                     None => String::new(),
                 },
                 at_words(&w.at),

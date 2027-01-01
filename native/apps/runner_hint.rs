@@ -6,11 +6,11 @@ pub(super) fn explain_wrong_program(tool: &str, args: &[String]) -> Option<Strin
 fn explain(tool: &str, args: &[String], is_file: impl FnOnce(&str) -> bool) -> Option<String> {
     let first = args.first()?.as_str();
     let (purpose, valid_command) = match tool {
-        "shadermaker" => (
+        "flint-shadermaker" => (
             "only builds render.pack",
             matches!(first, "make" | "settings" | "work" | "pairs" | "stage" | "fetch" | "has"),
         ),
-        "packtool" => (
+        "flint-packtool" => (
             "only manages render.pack and render.pipelines",
             matches!(first, "list" | "check" | "unpack" | "pack" | "join" | "build"),
         ),
@@ -22,7 +22,7 @@ fn explain(tool: &str, args: &[String], is_file: impl FnOnce(&str) -> bool) -> O
     // A positional file or search string can itself look like a runner flag.
     let game = |arg: &str| arg.rsplit(['/', '\\']).next().is_some_and(|name|
         name.eq_ignore_ascii_case("game_scarlett_master.exe"));
-    if tool == "packtool" && args.len() == 1 && !game(first) && is_file(first) {
+    if tool == "flint-packtool" && args.len() == 1 && !game(first) && is_file(first) {
         return None;
     }
     let runner = matches!(first, "run" | "play")
@@ -58,10 +58,10 @@ mod tests {
     #[test]
     fn packtool_keeps_the_single_file_shorthand_for_existing_files() {
         for file in ["run", "play", "--execute", "-skipToIIS", "other_game_scarlett_master.exe"] {
-            assert!(super::explain("packtool", &[file.into()], |path| path == file).is_none());
+            assert!(super::explain("flint-packtool", &[file.into()], |path| path == file).is_none());
         }
-        assert!(super::explain("packtool", &["game_scarlett_master.exe".into()], |_| true).is_some());
-        assert!(super::explain("shadermaker", &["run".into()], |_| true).is_some());
+        assert!(super::explain("flint-packtool", &["game_scarlett_master.exe".into()], |_| true).is_some());
+        assert!(super::explain("flint-shadermaker", &["run".into()], |_| true).is_some());
     }
 
     #[test]
@@ -72,8 +72,8 @@ mod tests {
             assert!(explain_wrong_program(tool, &[arg.into()]).is_none());
         }
         let commands: &[&str] = match tool {
-            "shadermaker" => &["make", "settings", "work", "pairs", "stage", "fetch", "has"],
-            "packtool" => &["list", "check", "unpack", "pack", "join", "build"],
+            "flint-shadermaker" => &["make", "settings", "work", "pairs", "stage", "fetch", "has"],
+            "flint-packtool" => &["list", "check", "unpack", "pack", "join", "build"],
             _ => unreachable!(),
         };
         for command in commands {

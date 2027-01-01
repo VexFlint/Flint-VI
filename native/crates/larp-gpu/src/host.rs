@@ -2295,7 +2295,7 @@ mod native_capabilities {
     }
 }
 
-/// A device from the Direct3D runtime in `folder`. `vodka-native.exe` names one on Windows 10, whose own has no shader model 6.6 and no enhanced
+/// A device from the Direct3D runtime in `folder`. `flint-native.exe` names one on Windows 10, whose own has no shader model 6.6 and no enhanced
 /// barriers. (As the launcher does it, `dxr.rs`. The exports `D3D12SDKVersion` and `D3D12SDKPath` would take one folder, on every Windows.)
 #[cfg(feature = "packmaker")]
 fn device_from(folder: &str, adapter: &IDXGIAdapter1) -> windows::core::Result<Option<ID3D12Device>> {

@@ -14,7 +14,7 @@ mod exe_icon;
 use larp_pe::{ImageInfo, ImportEntry, ImportModule, ImportSymbol, SectionInfo};
 
 /// Our library, beside the program, and the function of it the program begins with.
-pub const LIBRARY: &str = "hustler_game.dll";
+pub const LIBRARY: &str = "flint_game.dll";
 pub const START: &str = "hustler_start";
 
 /// Only our implementations may supply networking, gamepads and the offline game runtime.
@@ -279,7 +279,7 @@ pub fn make(original: &[u8], hash: [u8; 32], name: &str, has: &dyn Fn(&str, &Imp
     let functions = data.room(4, 4 * exports.len());
     let titles = data.room(4, 4 * exports.len());
     let numbers = data.room(2, 2 * exports.len());
-    let own_name = data.text("hustler.exe");
+    let own_name = data.text("flint-vi-native.exe");
     for (i, (name, at)) in exports.iter().enumerate() {
         let text = data.text(name);
         data.set(functions + 4 * i as u32, &at.to_le_bytes());

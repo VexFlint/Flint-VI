@@ -72,7 +72,7 @@ impl RunningChild {
         use anyhow::Context;
         let native = Path::new(cmd.get_program()).file_name() == Some(OsStr::new(crate::process::NATIVE_EXE));
         Ok(Self {
-            child: installation.spawn(cmd).context(if native { "Starting vodka-native.exe" } else { "Starting flint-vi.exe" })?,
+            child: installation.spawn(cmd).context(if native { "Starting flint-native.exe" } else { "Starting flint-vi.exe" })?,
             stop_deadline: None,
             native,
         })

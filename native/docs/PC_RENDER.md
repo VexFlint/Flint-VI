@@ -730,7 +730,7 @@ Changing backend or size resets temporal history.
 As in Normal (larp-more-better b72e757d06 via skuzadev 8c0a147c), an explicit `taa = 0` stays saved.
 DLSS, FSR and XeSS need jitter, so Native temporarily uses the title's original positive TAA level or 1.
 Switching back to the game's upscaler restores 0 after the size reset, including fallback when a provider fails.
-A direct `larp.exe` run or a hosted launch (`--hosted`) can receive `LARP_ALLOW_TAA_OFF=1` to allow 0
+A direct `flint-vi-native.exe` run or a hosted launch (`--hosted`) can receive `LARP_ALLOW_TAA_OFF=1` to allow 0
 even with an external upscaler. This can affect temporal image quality. The standalone helper and the separate
 **Play native** button clear this variable before starting the renderer, so jitter protection stays on there.
 
@@ -745,7 +745,7 @@ F10 hides that step when unavailable. If the engine reports a different size, a 
 until the approved size returns. On Series S, custom scales
 from 0.98 up to but excluding 1 also use Quality. Series X retains all modes.
 
-Use `shadermaker fetch <sdk folder> amd intel` for the pinned FidelityFX 2.4.0 and XeSS 3.0.2 files. Either package can be fetched alone.
+Use `flint-shadermaker fetch <sdk folder> amd intel` for the pinned FidelityFX 2.4.0 and XeSS 3.0.2 files. Either package can be fetched alone.
 The native launcher stages installed packages automatically. A standalone renderer looks for the libraries in `fsr` and `xess` beside the executable,
 then beside the executable itself. `LARP_FSR_PATH` and `LARP_XESS_PATH` override the respective directories. The FidelityFX loader selects the
 supported FSR provider. XeSS checks support on the selected device. These SDKs record their own pipelines and do not change the render pack format.
@@ -848,7 +848,7 @@ A list of 70,000 or more counts as whole without that file. Closed in the menu, 
 ## A pack from your own game
 
 `apps/shadermaker` makes `render.pack` on the PC that plays, out of the game's own files; `PLAY.cmd` starts it (from the source tree `MAKE.cmd`):
-`shadermaker make <folder of the game> <new render.pack>`.
+`flint-shadermaker make <folder of the game> <new render.pack>`.
 
 * **What it reads.** The console's programs lie in `shaders.rpf` (packed records) and a few in the executable. It takes every one: 25,905 in build
   1.0.2.1, more than a session draws with.
@@ -877,5 +877,5 @@ A list of 70,000 or more counts as whole without that file. Closed in the menu, 
   time, and one that does it twice is left out and named in `render.pack.log`.
 * **Again.** The same game, card settings and version give the same pack; `render.pack.txt` says what it was made of.
 
-`shadermaker fetch <bin> direct3d|nvidia|amd|intel` gets the runtime files from fixed addresses and takes them only if their SHA-256 is the one written in
+`flint-shadermaker fetch <bin> direct3d|nvidia|amd|intel` gets the runtime files from fixed addresses and takes them only if their SHA-256 is the one written in
 `src/fetch.rs`.

@@ -1,5 +1,5 @@
-//! `hustler pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
-//! (`hustler_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `hustler_game.dll`, in which it begins, and stays on this computer: it is the player's own game.
+//! `flint-program pc-program <the game's exe> <the PC program> [<the version's name>]`: makes the game's program into one Windows starts
+//! (`hustler_pc::system::program`, docs/PC_SYSTEM.md). The new file belongs beside `flint_game.dll`, in which it begins, and stays on this computer: it is the player's own game.
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -12,7 +12,7 @@ fn main() -> ExitCode {
         [what, exe, out] => (what, exe, out, String::new()),
         [what, exe, out, name] => (what, exe, out, name.to_string_lossy().into_owned()),
         _ => {
-            eprintln!("hustler pc-program <the game's {}> <the PC program> [<the version's name>]", title::PROGRAM);
+            eprintln!("flint-program pc-program <the game's {}> <the PC program> [<the version's name>]", title::PROGRAM);
             return ExitCode::from(2);
         }
     };

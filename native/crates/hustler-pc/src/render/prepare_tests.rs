@@ -19,7 +19,7 @@ fn shadows_change_offline_readiness_even_with_the_same_pack() {
     let dir = test_folder("ready-lamps");
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(compiled::LIST), [1; 64]).unwrap();
-    let ready = |on| Ready::new(&dir, Path::new("larp.exe"), b"driver", &[]).with_shadows(on);
+    let ready = |on| Ready::new(&dir, Path::new("flint-vi-native.exe"), b"driver", &[]).with_shadows(on);
     for on in [true, false, true] {
         assert!(ready(on).is().is_none());
         ready(on).say(None).unwrap();
@@ -34,7 +34,7 @@ fn warmup_learned_rechecks_changed_lists_and_keeps_default_readiness() {
     std::fs::create_dir_all(&dir).unwrap();
     std::fs::write(dir.join(compiled::LIST), [1; 64]).unwrap();
     let list = dir.join("created.bin");
-    let regular = || Ready::new(&dir, Path::new("larp.exe"), b"driver", &[]);
+    let regular = || Ready::new(&dir, Path::new("flint-vi-native.exe"), b"driver", &[]);
     let warm = || regular().with_learned(&list);
     regular().say(None).unwrap();
     assert!(warm().is().is_some());
@@ -79,7 +79,7 @@ fn what_the_first_version_said_counts_only_if_windows_file_can_have_it() {
     let folder = test_folder("ready-first");
     std::fs::create_dir_all(&folder).unwrap();
     std::fs::write(folder.join(compiled::LIST), vec![1; compiled::HEAD + 2000 * compiled::ENTRY]).unwrap();
-    let ready = Ready::new(&folder, Path::new("larp.exe"), b"a card", &[]);
+    let ready = Ready::new(&folder, Path::new("flint-vi-native.exe"), b"a card", &[]);
     for (bytes, first) in [(20 << 20, true), (4096, false)] {
         ready.say(Some(&Place { name: "a1".into(), made: 7, bytes, ..Default::default() })).unwrap();
         assert!(ready.is_where(|_| true).is_some(), "this version's own word");
@@ -103,12 +103,12 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
     };
     let (pack, list, kept) = (file("render.pack", 100), file("render.pipelines", 50), file(compiled::LIST, 64 + 48));
     let from = |program: &str, head: &[u8]| Ready::new(&folder, Path::new(program), head, &[pack.clone(), list.clone(), folder.join("not there")]);
-    let ready = |head: &[u8]| from(r"D:\Games\VI\larp.exe", head);
+    let ready = |head: &[u8]| from(r"D:\Games\VI\flint-vi-native.exe", head);
     assert!(!ready(b"a card").is().is_some(), "nobody looked yet");
     ready(b"a card").say(None).unwrap();
     assert!(ready(b"a card").is().is_some() && !ready(b"another driver").is().is_some());
     // Windows keeps its half for one path, however that is written.
-    assert!(from(r"d:\games\vi\LARP.exe", b"a card").is().is_some() && !from(r"D:\Games\Other\larp.exe", b"a card").is().is_some());
+    assert!(from(r"d:\games\vi\FLINT-VI-NATIVE.exe", b"a card").is().is_some() && !from(r"D:\Games\Other\flint-vi-native.exe", b"a card").is().is_some());
     // More is kept than then: that is as good. Less: somebody deleted it.
     file(compiled::LIST, 64 + 2 * 48);
     assert!(ready(b"a card").is().is_some());
@@ -146,7 +146,7 @@ fn nothing_is_missing_only_for_what_was_looked_at() {
 fn something_is_missing_when_a_new_kind_fades() {
     let folder = test_folder("ready-fading");
     let (drawn, _) = crate::render::ahead::Drawn::open(&folder).unwrap();
-    let of = || Ready::new(&folder, Path::new("larp.exe"), b"a card", &[]).of;
+    let of = || Ready::new(&folder, Path::new("flint-vi-native.exe"), b"a card", &[]).of;
     let words = [&[1, 0][..], &5u64.to_le_bytes(), &[1]].concat();
     let vertex = created::pipeline(&words).unwrap();
     let before = of();

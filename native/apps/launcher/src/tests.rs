@@ -97,7 +97,7 @@ fn native_benchmark_uses_the_prepared_program_and_only_its_run_folder() {
     assert_eq!(Path::new(runner.get_program()), package.join("virage.exe"));
     let args: Vec<_> = runner.get_args().collect();
     let value = |name: &str| args[args.iter().position(|&arg| arg == name).unwrap() + 1];
-    assert_eq!(Path::new(value("--executable")), generation.join("larp.exe"));
+    assert_eq!(Path::new(value("--executable")), generation.join("flint-vi-native.exe"));
     assert_eq!(Path::new(value("--cache")), session.root.join("cache"));
     assert_eq!(Path::new(value("--mods-dir")), runs.join("mods"));
     assert_eq!(Path::new(value("--title-settings")), settings);
@@ -244,7 +244,7 @@ fn play_stages_late_ray_reconstruction_only_when_missing() {
         fs::create_dir_all(sdk.join("dlss")).unwrap();
         fs::write(sdk.join(dll), b"fixture").unwrap();
         let cmd = session.ray_reconstruction_stage(&dir).unwrap();
-        assert_eq!(cmd.get_program(), session.bin.join("shadermaker.exe"));
+        assert_eq!(cmd.get_program(), session.bin.join("flint-shadermaker.exe"));
         assert!(cmd.get_args().eq([
             OsStr::new("stage"), sdk.as_os_str(), dir.as_os_str(), OsStr::new("dlss-rr")
         ]));
@@ -371,7 +371,7 @@ fn interrupted_update_and_stale_or_partial_generations() {
     let id = "0123456789abcdef0123456789abcdef";
     let generation = dir.0.join(id);
     fs::create_dir(&generation).unwrap();
-    for name in ["larp.exe", "hustler_game.dll", "render.pack"] {
+    for name in ["flint-vi-native.exe", "flint_game.dll", "render.pack"] {
         fs::write(generation.join(name), b"test").unwrap();
     }
     let digest = output_hash(&generation).unwrap();
@@ -530,7 +530,7 @@ fn shared_bindings_are_explicit_and_only_for_standalone_play() {
         let session = dir.session(action, &["--bindings", path]).unwrap();
         assert_eq!(selected(session.runtime(&dir.0, false)), Some(ini.clone()));
         assert_eq!(selected(session.runtime(&dir.0, true)), None);
-        assert_eq!(selected(session.tool("shadermaker.exe")), None);
+        assert_eq!(selected(session.tool("flint-shadermaker.exe")), None);
         assert_eq!(
             selected(dir.session(action, &[]).unwrap().runtime(&dir.0, false)),
             None
@@ -570,7 +570,7 @@ fn controller_camera_follows_desktop_play_and_restart_only() {
         assert_eq!(read(play.runtime(&folder.0, false)), kept);
         assert_eq!(read(play.configured(&folder.0, false)), kept);
         assert_eq!(read(play.runtime(&folder.0, true)), None);
-        assert_eq!(read(play.tool("shadermaker.exe")), None);
+        assert_eq!(read(play.tool("flint-shadermaker.exe")), None);
     }
     let direct = folder.session("play", &["--controller-only"]).unwrap();
     assert_eq!(read(direct.runtime(&folder.0, false)), None);
@@ -603,7 +603,7 @@ fn controller_only_is_explicit_and_only_for_play() {
                 [Some("1".into()), Some("0".into()), icons.map(Into::into)]
             );
             assert_eq!(input(session.runtime(&dir.0, true)), [None, None, None]);
-            assert_eq!(input(session.tool("shadermaker.exe")), [None, None, None]);
+            assert_eq!(input(session.tool("flint-shadermaker.exe")), [None, None, None]);
             assert!(dir.session(action, &[arg, "--controller-only"]).is_err());
             assert!(dir.session("prepare", &[arg]).is_err());
         }
@@ -634,7 +634,7 @@ fn crash_details_are_explicit_and_only_for_play() {
                 Some(OsStr::new(value))
             );
             assert_eq!(dred(&session.runtime(&dir.0, true)), None);
-            assert_eq!(dred(&session.tool("shadermaker.exe")), None);
+            assert_eq!(dred(&session.tool("flint-shadermaker.exe")), None);
         }
         assert_eq!(
             dred(&dir.session(action, &[]).unwrap().runtime(&dir.0, false)),
@@ -684,7 +684,7 @@ fn memory_budgets_are_explicit_and_runtime_only() {
             [Some("6144".into()), Some("512".into())]
         );
         assert_eq!(values(&session.runtime(&dir.0, true)), [None, None]);
-        assert_eq!(values(&session.tool("shadermaker.exe")), [None, None]);
+        assert_eq!(values(&session.tool("flint-shadermaker.exe")), [None, None]);
         let plain = dir.session(action, &[]).unwrap();
         assert_eq!(values(&plain.runtime(&dir.0, false)), [None, None]);
         assert_eq!(plain.packages(), session.packages());
@@ -720,7 +720,7 @@ fn texture_cache_limit_only_applies_to_play() {
             let session = dir.session(action, &[flag, value]).unwrap();
             assert_eq!(limit(&session.runtime(&dir.0, false)), Some(value.into()));
             assert_eq!(limit(&session.runtime(&dir.0, true)), Some("15".into()));
-            assert_eq!(limit(&session.tool("shadermaker.exe")), None);
+            assert_eq!(limit(&session.tool("flint-shadermaker.exe")), None);
             assert_eq!(default.packages(), session.packages());
         }
     }
@@ -937,7 +937,7 @@ fn dlss_presets_only_reach_nvidia_play_from_the_selected_profile() {
             session.nvidia = true; // Remembered from preparation.
             assert_eq!(values(session.runtime(&dir.0, false)), expected);
             assert_eq!(values(session.runtime(&dir.0, true)), cleared);
-            assert_eq!(values(session.tool("shadermaker.exe")), cleared);
+            assert_eq!(values(session.tool("flint-shadermaker.exe")), cleared);
             session.skip_nvidia = true;
             assert_eq!(values(session.runtime(&dir.0, false)), cleared);
         }
@@ -1223,7 +1223,7 @@ fn automatic_gpu_details_reach_desktop_play_and_restarts_only() {
         for cmd in [selected.runtime(&dir.0, false), selected.configured(&dir.0, false)] {
             assert_eq!(preset_request(&cmd, KEY), Some(OsStr::new("hw")));
         }
-        for cmd in [selected.runtime(&dir.0, true), selected.tool("shadermaker.exe")] {
+        for cmd in [selected.runtime(&dir.0, true), selected.tool("flint-shadermaker.exe")] {
             assert!(cmd.get_envs().any(|(k, v)| k.eq_ignore_ascii_case(KEY) && v.is_none()));
         }
     }
@@ -1635,7 +1635,7 @@ fn steadier_sound_uses_only_the_active_audio_choices() {
             assert_eq!(values(cmd), effective);
             assert_eq!(values(session.configured(&dir.0, false)), effective);
             assert!(values(session.runtime(&dir.0, true)).iter().all(Option::is_none));
-            assert!(values(session.tool("shadermaker.exe")).iter().all(Option::is_none));
+            assert!(values(session.tool("flint-shadermaker.exe")).iter().all(Option::is_none));
         }
         assert_eq!(fs::read_to_string(&path).unwrap(), text);
     }
@@ -1725,7 +1725,7 @@ fn rain_fix_follows_the_active_profile_only_for_standalone_play() {
             let cmd = saved.runtime(&dir.0, false);
             for name in [rain, weather] {
                 assert_eq!(value(&saved.runtime(&dir.0, true), name), None);
-                assert_eq!(value(&saved.tool("shadermaker.exe"), name), None);
+                assert_eq!(value(&saved.tool("flint-shadermaker.exe"), name), None);
             }
             assert_eq!(value(&cmd, rain).as_deref(), Some(expected));
             assert_eq!(value(&cmd, weather).as_deref(), opt_in);
@@ -1757,7 +1757,7 @@ fn shader_progress_follows_the_active_launch_without_changing_preparation() {
         assert!(hidden(runtime(&config)));
         let saved = dir.session(action, &config).unwrap();
         assert!(!hidden(saved.runtime(&dir.0, true)));
-        assert!(!hidden(saved.tool("shadermaker.exe")));
+        assert!(!hidden(saved.tool("flint-shadermaker.exe")));
         for args in [
             [config[0], config[1], flag, "shown"],
             [flag, "shown", config[0], config[1]],
@@ -2004,7 +2004,7 @@ fn only_windows_10_gets_direct3d_from_the_package_for_preparation() {
     let mut session = dir.session("prepare", &[]).unwrap();
     let mut folder = |windows_10, hosted| {
         (session.windows_10, session.hosted) = (windows_10, hosted);
-        let tool = session.tool("shadermaker.exe");
+        let tool = session.tool("flint-shadermaker.exe");
         tool.get_envs().find(|(k, _)| *k == "VODKA_NATIVE_D3D12").and_then(|(_, v)| v.map(PathBuf::from))
     };
     assert_eq!(folder(false, false), None);
@@ -2173,7 +2173,7 @@ fn vise_selection_is_independent_and_stays_out_of_preparation_and_validation() {
     for args in [&both[..], &both[3..]] {
         let session = dir.session("play", args).unwrap();
         isolated(session.runtime(&dir.0, true));
-        isolated(session.tool("shadermaker.exe"));
+        isolated(session.tool("flint-shadermaker.exe"));
         for cmd in [session.runtime(&dir.0, false), session.configured(&dir.0, false)] {
             assert_eq!(read(&cmd, "VODKA_NATIVE_VISE_DIR"), Some(install.clone().into_os_string()));
             assert_eq!(read(&cmd, "VODKA_NATIVE_VISE"), Some(installed::native_vise_identity(&install).unwrap().into()));

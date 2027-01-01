@@ -10,16 +10,16 @@ use std::process::ExitCode;
 use pack::{Key, Pack, Source, at};
 
 const HELP: &str = "\
-packtool: opens, checks, unpacks and builds render.pack and render.pipelines
+flint-packtool: opens, checks, unpacks and builds render.pack and render.pipelines
 
-  packtool list   <file> [<part of a name>]     what is in it
-  packtool check  <render.pack> [<render.pipelines>]
+  flint-packtool list   <file> [<part of a name>]     what is in it
+  flint-packtool check  <render.pack> [<render.pipelines>]
                                                 whether every program is whole, and whether the pack has all the pipelines ask for
-  packtool unpack <file> [<where to>]           a pack into a folder, pipelines into a text file
-  packtool pack   <folder or text file> [<new file>]
+  flint-packtool unpack <file> [<where to>]           a pack into a folder, pipelines into a text file
+  flint-packtool pack   <folder or text file> [<new file>]
                                                 and back
-  packtool join   <new file> <file> <file> ...  several packs or several lists of pipelines into one (what comes first counts)
-  packtool build  <folder of new programs> <created-shaders.bin> <new render.pack> [<render.pack to add them to>]
+  flint-packtool join   <new file> <file> <file> ...  several packs or several lists of pipelines into one (what comes first counts)
+  flint-packtool build  <folder of new programs> <created-shaders.bin> <new render.pack> [<render.pack to add them to>]
                                                 a pack of compiled programs, with the binding data made for them
 
 README.txt says more.";
@@ -179,7 +179,7 @@ fn pack_up(from: &Path, to: Option<&Path>) -> Result<()> {
         let bytes = pack::write(&to, &programs)?;
         println!("{}: {} programs, {}", to.display(), programs.len(), mb(bytes));
         if without > 0 {
-            println!("{without} of them have no binding data, and the game cannot draw with those: packtool build makes it");
+            println!("{without} of them have no binding data, and the game cannot draw with those: flint-packtool build makes it");
         }
         return Ok(());
     }

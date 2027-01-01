@@ -581,7 +581,7 @@ fn valid_shader_subpath<'a>(mut iter: impl Iterator<Item = Component<'a>>) -> bo
 /// The native renderer's folder, beside the core in a release that carries it:
 /// its programs and what has to be said of them.
 const NATIVE_FILES: [&str; 9] = [
-    "vodka-native.exe", "hustler.exe", "hustler_game.dll", "shadermaker.exe", "packtool.exe",
+    "flint-native.exe", "flint-program.exe", "flint_game.dll", "flint-shadermaker.exe", "flint-packtool.exe",
     "README.md", "NOTICE.md", "CREDITS.md", "THIRD-PARTY-LICENSES.txt",
 ];
 
@@ -1694,7 +1694,7 @@ mod tests {
                 let path = format!("{folder}/{name}");
                 assert_eq!(allowed_release_entry(&path), Some(PathBuf::from(&path)));
             }
-            for other in ["larp.exe", "data/x", "hustler.exe/x", "../hustler.exe", "", "render.pack"] {
+            for other in ["larp.exe", "data/x", "vodka-native.exe", "flint-program.exe/x", "../flint-program.exe", "", "render.pack"] {
                 let path = format!("{folder}/{other}");
                 assert_eq!(allowed_release_entry(&path), None, "{path}");
             }

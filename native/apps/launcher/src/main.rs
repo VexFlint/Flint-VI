@@ -62,12 +62,12 @@ const DEFAULT_DSTORAGE_GB: u64 = 15;
 #[path = "../../../dlss_int8.rs"]
 mod int8;
 
-const USAGE: &str = "vodka-native plan|prepare|play <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
+const USAGE: &str = "flint-native plan|prepare|play <game folder> [--nvidia | --no-nvidia] [--mfg | --dlss-int8 MODE [--dlss-int8-fg]] [--resolution auto|WIDTHxHEIGHT] [--ultrawide] [--mods [--mods-dir FOLDER]] [--vise-dir FOLDER] [--fetch] [--allow-nvidia-profile] [--warmup-learned] [--dred off|faults|hw|full] [--controller-only[=auto|xbox|playstation] | --bindings FILE] [--intro show|skip] [--shader-progress shown|hidden] [--launcher-config FILE] [--card-budget MB] [--stream-budget MB] [--dstorage-cache-gb GiB]\nFor standalone play or plan, --mods enables DLL and ASI mods in the standalone mods folder. Use --mods-dir with --mods to search an existing absolute folder first.\nUse --vise-dir with a trusted, enabled VISE installation for standalone plan or play. This is independent of --mods.\nFor standalone play or plan, --ultrawide with Auto reads uw-options.ini in the standalone ultrawide folder and uses the display size by default. An explicit preset sets the size directly.\nUse --intro show or --intro skip with plan or play to override Skip intro videos for the first start.\nUse --launcher-config with plan or play to read Skip intro videos, Steadier sound and its audio overrides, game thread overrides, game language, theme, VSync, mip bias, Resizable BAR, async compute, cinematic bars, learned warmup, Reflex and TAA overrides, tearing, recording worker count, offline add-on choices, desktop resolution and display, ultrawide, budgets, texture cache, shader progress, Rain Fix (on by default), Weather Fix (opt-in), GPU diagnostic overrides, the Super Resolution and Ray Reconstruction presets and DualSense triggers, trigger strength, haptics and light bar. Use Play native in the launcher to inherit all 19 DualSense settings.ini choices. Native stays on Series X.\nUse --dstorage-cache-gb only with plan or play. Use 0 to bypass the texture disk cache.\nUse memory budgets only with plan or play. Each takes at least 512 MB.\nUse --bindings with standalone plan or play for an existing absolute .ini file. In-game edits write to this file.\nUse --controller-only only with plan or play. Omit the icon style to keep native prompts.\nUse --dred only with plan or play. Full diagnostics can slow the game.\nOnly prepare --fetch may download Microsoft Direct3D and optional NVIDIA components.\nFor standalone plan or play only, --mfg or --dlss-int8 requires NVIDIA preparation and the matching verified SDK package. Modes are auto-precision, auto-performance, m-int8, m-perf, l-int8 and l-perf. Add --dlss-int8-fg for INT8 frame generation.\nPrepare with --nvidia to remember NVIDIA support. Plan or play with --no-nvidia to skip it once.";
 const TOOLS: [&str; 4] = [
-    "hustler.exe",
-    "hustler_game.dll",
-    "shadermaker.exe",
-    "packtool.exe",
+    "flint-program.exe",
+    "flint_game.dll",
+    "flint-shadermaker.exe",
+    "flint-packtool.exe",
 ];
 
 #[derive(Debug, PartialEq, Eq)]
@@ -714,7 +714,7 @@ fn lock(root: &Path) -> Result<File> {
 
 fn output_hash(dir: &Path) -> Result<String> {
     digest(
-        &["larp.exe", "hustler_game.dll", "render.pack"].map(|f| dir.join(f)),
+        &["flint-vi-native.exe", "flint_game.dll", "render.pack"].map(|f| dir.join(f)),
         b"vodka-native-v1",
     )
 }
@@ -1164,7 +1164,7 @@ impl Session {
     }
 
     fn has(&self, folder: &Path, package: &str) -> bool {
-        self.tool("shadermaker.exe")
+        self.tool("flint-shadermaker.exe")
             .arg("has")
             .arg(folder)
             .arg(package)
@@ -1188,7 +1188,7 @@ impl Session {
         }
         let cache = self.root.join("cache/desktop-packages");
         if !self.has(&cache, name) {
-            run(self.tool("shadermaker.exe").arg("stage").arg(install).arg(&cache).arg(name)).ok()?;
+            run(self.tool("flint-shadermaker.exe").arg("stage").arg(install).arg(&cache).arg(name)).ok()?;
             if !self.has(&cache, name) {
                 return None;
             }
@@ -1202,7 +1202,7 @@ impl Session {
         if !self.nvidia || dir.join(DLL).is_file() || !sdk.join(DLL).is_file() {
             return None;
         }
-        let mut cmd = self.tool("shadermaker.exe");
+        let mut cmd = self.tool("flint-shadermaker.exe");
         cmd.arg("stage").arg(sdk).arg(dir).arg("dlss-rr");
         Some(cmd)
     }
@@ -1213,7 +1213,7 @@ impl Session {
                 continue;
             }
             run(self
-                .tool("shadermaker.exe")
+                .tool("flint-shadermaker.exe")
                 .arg("fetch")
                 .arg(self.sdk())
                 .arg(package))?;
@@ -1230,7 +1230,7 @@ impl Session {
     }
 
     fn configured(&self, dir: &Path, check: bool) -> Command {
-        let mut cmd = child(&dir.join("larp.exe"), &self.root, self.hosted);
+        let mut cmd = child(&dir.join("flint-vi-native.exe"), &self.root, self.hosted);
         if check || self.action == Action::Prepare {
             cmd.env_remove("LARP_KEPT_MIPS_MB");
             GameOptions::default().apply(&mut cmd);
@@ -1307,7 +1307,7 @@ impl Session {
             cmd.env("LARP_SDL", "0").env_remove("LARP_SDL_PATH")
                 .env_remove("LARP_DUALSENSE").env_remove("LARP_DS_SDL");
         } else {
-            // larp.exe runs from a disposable generation. Use the runtime
+            // flint-vi-native.exe runs from a disposable generation. Use the runtime
             // beside the selected core, or beside the standalone helper.
             let folder = env::var_os("LARP_SDL_PATH")
                 .filter(|_| self.hosted || self.desktop_stop.is_some())
@@ -1438,7 +1438,7 @@ impl Session {
 
     fn key(&self) -> Result<(String, String)> {
         let settings = self
-            .tool("shadermaker.exe")
+            .tool("flint-shadermaker.exe")
             .arg("settings")
             .arg(&self.game)
             .arg("render.pack")
@@ -1479,21 +1479,21 @@ impl Session {
         fs::create_dir(&dir)?;
         let sdk = self.sdk();
         run(self
-            .tool("hustler.exe")
+            .tool("flint-program.exe")
             .arg("pc-program")
             .arg(self.game.join(PROGRAM))
-            .arg(dir.join("larp.exe"))
+            .arg(dir.join("flint-vi-native.exe"))
             .arg("d137"))?;
         fs::copy(
-            self.bin.join("hustler_game.dll"),
-            dir.join("hustler_game.dll"),
+            self.bin.join("flint_game.dll"),
+            dir.join("flint_game.dll"),
         )?;
         if self.fetch && !self.windows_10 {
             self.fetch_packages()?;
         }
         for package in self.packages() {
             run(self
-                .tool("shadermaker.exe")
+                .tool("flint-shadermaker.exe")
                 .arg("stage")
                 .arg(&sdk)
                 .arg(&dir)
@@ -1502,7 +1502,7 @@ impl Session {
         }
         let pack = dir.join("render.pack");
         run(self
-            .tool("shadermaker.exe")
+            .tool("flint-shadermaker.exe")
             .env("VODKA_NATIVE_ADAPTER", adapter)
             .arg("make")
             .arg(&self.game)
@@ -1511,7 +1511,7 @@ impl Session {
             .arg(self.root.join("cache")))?;
         // created.bin includes speculative pipelines with no usable plain shader.
         // The native validator checks actual drawn.bin dependencies.
-        run(self.tool("packtool.exe").arg("check").arg(&pack))?;
+        run(self.tool("flint-packtool.exe").arg("check").arg(&pack))?;
         run(self
             .runtime(&dir, true)
             .env("VODKA_NATIVE_ADAPTER", adapter))?;
@@ -1680,7 +1680,7 @@ impl Session {
         };
         for package in self.packages() {
             run(self
-                .tool("shadermaker.exe")
+                .tool("flint-shadermaker.exe")
                 .arg("has")
                 .arg(&dir)
                 .arg(package))
