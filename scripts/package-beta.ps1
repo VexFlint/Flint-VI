@@ -5,20 +5,24 @@ Makes the Windows zip of a beta that carries the native renderer.
 .github/workflows/release.yml does not build the native renderer yet, so a beta is built
 on a PC and this script packages it. It copies an explicit list of files, never a folder
 someone has used, and refuses:
-- programs without the build ID of this commit, or two different ones;
+- a checkout that is not exactly -Commit;
+- a launcher, core or flint_game.dll without the build ID of this commit, or two different ones;
 - a runtime whose SHA-256 is not the one pinned in release.yml, or any other DLL;
 - replacement shaders that differ from the ones the launcher expects.
 It uploads nothing.
 .PARAMETER Core
 Folder with flint-vi.exe.
 .PARAMETER Native
-Folder with the five programs of native/.
+Folder with the five programs of native/, from one build. Only flint_game.dll names its
+commit: delete the five before building, so that an older one cannot stay.
 .PARAMETER Launcher
 Folder with flint-launcher.exe.
 .PARAMETER Runtimes
 A bin folder with fsr, xess, SDL3.dll and their licences.
 .PARAMETER Shaders
 The built replacement shaders, without the retired ones.
+.PARAMETER GitDir
+The .git folder, for a worktree that git does not find by itself.
 .PARAMETER Out
 Where the zip, SHA256SUMS.txt and the staged folder go. Must not exist.
 #>
@@ -30,11 +34,27 @@ param(
     [Parameter(Mandatory)][string]$Runtimes,
     [Parameter(Mandatory)][string]$Shaders,
     [Parameter(Mandatory)][string]$Commit,
+    [string]$GitDir,
     [Parameter(Mandatory)][string]$Out
 )
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 if ($Commit -cnotmatch '^[0-9a-f]{40}$') { throw 'Pass the full commit the programs were built from.' }
+# .NET resolves a relative path from the process folder, not from PowerShell's.
+$Core, $Native, $Launcher, $Runtimes, $Shaders, $Out = foreach ($path in $Core, $Native, $Launcher, $Runtimes, $Shaders, $Out) {
+    $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($path)
+}
+if (-not $GitDir) { $GitDir = "$repo\.git" }
+$git = @('-c', 'safe.directory=*', '-c', 'core.fileMode=false', '-c', 'core.autocrlf=false', "--git-dir=$GitDir", "--work-tree=$repo")
+Push-Location -LiteralPath $repo
+try {
+    $head = & git @git rev-parse HEAD
+    if ($LASTEXITCODE -ne 0 -or $head -cne $Commit) { throw "The checkout is at '$head', not $Commit." }
+    $changes = & git @git status --porcelain --untracked-files=all
+    if ($LASTEXITCODE -ne 0 -or $changes) { throw "The checkout has changes:`n$($changes -join "`n")" }
+    $docs = @(& git @git ls-files docs)
+    if ($LASTEXITCODE -ne 0 -or -not $docs) { throw 'Could not list docs.' }
+} finally { Pop-Location }
 if (Test-Path -LiteralPath $Out) { throw "'$Out' already exists." }
 
 function Get-Sha([string]$Path) { (Get-FileHash -Algorithm SHA256 -LiteralPath $Path).Hash.ToLowerInvariant() }
@@ -91,9 +111,7 @@ $licenses = [ordered]@{
     'opus-COPYING.txt' = "$repo\third-party\opus-1.5.2\COPYING"
 }
 foreach ($file in $licenses.Keys) { $files["licenses/$file"] = $licenses[$file] }
-foreach ($doc in Get-ChildItem -LiteralPath "$repo\docs" -File -Recurse) {
-    $files['docs/' + $doc.FullName.Substring("$repo\docs\".Length).Replace('\', '/')] = $doc.FullName
-}
+foreach ($doc in $docs) { $files[$doc] = "$repo\$doc" }
 
 # The shaders as the launcher checks them (SHADER_PACK_SHA256): name, NUL, SHA-256, in byte order.
 $root = (Get-Item -LiteralPath $Shaders).FullName
@@ -125,8 +143,15 @@ $ids = foreach ($file in 'Flint-Launcher.exe', 'bin/flint-vi.exe') {
     $found[0]
 }
 if ($ids[0] -cne $ids[1]) { throw "Two builds: $ids" }
-foreach ($file in 'flint_game.dll') {
-    if (-not (Get-Text $files["bin/native/$file"]).Contains("git-$Commit")) { throw "$file was not built from $Commit." }
+if (-not (Get-Text $files['bin/native/flint_game.dll']).Contains("git-$Commit")) { throw "flint_game.dll was not built from $Commit." }
+# No folder of the PC that built them.
+foreach ($file in $files.Keys | Where-Object { $_ -match '^(Flint-Launcher\.exe|bin/flint-vi\.exe|bin/native/.+\.(exe|dll))$' }) {
+    $text = Get-Text $files[$file]
+    foreach ($private in $env:USERPROFILE, $repo) {
+        foreach ($form in $private, $private.Replace('\', '/')) {
+            if ($text.IndexOf($form, [StringComparison]::OrdinalIgnoreCase) -ge 0) { throw "$file contains '$form'. Build with --remap-path-prefix." }
+        }
+    }
 }
 
 foreach ($file in $files.Keys) {

@@ -49,6 +49,10 @@ SHA-256 of the shipped files:
 | libdeflate (Eric Biggers, Google) | `licenses\libdeflate-COPYING.txt` (MIT) |
 | Opus (Xiph.Org and contributors) | `licenses\opus-COPYING.txt` (BSD) |
 
+The native renderer in `bin\native\` comes from Hustler by CoinTosser and contributors, by way of
+Vodka Continued (GPL-3.0-or-later). Its credits, changes and the licences of what is built into it are
+beside it: `NOTICE.md`, `CREDITS.md`, `THIRD-PARTY-LICENSES.txt` and `licenses\`.
+
 The licences of the Rust crates the executable is built from are **not** listed here
 yet. `Cargo.lock` names every one of them.
 

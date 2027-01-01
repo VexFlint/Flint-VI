@@ -1020,7 +1020,13 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
             }
         }
     }
-    if (paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file())
+    // A core without the native renderer beside it, such as v0.6.0's in a folder of its own,
+    // cannot play on Windows. Both versions read the same saved configuration.
+    let native = |core: &Path| {
+        core.parent().is_some_and(|dir| dir.join(crate::process::native::FOLDER).join(crate::process::native::EXE).is_file())
+    };
+    let gone = paths.larp_exe.as_os_str().is_empty() || !paths.larp_exe.is_file();
+    if (gone || !native(&paths.larp_exe))
         && let Some(dir) = beside
     {
         for candidate in [
@@ -1029,7 +1035,7 @@ fn migrate_core_for_build(paths: &mut Paths, beside: Option<&Path>, build: &str)
             dir.join("vodka.exe"),
             dir.join("bin").join("vodka.exe"),
         ] {
-            if replacement(&candidate) {
+            if (gone || native(&candidate)) && replacement(&candidate) {
                 paths.larp_exe = candidate;
                 return true;
             }
@@ -1452,6 +1458,36 @@ mod tests {
             assert!(migrate_core_exe(&mut paths, None));
             assert_eq!(paths.larp_exe, current);
         }
+    }
+
+    #[test]
+    fn a_core_without_the_native_renderer_gives_way_to_the_one_beside_the_launcher() {
+        let dir = tempfile::tempdir().unwrap();
+        let core = |folder: &str, build: &str| {
+            let bin = dir.path().join(folder).join("bin");
+            fs::create_dir_all(&bin).unwrap();
+            fs::write(bin.join("flint-vi.exe"), format!("MZ\0VODKA-BUILD-ID:{build};")).unwrap();
+            bin.join("flint-vi.exe")
+        };
+        let build = "0123456789ab-20270101000000";
+        let (old, new) = (core("v0.6.0", "ba9876543210-20261229000000"), core("beta", build));
+        let beside = dir.path().join("beta");
+        let migrated = |from: &Path| {
+            let mut paths = Paths { larp_exe: from.to_owned(), ..Paths::default() };
+            migrate_core_for_build(&mut paths, Some(&beside), build).then_some(paths.larp_exe)
+        };
+        let give_native = |exe: &Path| {
+            let native = exe.with_file_name("native");
+            fs::create_dir_all(&native).unwrap();
+            fs::write(native.join("flint-native.exe"), b"native").unwrap();
+        };
+        assert_eq!(migrated(&old), None, "nothing better to switch to");
+        give_native(&new);
+        assert_eq!(migrated(&old).as_ref(), Some(&new));
+        assert_eq!(migrated(&new), None);
+        // A core that can play stays the player's choice.
+        give_native(&old);
+        assert_eq!(migrated(&old), None);
     }
 
     #[test]

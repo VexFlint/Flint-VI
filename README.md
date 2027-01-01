@@ -12,6 +12,9 @@
 
 From the **[Releases page](https://github.com/VexFlint/Flint-VI/releases)**:
 
+> [!WARNING]
+> **Betas (v0.7.0-beta.1 and later) are for Windows.** They play the game with the native renderer, tested by us on one card only, the Radeon RX 9070 XT. They are listed as pre-releases, and the launcher of a stable version does not offer them. Linux stays on v0.6.0.
+
 | File | For |
 |---|---|
 | `Flint-VI-<version>-windows.zip` | Windows 11 24H2 or newer, x64 |
@@ -63,7 +66,7 @@ The terminal scripts do the same without the launcher:
 | **System** | PC checks, optional downloads (**Runtimes**), and **Logs** |
 
 - **Updates:** the launcher tells you when a new version is out and checks the download by SHA-256. **Other versions**, in the version menu, goes back to an older one (v0.5.0 or newer). Saves, settings and the shader cache stay.
-- **Optional downloads** (NVIDIA DLSS and Streamline, AMD Ray Regeneration, Microsoft DirectX 12 Agility SDK) are in **System → Runtimes**. They come from their publishers and are checked by SHA-256.
+- **Downloads** are in **System → Runtimes**: Microsoft's DirectX 12 Agility SDK, which Windows needs to play, and the optional NVIDIA DLSS and Streamline and AMD Ray Regeneration. They come from their publishers and are checked by SHA-256.
 
 ### Settings for smaller cards
 
@@ -141,7 +144,7 @@ Everything else comes from VODKA and `larp`. The engine's internals (architectur
 | `scripts\get-runtimes.ps1` | The optional downloads from a terminal, including DLSS INT8, MFG Unlocker, Frame Warp and Neural Rendering |
 | `licenses\`, `THIRD-PARTY-NOTICES.md` | Licence texts and notices for everything above |
 
-**Not in the zip:** `bin\D3D12\`, `bin\dlss\`, `bin\streamline\` and the AMD Ray Regeneration DLL (optional downloads in **System → Runtimes**), and the Visual C++ runtime. A new install keeps saves and settings in your Windows user folder; one that began with the old `.bat` files keeps `data\`, `cache\` and `logs\` beside the launcher. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository holds none of them. See [the licence review](docs/development/runtime-licence-review.md), which is a maintainer's reading and not legal advice.
+**Not in the zip:** `bin\D3D12\` (needed to play), `bin\dlss\`, `bin\streamline\` and the AMD Ray Regeneration DLL (optional), all downloads in **System → Runtimes**, and the Visual C++ runtime. A new install keeps saves and settings in your Windows user folder; one that began with the old `.bat` files keeps `data\`, `cache\` and `logs\` beside the launcher. The release workflow fetches each shipped runtime from its publisher and checks it by SHA-256 and Authenticode; the repository holds none of them. See [the licence review](docs/development/runtime-licence-review.md), which is a maintainer's reading and not legal advice.
 
 ## Building from source
 
