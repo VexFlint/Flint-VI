@@ -309,7 +309,23 @@ fn first_of_frame(passes: &mut Vec<Pass>, frame: u64, texture: usize, filter: u6
 }
 
 /// AMD's context and the textures between the title and it. A list keeps it until the card is through.
-struct Context {
+/// The last owner may be the thread that follows the card, so none of them ends it itself.
+struct Context(Option<Denoiser>);
+
+impl std::ops::Deref for Context {
+    type Target = Denoiser;
+    fn deref(&self) -> &Denoiser {
+        self.0.as_ref().expect("a context has its denoiser until it goes")
+    }
+}
+
+impl Drop for Context {
+    fn drop(&mut self) {
+        self.0.take().map(let_go);
+    }
+}
+
+struct Denoiser {
     handle: fsr::Handle,
     size: [u32; 2],
     /// Linear depth, motion with the change of depth, normals with roughness, specular albedo, noisy reflections: as [`PREPARE_WRITES`] has them.
@@ -320,11 +336,11 @@ struct Context {
 }
 
 // SAFETY: the handle is used under the state's lock, and freed by the last owner; the textures are D3D12's own, free-threaded.
-unsafe impl Send for Context {}
+unsafe impl Send for Denoiser {}
 // SAFETY: as above.
-unsafe impl Sync for Context {}
+unsafe impl Sync for Denoiser {}
 
-impl Drop for Context {
+impl Drop for Denoiser {
     fn drop(&mut self) {
         let Some(api) = fsr::api() else { return };
         // SAFETY: made by `create`, and no list holds it any more.
@@ -335,7 +351,7 @@ impl Drop for Context {
     }
 }
 
-impl Context {
+impl Denoiser {
     fn new(device: &ID3D12Device, size: [u32; 2]) -> Result<Self, String> {
         let began = Instant::now();
         let api = fsr::api().ok_or("the FidelityFX runtime is not there")?;
@@ -369,7 +385,7 @@ impl Context {
     }
 }
 
-/// The last owner of a context ends it, and nobody knows how long AMD takes for that: not a thread that draws.
+/// Nobody knows how long AMD takes to end one: a thread of its own, not one that draws or follows the card.
 fn let_go(of: impl Send + 'static) {
     let _ = std::thread::Builder::new().name("ray regeneration".into()).spawn(move || drop(of));
 }
@@ -379,7 +395,7 @@ struct Run {
     passes: Vec<Pass>,
     context: Option<Arc<Context>>,
     /// The next one, on a thread of its own: AMD's takes seconds, and the title draws on meanwhile.
-    making: Option<([u32; 2], JoinHandle<Result<Context, String>>)>,
+    making: Option<([u32; 2], JoinHandle<Result<Denoiser, String>>)>,
     frames: u32,
     before: Option<Camera>,
 }
@@ -390,12 +406,12 @@ impl Run {
     }
 
     /// The context for reflections of this size. `Ok(None)`: it is being made, one at a time.
-    fn context(&mut self, size: [u32; 2], make: impl FnOnce() -> Result<Context, String> + Send + 'static) -> Result<Option<Arc<Context>>, String> {
+    fn context(&mut self, size: [u32; 2], make: impl FnOnce() -> Result<Denoiser, String> + Send + 'static) -> Result<Option<Arc<Context>>, String> {
         if let Some((of, thread)) = self.making.take_if(|(_, thread)| thread.is_finished()) {
             if of == size {
                 let made = thread.join().unwrap_or_else(|_| Err("the denoiser's start broke off".into()));
                 self.forget();
-                self.context = Some(Arc::new(made?));
+                self.context = Some(Arc::new(Context(Some(made?))));
             } else {
                 // (Whatever became of it says nothing of this size.)
                 let_go(thread);
@@ -404,7 +420,7 @@ impl Run {
         if let Some(context) = self.context.as_ref().filter(|c| c.size == size) {
             return Ok(Some(context.clone()));
         }
-        self.context.take().map(let_go);
+        self.context = None;
         self.forget();
         if self.making.is_none() {
             let thread = std::thread::Builder::new().name("ray regeneration".into());
@@ -488,7 +504,7 @@ impl State {
             run.forget();
             run.passes.clear();
             // (The lists under way hold it until they are through.)
-            run.context.take().map(let_go);
+            run.context = None;
             // (One still under way stays, so that there are never two.)
             run.making.take_if(|(_, thread)| thread.is_finished()).map(let_go);
         }
@@ -512,7 +528,7 @@ impl State {
         }
         let mut run = lock(&self.run);
         let device = device.clone();
-        let context = run.context(size, move || Context::new(&device, size)).inspect_err(|why| give_up(why.clone()))?;
+        let context = run.context(size, move || Denoiser::new(&device, size)).inspect_err(|why| give_up(why.clone()))?;
         let context = context.ok_or("the denoiser is being prepared")?;
         let before = run.before.filter(|b| run.frames != 0 && camera.follows(b));
         let reset = before.is_none();
