@@ -96,10 +96,12 @@ function renderAppearanceSection(): string {
 }
 
 function fields(keys: string[], filtering = false): string {
+  // What the only engine on Windows does not read yet: `LATER` in its `settings/before.rs`, and the core's own preparation.
+  const native = state.boot?.platform?.profile === true
+  const notInNative = ['ray_regeneration', 'prepareMode', 'lazyPipelines', 'shaderReplace']
   return `<div class="flat-rows">${keys.map(key => {
+    if (native && (notInNative.includes(key) || key.startsWith('pad:'))) return ''
     if (key === 'rain_fix' && settingValue(key) === 'default') return ''
-    // The native renderer is a Windows program that nobody has run through a Linux runner yet.
-    if (key === 'renderer' && state.boot?.platform?.profile === false) return ''
     // The launcher never sets the light details for a Linux runner.
     if (key === 'gpuCrashAuto' && state.boot?.platform?.profile === false) return ''
     if (!filtering) {
@@ -147,11 +149,13 @@ export function renderSection(section: Section, filtering: boolean): string {
       return renderKeybindsTab(false) + groups.controls!.slice(3).map(([label, keys]) => group(label, fields(keys, filtering))).join('')
     case 'keybinds':
       return renderKeybindsTab()
-    case 'buttons':
-      return controllerGroups.map(({ label, keys, note }, at) =>
-        group(label, (at === 0 && !filtering ? renderRemapNote() : '') +
+    case 'buttons': {
+      const native = state.boot?.platform?.profile === true
+      return controllerGroups.filter(({ keys }) => !native || !keys.every(key => key.startsWith('pad:'))).map(({ label, keys, note }, at) =>
+        group(label, (at === 0 && !filtering && !native ? renderRemapNote() : '') +
           (note && !filtering ? `<div class="remap-note"><p class="setting-desc">${tx(note)}</p></div>` : '') +
           fields(keys, filtering))).join('')
+    }
     case 'launcher':
       return renderAppearanceSection() +
         group('Behavior', fields(['autoMinimize']) + renderLauncherRows() + renderSubviewLink('version')) +

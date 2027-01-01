@@ -116,7 +116,7 @@ const LOW_MEMORY_STEPS: &[&str] = if crate::platform::WRAPPED {
 const ACCESS: u32 = 0xc000_0005;
 const RTSS_CAUSE: &str = "RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.";
 const RTSS_STEPS: &[&str] = &[
-    "Close RTSS or set Application detection level to None for flint-vi.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
+    "Close RTSS or set Application detection level to None for flint-vi-native.exe, then restart the game. MSI Afterburner can stay open without its overlay.",
     "If the game still crashes, try disabling Frame Generation.",
 ];
 /// Background shader compilation faults seen on the 621 drivers, with and without frame generation:
@@ -127,8 +127,9 @@ const NVIDIA_SITES: [u64; 11] = [
 ];
 const NVIDIA_CAUSE: &str = "The game crashed inside the NVIDIA driver. This address matches a known fault in the background shader compiler of the 621 drivers.";
 const NVIDIA_STEPS: &[&str] = &["Install NVIDIA driver 617.42. In our reports, this crash is much rarer with it.", "Choose 2x or turn off frame generation. In our reports, this crash is more common with 3x and 4x."];
-/// For a run of the native renderer.
-pub(super) const NATIVE_STEP: &str = "The native renderer is experimental. Choose Normal under Settings → Graphics → Renderer.";
+/// Takes the place of [`REPORT`] while Native is a beta: nothing else plays the
+/// game on Windows, so every crash there is one to find and fix.
+const BETA_REPORT: &str = "This is a beta. Use Copy report and Report issue so that we can find and fix the problem.";
 
 // A wait stopped by host::cardwait exits with DEVICE_REMOVED even when
 // the driver reported no removal. Read only the operation, before DRED
@@ -333,6 +334,13 @@ impl Crash {
             self.faulting_module = Some(module);
             self.faulting_offset = Some(offset);
         }
+    }
+
+    /// Asks for the report after the first crash already, and names the buttons under the card.
+    #[cfg_attr(not(windows), allow(dead_code))]
+    pub(super) fn ask_for_report(&mut self) {
+        self.next_steps.retain(|step| *step != REPORT);
+        self.next_steps.push(BETA_REPORT);
     }
 
     /// Adds a step before the request for a report that ends the steps.

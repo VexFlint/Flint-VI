@@ -94,13 +94,6 @@ export const launchFields: LaunchFieldMeta[] = [
     ],
   },
   {
-    key: 'renderer',
-    label: 'Renderer',
-    description: 'Native draws straight from the game’s own data, which can give more FPS. It needs Windows 11 24H2 and works best with Resizable BAR. HDR, Ray Reconstruction, Neural Rendering, FSR, XeSS and mods do not work with it yet, and some other settings have no effect. Your saves are backed up before it starts.',
-    control: 'segmented',
-    choices: [['normal', 'Normal'], ['native', 'Native']],
-  },
-  {
     key: 'useMfgUnlocker',
     label: 'Frame generation unlocker',
     description: 'Enables DLSS Frame Generation on RTX 20/30 when DLSS INT8 is off and unlocks 3×/4× Multi Frame Generation on RTX 40. RTX 40 at 2× and all RTX 50 modes work without it.',
@@ -546,7 +539,6 @@ export const keybindGroups: KeybindGroupMeta[] = [
 /** Display settings, including the in-game overlay. */
 export const graphicsTabFields: string[] = [
   'console',
-  'renderer',
   'resizableBar',
   'display_mode',
   'gameDisplay',
@@ -1191,16 +1183,6 @@ export function outputSize(profile: string, resolution: string, display?: Displa
     largest ??= size
   }
   return largest ?? '1280x720'
-}
-
-/** Why this PC cannot use the native renderer, as far as the launcher knows. The renderer itself checks the card before it prepares anything. */
-export function nativeBlocked(hw?: { arch: string; os: string } | null, customEnv = ''): string {
-  // LARP_NATIVE_RADEON=1 lets testers in.
-  if (/^rdna[234]$/.test(hw?.arch ?? '') && !/(^|[;\s])LARP_NATIVE_RADEON=1($|[;\s])/.test(customEnv)) {
-    return 'Native does not work reliably on Radeon cards yet. The graphics card can stop responding soon after the start. Choose Normal.'
-  }
-  const build = Number(/\b10\.0\.(\d+)/.exec(hw?.os ?? '')?.[1])
-  return build && build < 26100 ? 'Native needs Windows 11 24H2 or newer.' : ''
 }
 
 /** 621.47 for 32.0.16.2147, or 0. */

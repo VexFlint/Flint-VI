@@ -33,7 +33,7 @@ globalThis.document = { documentElement: {} }
 test('the RTSS crash notice uses the translated Play card text', async () => {
   const lines = [
     'RivaTuner Statistics Server (RTSS) hooked into DLSS Frame Generation and caused the crash.',
-    'Close RTSS or set Application detection level to None for flint-vi.exe, then restart the game. MSI Afterburner can stay open without its overlay.',
+    'Close RTSS or set Application detection level to None for flint-vi-native.exe, then restart the game. MSI Afterburner can stay open without its overlay.',
     'If the game still crashes, try disabling Frame Generation.',
   ]
   for (const lang of languages) {
@@ -965,7 +965,7 @@ function requiredMessages() {
     "Enabled in Windows settings. The current state could not be checked.",
     "Disabled in Windows settings. The current state could not be checked.",
     "Check pending. Recheck when the installation is no longer in use.",
-    "The driver's shader heap is raised for flint-vi.exe (fewer 0x887A0005 device resets).",
+    "The driver's shader heap is raised for flint-vi-native.exe (fewer 0x887A0005 device resets).",
     "Missing shader-replace folder next to flint-vi.exe. Extract the full Flint Windows zip (including shader-replace) into one folder.",
     "Downloading official archive",
     "Verifying archive files",
@@ -978,7 +978,6 @@ function requiredMessages() {
     "An operation is already running",
     "Stop Flint before installing an update",
     "shader-replace is already clean.",
-    "flint-vi.exe uses the High performance GPU from its next start.",
     "Choose an absolute path",
     "This drive does not exist",
     "Select a mods folder",

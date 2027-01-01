@@ -290,7 +290,7 @@ fn adapter_id(luid: LUID) -> String {
 /// Only the launcher-pinned GPU can be identified before D3D12 capability checks.
 fn pinned_amd<T>(cards: Vec<(T, DXGI_ADAPTER_DESC1)>, requested: &str) -> Option<(T, DXGI_ADAPTER_DESC1)> {
     cards.into_iter().find(|(_, desc)| {
-        desc.VendorId == AMD && adapter_id(desc.AdapterLuid) == requested && native_startup_limit(desc.VendorId, &desc.Description).is_none()
+        desc.VendorId == AMD && adapter_id(desc.AdapterLuid) == requested
     })
 }
 
@@ -396,10 +396,6 @@ pub(super) fn make() -> Result<(), String> {
             continue;
         }
         let name = String::from_utf16_lossy(&said.Description).trim_end_matches('\0').to_owned();
-        if let Some(why) = native_startup_limit(said.VendorId, &said.Description) {
-            refused.push(format!("{name}: {why}"));
-            continue;
-        }
         // This setting persists outside the installation. Never change it
         // during validation or ordinary native play.
         if said.VendorId == driver_profile::NVIDIA
@@ -538,11 +534,12 @@ mod tests {
             ..Default::default()
         };
         let pick = |id| pinned_amd(vec![(1, desc(AMD, 1)), (2, desc(0x10de, 2)), (3, desc(AMD, 3))], id).map(|(n, _)| n);
-        let mut blocked = desc(AMD, 1);
-        for (c, unit) in blocked.Description.iter_mut().zip("RX 6800 XT".encode_utf16()) {
+        // No family is refused by its name: what the device can do decides.
+        let mut older = desc(AMD, 1);
+        for (c, unit) in older.Description.iter_mut().zip("RX 6800 XT".encode_utf16()) {
             *c = unit;
         }
-        assert!(pinned_amd(vec![(1, blocked), (3, desc(AMD, 3))], "fffffffe00000001").is_none());
+        assert_eq!(pinned_amd(vec![(1, older), (3, desc(AMD, 3))], "fffffffe00000001").map(|(n, _)| n), Some(1));
         assert_eq!(pick("fffffffe00000003"), Some(3));
         assert_eq!(pick("fffffffe00000001"), Some(1));
         for id in ["fffffffe00000002", "fffffffe00000004", "0000000000000003", "3", ""] {

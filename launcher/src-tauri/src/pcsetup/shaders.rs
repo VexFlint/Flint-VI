@@ -238,6 +238,7 @@ pub fn audit_shader_replace(dir: &Path) -> ShaderPackAudit {
     audit
 }
 
+#[cfg_attr(windows, allow(dead_code))] // For Linux: Native reads no shader replacements.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let title = "Shader replacements";
     let Some(dir) = resolve_shader_replace_dir(config, root) else {

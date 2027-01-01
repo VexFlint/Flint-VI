@@ -1,6 +1,6 @@
 import { closeDropdown, dropdownTarget, syncDropdowns } from './dropdown'
 import { backendText } from './backend-text'
-import { nativeBlocked, nvidiaDriver,
+import { nvidiaDriver,
   allowsNative,
   automaticSwitchOptions,
   decorationResolution,
@@ -175,7 +175,9 @@ function selectedRuntimes() {
     generation: settingValue('frame_generation'), rr: settingValue('ray_reconstruction'),
     int8: state.config.launch.dlssInt8 !== 'off', unlocker: state.config.launch.useMfgUnlocker,
     customUnlocker: !!state.config.launch.mfgUnlocker,
-    frameWarp: settingValue('frame_warp'), rayRegeneration: settingValue('ray_regeneration'),
+    frameWarp: settingValue('frame_warp'), 
+    // Native, the engine on Windows, has none yet.
+    rayRegeneration: state.boot?.platform?.profile === true ? 'off' : settingValue('ray_regeneration'),
   }, state.boot?.platform?.agility)
 }
 
@@ -321,7 +323,7 @@ function runtimeNote(id: 'dlss' | 'xess'): string {
 
 /** Launch options that only Vodka reads. The settings themselves say it in `Definition.pengvin`. */
 const vodkaLaunchFields = new Set([
-  'renderer', 'resizableBar', 'cardBudget', 'streamBudget', 'keptMipsMb', 'dstorageCacheGb', 'dlssPreset', 'rrPreset',
+  'resizableBar', 'cardBudget', 'streamBudget', 'keptMipsMb', 'dstorageCacheGb', 'dlssPreset', 'rrPreset',
   'dlssInt8', 'mipBias', 'subrenderWorkers', 'lazyPipelines', 'hidePipelineBanner', 'gameLanguage', 'ultrawide',
   'noLetterbox', 'allowTearing', 'asyncCompute', 'steadierSound', 'weatherFix', 'gpuCrashDiagnostics', 'gpuCrashAuto',
   'dsInput', 'dsTriggers', 'dsTriggerStrength', 'dsLightbar', 'dsHaptics', 'useMfgUnlocker', 'mfgUnlocker', 'gameDisplay',
@@ -366,11 +368,6 @@ function getFieldDimState(key: string): { disabled: boolean; offHint?: string } 
   // What the firmware has off no program can turn on. The saved choice stays.
   if (key === 'resizableBar' && state.hardware?.resizableBar === false) {
     return { disabled: true, offHint: t('Off in your BIOS, or your card, driver or Windows does not support it. Look for Resizable BAR or Smart Access Memory in the BIOS.') }
-  }
-  // Whoever has it on already can always go back.
-  if (key === 'renderer' && state.config.launch.renderer !== 'native') {
-    const why = nativeBlocked(state.hardware, state.config.launch.customEnv)
-    if (why) return { disabled: true, offHint: t(why) }
   }
   if (key === 'shadow_smoothing' && ['default', 'low'].includes(settingValue('rt_local_shadows'))) {
     return { disabled: true, offHint: t('Needs {0} on {1} or higher.', t('Ray-traced local shadows'), t('Medium')) }

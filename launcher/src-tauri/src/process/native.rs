@@ -8,10 +8,10 @@ use super::*;
 pub(crate) const FOLDER: &str = "native";
 pub(crate) const EXE: &str = "flint-native.exe";
 
-/// Whether this run is one of the native renderer's. NVIDIA's profile belongs to
-/// the normal runtime.
-pub(super) fn chosen(config: &Config, kind: Kind) -> bool {
-    config.launch.renderer == "native" && matches!(kind, Kind::Play | Kind::Shaders)
+/// Whether this run is one of Native's: on Windows nothing else plays the game.
+/// NVIDIA's profile belongs to the core.
+pub(super) fn runs(kind: Kind) -> bool {
+    matches!(kind, Kind::Play | Kind::Shaders)
 }
 
 pub(super) fn command(normal: &Command, config: &Config, root: &Path, kind: Kind) -> Result<Command> {
@@ -40,24 +40,19 @@ pub(super) fn stage(line: &Line) -> Option<Stage> {
     }
 }
 
-/// Lets a tester start it on a Radeon card nevertheless, as a custom environment variable.
-pub(super) const ANY_RADEON: &str = "LARP_NATIVE_RADEON";
-
-/// Why this PC cannot run it, as far as the launcher knows (`nativeBlocked` in `controls.ts` says the same).
-/// The renderer itself checks the card before it prepares anything.
-pub(super) fn refused(arch: &str, os: &str, any_radeon: bool) -> Option<&'static str> {
-    if matches!(arch, "rdna2" | "rdna3" | "rdna4") && !any_radeon {
-        return Some("Native does not work reliably on Radeon cards yet. The graphics card can stop responding soon after the start. Choose Normal.");
-    }
+/// Why this PC cannot run it, as far as the launcher knows. No card is refused here:
+/// Native itself checks what the card can do before it prepares anything, and a beta
+/// needs to hear where it fails.
+pub(crate) fn refused(os: &str) -> Option<&'static str> {
     let build: u32 = os.split("10.0.").nth(1)?.split(|c: char| !c.is_ascii_digit()).next()?.parse().ok()?;
-    (build < 26100).then_some("Native needs Windows 11 24H2 or newer.")
+    (build < 26100).then_some("Flint needs Windows 11 24H2 or newer.")
 }
 
 /// Flint does not download a missing one by itself: it says what to do instead.
 pub(super) fn ensure_there(root: &Path) -> Result<()> {
     ensure!(
         root.join(FOLDER).join(EXE).is_file(),
-        "The native renderer is missing next to flint-vi.exe. Extract the complete Flint Windows zip again or choose Normal under Settings → Graphics → Renderer."
+        "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again."
     );
     Ok(())
 }
@@ -110,7 +105,6 @@ mod tests {
             },
             ..Default::default()
         };
-        config.launch.renderer = "native".into();
         config.launch.console = "series-x".into();
         config.launch.stream_budget = Some(4096);
         config
@@ -139,21 +133,13 @@ mod tests {
     }
 
     #[test]
-    fn cards_and_windows_versions_it_does_not_run_on_are_refused() {
-        let new = "Windows 11 · 10.0.26300";
-        for arch in ["turing", "ampere", "ada", "blackwell", "unknown"] {
-            assert_eq!(refused(arch, new, false), None, "{arch}");
-        }
-        for arch in ["rdna2", "rdna3", "rdna4"] {
-            assert!(refused(arch, new, false).unwrap().contains("Radeon"), "{arch}");
-            assert_eq!(refused(arch, new, true), None, "{arch}");
-        }
-        assert!(refused("rdna4", "Windows 11 · 10.0.22631", true).unwrap().contains("24H2"));
+    fn only_an_older_windows_is_refused() {
         for old in ["Windows 11 · 10.0.22631", "Windows 10 · 10.0.19045"] {
-            assert!(refused("ada", old, false).unwrap().contains("24H2"), "{old}");
+            assert!(refused(old).unwrap().contains("24H2"), "{old}");
         }
-        assert_eq!(refused("ada", "Windows 11 · 10.0.26100", false), None);
-        assert_eq!(refused("ada", "Windows 11", false), None);
+        for new in ["Windows 11 · 10.0.26100", "Windows 11 · 10.0.26300", "Windows 11"] {
+            assert_eq!(refused(new), None, "{new}");
+        }
     }
 
     #[test]
@@ -172,18 +158,14 @@ mod tests {
     #[test]
     fn only_play_and_preparation_are_the_native_renderers() {
         let temp = tempfile::tempdir().unwrap();
-        let mut config = config(temp.path());
-        assert!(chosen(&config, Kind::Play) && chosen(&config, Kind::Shaders) && !chosen(&config, Kind::Profile));
+        let config = config(temp.path());
+        assert!(runs(Kind::Play) && runs(Kind::Shaders) && !runs(Kind::Profile));
         let normal = Command::new("normal");
         let root = temp.path().join("app");
-        assert!(ensure_there(&root).unwrap_err().to_string().contains("choose Normal"));
+        assert!(ensure_there(&root).unwrap_err().to_string().contains("Extract the complete"));
         fs::create_dir_all(root.join(FOLDER)).unwrap();
         fs::write(root.join(FOLDER).join(EXE), b"exe").unwrap();
         ensure_there(&root).unwrap();
         command(&normal, &config, &root, Kind::Play).unwrap();
-        config.launch.renderer = "normal".into();
-        assert!(!chosen(&config, Kind::Play));
-        config.launch.renderer = "vulkan".into();
-        assert!(config.validate().is_err());
     }
 }

@@ -29,7 +29,6 @@ fn windows_check_ids_and_fix_metadata() {
         }),
         cpu_check("Unsupported CPU".into()),
         nvprofile_check(Some(2)),
-        gpu_pref_check(Some("GpuPreference=1;")),
         hags_check(Some(1)),
         check_game_files(root),
         check_shader_replace(&Config::default(), root),
@@ -49,13 +48,6 @@ fn windows_check_ids_and_fix_metadata() {
             ("pagefile", Bad, None, false, false),
             ("cpu", Bad, None, false, false),
             ("nvprofile", Warn, Some("Apply NVIDIA profile"), true, false),
-            (
-                "gpupref",
-                Warn,
-                Some("Use High performance GPU"),
-                false,
-                false
-            ),
             ("hags", Warn, Some("Turn on"), true, true),
             ("gamefiles", Bad, None, false, false),
             ("shaders", Bad, Some("Remove foreign shaders"), false, false),
@@ -72,7 +64,6 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
     let empty = Path::new("");
     assert!(check_nvprofile(&facts, empty, empty).is_none());
     assert!(check_driver(&facts).is_none());
-    assert!(check_gpu_preference(&facts, empty).is_none());
     assert!(check_hags(&facts).is_none());
     assert!(check_preset(&facts, "series-s", "default").is_none());
     assert!(check_overlays(&[]).is_none());
@@ -82,8 +73,6 @@ fn unknown_or_satisfied_probes_do_not_offer_system_changes() {
         (nvprofile_check(None), Status::Info),
         (hags_check(Some(2)), Status::Ok),
         (hags_check(None), Status::Info),
-        (gpu_pref_check(Some("GpuPreference=2;")), Status::Ok),
-        (gpu_pref_check(None), Status::Info),
         (
             pagefile::pagefile_check(&pagefile::Snapshot {
                 raw: Ok(pagefile::RawValue::Absent),
@@ -125,12 +114,11 @@ fn overlay_warning_follows_rtss_not_msi_afterburner() {
 }
 
 #[test]
-fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
+fn only_system_fix_ids_are_authorized_and_only_one_requires_a_runner() {
     let temp = tempfile::tempdir().unwrap();
     let root = temp.path();
     let exe = root.join("custom.exe");
     fs::write(&exe, "").unwrap();
-    assert!(matches!(setup_fix("gpupref", &exe), Ok(SetupFix::GpuPref(p)) if p == exe));
     assert!(matches!(setup_fix("nvprofile", &exe), Ok(SetupFix::NvProfile(p)) if p == exe));
     for id in [
         "driver",
@@ -159,7 +147,6 @@ fn only_system_fix_ids_are_authorized_and_only_two_require_a_runner() {
         if name != "missing.exe" {
             fs::write(&invalid, "").unwrap();
         }
-        assert!(setup_fix("gpupref", &invalid).is_err());
         assert!(setup_fix("nvprofile", &invalid).is_err());
         assert!(setup_fix("pagefile", &invalid).is_err());
         assert!(setup_fix("dxr", &invalid).is_err());

@@ -830,67 +830,53 @@ test('the light crash details are offered only where the launcher can record the
   }
 })
 
-test('the renderer is a choice under Graphics on Windows only, and its messages name that place in every language', async () => {
-  const s = {
-    boot: {}, config: { launch: {} }, hdrSliderFields: [], settingValue: () => 'default',
-    unlockerRelevant: () => false, renderFieldByKey: key => `[${key}]`,
-  }
-  runHandlers(s, 'fields')
-  for (const [platform, shown] of [[undefined, true], [{ profile: true }, true], [{ profile: false }, false]]) {
-    s.boot.platform = platform
-    for (const filtering of [false, true]) assert.equal(s.fields(['renderer'], filtering).includes('[renderer]'), shown)
-  }
-  const field = launchFields.find(field => field.key === 'renderer')
-  const allowed = JSON.parse(rust('../src-tauri/src/config.rs').match(/RENDERERS: &\[&str\] = &(\[[^;]+\]);/)[1])
-  assert.deepEqual(field.choices.map(([value]) => value), allowed)
-  assert.ok(groups.graphics.find(([label]) => label === 'Experimental')[1].includes('renderer'))
+test('no setting chooses an engine, and what Windows says instead is in every language', async () => {
+  assert.ok(!launchFields.some(field => field.key === 'renderer'))
+  assert.ok(!Object.values(groups).flat().some(([, keys]) => keys.includes('renderer')))
+  const native = rust('../src-tauri/src/process/native.rs')
+  const message = (source, start) => source.match(new RegExp(`"(${start}[^"]+)"`))[1]
+  const backup = message(rust('../src-tauri/src/process/runner.rs'), 'Your saves could not be backed up')
+  const missing = message(native, 'Some Flint files are missing')
+  const windows = message(native, 'Flint needs Windows')
+  const beta = message(rust('../src-tauri/src/process/crash.rs'), 'This is a beta')
+  const older = message(rust('../src-tauri/src/platform/windows/checks.rs').replace('{vram} \\u{b7} ', ''), 'Radeon RX 6000')
   const { backendText } = await import('../src/backend-text.ts')
-  const native = rust('../src-tauri/src/process/native.rs').match(/"(The native renderer is missing[^"]+)"/)[1]
-  const backup = rust('../src-tauri/src/process/runner.rs').match(/"(Your saves could not be backed up[^"]+)"/)[1]
   try {
     for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => code !== 'auto')) {
       await setLanguage(lang)
-      const place = [t('Settings'), t('Graphics'), t('Renderer')].join(' → ')
-      for (const message of [backendText(native), backendText(`${backup}: The drive is full`)]) {
-        assert.ok(message.includes(place) && message.includes(t('Normal')), `${lang}: ${message}`)
-        assert.ok(lang === 'en' || message !== native && !message.startsWith(backup), lang)
+      for (const text of [missing, windows, `${backup}: The drive is full`, `RX 6700 XT · 12 GB VRAM · ${older}`]) {
+        assert.ok(lang === 'en' || backendText(text) !== text, `${lang}: ${text}`)
       }
+      // The step names the two buttons under the card.
+      const plain = text => text.toLowerCase()
+      for (const button of ['Copy report', 'Report issue']) assert.ok(plain(t(beta)).includes(plain(t(button))), `${lang}: ${button}`)
+      for (const text of [missing, windows, backup, beta]) assert.doesNotMatch(text, /Normal|Renderer/)
     }
   } finally { await setLanguage('en') }
 })
 
-test('native is closed to what it does not run on, in the launcher and at the start alike', async () => {
-  const { nativeBlocked, nvidiaDriver } = controls
-  const os = 'Windows 11 · 10.0.26300'
-  for (const arch of ['turing', 'ampere', 'ada', 'blackwell', 'unknown']) assert.equal(nativeBlocked({ arch, os }), '', arch)
-  const card = nativeBlocked({ arch: 'rdna2', os })
-  const windows = nativeBlocked({ arch: 'ada', os: 'Windows 11 · 10.0.22631' })
-  assert.match(card, /Radeon/)
-  for (const arch of ['rdna3', 'rdna4']) assert.equal(nativeBlocked({ arch, os }), card, arch)
-  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'A=1; LARP_NATIVE_RADEON=1'), '')
-  assert.equal(nativeBlocked({ arch: 'rdna4', os }, 'LARP_NATIVE_RADEON=0'), card)
-  try {
-    for (const [lang] of LAUNCHER_LANGUAGES.filter(([id]) => id !== 'auto')) {
-      await setLanguage(lang)
-      assert.ok(t(card).includes(t('Normal')) && (lang === 'en' || t(card) !== card), lang)
-    }
-  } finally { await setLanguage('en') }
-  assert.match(windows, /24H2/)
-  assert.equal(nativeBlocked({ arch: 'ada', os: 'Windows 11' }), '')
-  assert.equal(nativeBlocked(null), '')
-  const native = rust('../src-tauri/src/process/native.rs')
-  const step = rust('../src-tauri/src/process/crash.rs').match(/NATIVE_STEP: &str = "([^"]+)"/)[1]
-  for (const text of [card, windows]) assert.ok(native.includes(`"${text}"`), text)
+test('Windows hides what Native does not read yet, and Linux keeps it', () => {
+  const s = {
+    boot: {}, config: { launch: {} }, hdrSliderFields: [], settingValue: () => 'default', hardwarePending: true,
+    unlockerRelevant: () => false, renderFieldByKey: key => `[${key}]`, renderPathSettingRow: key => `[${key}]`,
+    padActionOf: () => ({ set: 'foot' }), definitions: new Map([['controller_remap_cross', {}]]), remapFieldsOf: () => ['controller_remap_cross'],
+    renderRemapRow: key => `[${key}]`,
+  }
+  runHandlers(s, 'fields')
+  const later = rust('../../native/crates/hustler-pc/src/settings/before.rs').match(/LATER: &\[&str\] = &\[([^\]]+)\]/)[1]
+  assert.ok(later.includes('"ray_regeneration"') && later.includes('"controller_remap_cross"'))
+  const hidden = ['ray_regeneration', 'prepareMode', 'lazyPipelines', 'shaderReplace', 'pad:0']
+  for (const profile of [true, false]) {
+    s.boot.platform = { profile }
+    const html = s.fields([...hidden, 'vsync'], true)
+    for (const key of hidden) assert.equal(html.includes(`[${key}]`), !profile, `${key} ${profile}`)
+    assert.ok(html.includes('[vsync]'))
+  }
+})
+
+test('the driver version NVIDIA shows comes from the one Windows reports', () => {
+  const { nvidiaDriver } = controls
   assert.deepEqual(['32.0.16.2147', '32.0.16.1742', '32.0.15.9649', '32.0.21045.35002', undefined].map(v => nvidiaDriver(v)), [621.47, 617.42, 596.49, nvidiaDriver('32.0.21045.35002'), 0])
-  const { backendText } = await import('../src/backend-text.ts')
-  try {
-    for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => !['auto', 'en'].includes(code))) {
-      await setLanguage(lang)
-      for (const text of [card, windows, step]) assert.notEqual(t(text), text, `${lang}: ${text}`)
-      assert.equal(backendText(card), t(card), lang)
-      assert.ok(t(step).includes([t('Settings'), t('Graphics'), t('Renderer')].join(' → ')), lang)
-    }
-  } finally { await setLanguage('en') }
 })
 
 test('frame generation disclaimers render in the right inspector instead of inline in the left list', () => {

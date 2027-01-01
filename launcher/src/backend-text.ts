@@ -4,8 +4,7 @@ import { getLanguage, t } from './i18n'
 // known messages for display only; the diagnostic log still receives the original.
 const formattedMessages: readonly [RegExp, string][] = [
   [/^(?:PengVIn: )?(.+) must be installed first\. Click Install PengVIn parts in System\.$/, '{0} must be installed first. Click Install PengVIn parts in System.'],
-  [/^The native renderer is missing next to flint-vi\.exe\./, 'The native renderer is missing next to flint-vi.exe. Extract the complete Flint Windows zip again or choose Normal under Settings → Graphics → Renderer.'],
-  [/^Your saves could not be backed up, so the native renderer was not started\./, 'Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.'],
+  [/^Your saves could not be backed up, so the game was not started\./, 'Your saves could not be backed up, so the game was not started. Free up space on their drive.'],
   [/^Flint could not resolve the import (\S+) \(0xC0000409\)\. See launcher\.log for details\.$/, 'Flint could not resolve the import {0} (0xC0000409). See launcher.log for details.'],
   [/^containers\s+scanning for shaders \(files scanned: (\d+), unique shaders: (\d+), processed: (\d+)\)$/i, '{0} files scanned · {1} shaders found · {2} processed'],
   [/^This build needs an x86-64-v3 CPU\. Unavailable features: ([A-Z0-9., ]+)\.$/, 'This build needs an x86-64-v3 CPU. Unavailable features: {0}.'],
@@ -120,6 +119,8 @@ export function backendText(source: string): string {
   if (/^Could not read a valid header from .*\. Check the game folder and verify the executable\.$/.test(source)) {
     return t('Check the game folder and verify the executable.')
   }
+  const older = 'Radeon RX 6000 cards may crash at the start in this beta'
+  if (source.endsWith(` · ${older}`)) return source.slice(0, -older.length) + t(older)
   if (source.endsWith(' · AMD Radeon (Experimental)')) {
     return source.replace(/AMD Radeon \(Experimental\)$/, () => t('AMD Radeon (Experimental)'))
   }

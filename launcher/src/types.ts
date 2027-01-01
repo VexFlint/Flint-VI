@@ -38,7 +38,6 @@ export interface Paths {
 
 export interface LaunchOptions {
   console: string
-  renderer: 'normal' | 'native'
   resizableBar: boolean
   resolution: string
   skipIntro: boolean

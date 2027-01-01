@@ -80,7 +80,7 @@ fn empty_config_has_the_windows_wire_defaults() {
             "bindings": "", "shaderReplace": "", "modsDir": ""
         },
         "launch": {
-            "console": "series-s", "renderer": "normal", "resizableBar": true, "resolution": "default", "skipIntro": true,
+            "console": "series-s", "resizableBar": true, "resolution": "default", "skipIntro": true,
             "streamBudget": null, "cardBudget": null, "keptMipsMb": null,
             "dlssPreset": "default", "rrPreset": "auto", "dlssInt8": "off", "rt": "hardware", "mipBias": null,
             "subrenderWorkers": 0, "lazyPipelines": false, "prepareMode": "full",

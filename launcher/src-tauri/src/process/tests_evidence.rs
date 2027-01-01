@@ -1571,7 +1571,7 @@ fn rtss_play_advice_preserves_unmapped_site_and_real_codes() {
             assert!(card["exceptionCode"].is_null());
         }
         assert!(card["faultingModule"].is_null() && card["faultingOffset"].is_null());
-        assert!(message.contains("RTSS") && message.contains("flint-vi.exe"));
+        assert!(message.contains("RTSS") && message.contains("flint-vi-native.exe"));
         assert!(
             message.contains("MSI Afterburner") && message.contains("disabling Frame Generation")
         );

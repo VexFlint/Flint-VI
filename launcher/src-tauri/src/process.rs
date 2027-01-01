@@ -25,7 +25,7 @@ mod diagnose;
 use diagnose::*;
 mod environment;
 #[cfg(windows)]
-mod native;
+pub(crate) mod native;
 #[cfg(windows)]
 pub(crate) use native::EXE as NATIVE_EXE;
 use crate::platform::LaunchContext;
@@ -129,10 +129,10 @@ mod tests_linux;
 #[cfg(windows)]
 pub(crate) fn benchmark_command(mut config: Config) -> Result<Command> {
     config.validate()?;
-    // VIrage measures the normal renderer. It has no way into the other one.
-    config.launch.renderer = config::RENDERERS[0].into();
+    // VIrage has no way into Native, which plays the game on Windows. Its page
+    // is not shown there, and this stays the command of the core it can measure.
     let ctx = LaunchContext::new(&mut config, Kind::Play)?;
     let root = runtime_dir(&config.paths.larp_exe)?;
     configure_for_vendor(&mut config, Kind::Play, crate::hardware::detect().vendor_id)?;
-    planned(&ctx, &config, &root, Kind::Play, false)
+    plan::core_command(&ctx, &config, &root)
 }

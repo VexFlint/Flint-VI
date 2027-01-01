@@ -1998,14 +1998,13 @@ pub fn require_gameplay_device() -> Result<(), &'static str> {
 struct DeviceFailure {
     error: windows::core::Error,
     missing_barriers: bool,
-    startup_limit: Option<&'static str>,
     /// What the native renderer needs and the adapter does not offer, as `capabilities.rs` words it.
     lacking: Vec<&'static str>,
 }
 
 impl From<windows::core::Error> for DeviceFailure {
     fn from(error: windows::core::Error) -> Self {
-        Self { error, missing_barriers: false, startup_limit: None, lacking: Vec::new() }
+        Self { error, missing_barriers: false, lacking: Vec::new() }
     }
 }
 
@@ -2015,16 +2014,13 @@ impl DeviceFailure {
     // specific rejection. A usable adapter still wins over any errors.
     fn remember(self, last: &mut Option<Self>) {
         let sdk = |e: &Self| e.error.code().0 as u32 == 0x887e_0003;
-        let specific = |e: &Self| e.startup_limit.is_some() || !e.lacking.is_empty();
+        let specific = |e: &Self| !e.lacking.is_empty();
         if !last.as_ref().is_some_and(|e| sdk(e) || (specific(e) && !sdk(&self))) {
             *last = Some(self);
         }
     }
 
     fn startup_message(&self) -> String {
-        if let Some(reason) = self.startup_limit {
-            return reason.into();
-        }
         match self.error.code().0 as u32 {
             0x887e_0003 => "The D3D12 SDK version configuration of the host exe is invalid. (0x887E0003)".into(),
             0x887a_0004 if self.missing_barriers =>
@@ -2114,31 +2110,20 @@ mod device_startup_tests {
 
     #[cfg(feature = "packmaker")]
     #[test]
-    fn native_startup_limit_preserves_other_devices_and_sdk_errors() {
+    fn preparation_tries_a_radeon_rx_6000_like_any_other_card() {
         let mut desc = DXGI_ADAPTER_DESC1 { VendorId: 0x1002, ..Default::default() };
         for (c, unit) in desc.Description.iter_mut().zip("Radeon RX 6700 XT".encode_utf16()) {
             *c = unit;
         }
         let other = DXGI_ADAPTER_DESC1 { VendorId: 0x10de, ..Default::default() };
-        let allow = |_: &u32, vendor, _| Ok((vendor, false));
-        let picked = try_adapters(vec![(1, desc)], HostUse::Gameplay, allow).ok().unwrap();
-        assert_eq!(picked.0, 0x1002);
-
-        let prepare = HostUse::ShaderPreparation;
-        let picked = try_adapters(vec![(1, desc), (2, other)], prepare, |id, vendor, usage| {
-            assert_eq!(*id, 2, "the blocked GPU must not reach device creation");
-            allow(id, vendor, usage)
-        });
-        assert_eq!(picked.ok().unwrap().0, 0x10de);
-        let rejected = |code| {
-            try_adapters::<_, ()>(vec![(1, desc), (2, other)], prepare, |id, _, _| {
-                assert_eq!(*id, 2);
-                Err(failure(code))
-            }).err().unwrap()
-        };
-        let message = rejected(0x8000_4005).startup_message();
-        assert!(message.contains("RX 6000") && message.contains("Legacy"));
-        assert_eq!(rejected(0x887e_0003).error.code().0 as u32, 0x887e_0003);
+        for usage in [HostUse::Gameplay, HostUse::ShaderPreparation] {
+            let picked = try_adapters(vec![(1, desc), (2, other)], usage, |_, vendor, _| Ok((vendor, false)));
+            assert_eq!(picked.ok().unwrap().0, 0x1002);
+            let picked = try_adapters(vec![(1, desc), (2, other)], usage, |id, vendor, _| {
+                if *id == 1 { Err(failure(0x8000_4005)) } else { Ok((vendor, false)) }
+            });
+            assert_eq!(picked.ok().unwrap().0, 0x10de, "the next card follows one that fails");
+        }
     }
 
     #[test]
@@ -2206,15 +2191,6 @@ fn try_adapters<A, D>(
 ) -> Result<(D, A, DXGI_ADAPTER_DESC1), DeviceFailure> {
     let mut last_error = None;
     let usable = adapters.into_iter().filter_map(|(adapter, desc)| {
-        #[cfg(feature = "packmaker")]
-        if usage == HostUse::ShaderPreparation
-            && let Some(reason) = native_capabilities::native_startup_limit(desc.VendorId, &desc.Description)
-        {
-            tracing::warn!(vendor = desc.VendorId, device = desc.DeviceId, reason, "host device: skipping unsupported native adapter");
-            let error = windows::core::Error::new(DXGI_ERROR_UNSUPPORTED, reason);
-            DeviceFailure { startup_limit: Some(reason), ..DeviceFailure::from(error) }.remember(&mut last_error);
-            return None;
-        }
         match probe(&adapter, desc.VendorId, usage) {
             Ok((device, integrated)) => Some(((device, adapter, desc), integrated)),
             Err(error) => {
@@ -2764,7 +2740,6 @@ fn check_barrier_support(query: windows::core::Result<bool>) -> Result<(), Devic
              the layer requires",
         ),
         missing_barriers: true,
-        startup_limit: None,
         lacking: Vec::new(),
     })
 }

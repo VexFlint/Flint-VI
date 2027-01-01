@@ -2,7 +2,7 @@ pub(crate) use super::pagefile::check_pagefile;
 use crate::{
     config::Config,
     pcsetup::{
-        Check, Facts, Status, check_game_files, check_preset, check_shader_replace, cpu_check,
+        Check, Facts, Status, check_game_files, check_preset, cpu_check,
         setup_runner,
     },
     process::command,
@@ -182,8 +182,10 @@ const MIN_NVIDIA_DRIVER: (u32, u32) = (572, 16);
 // Checks
 // ---------------------------------------------------------------------------
 
-#[cfg(windows)]
-const GPU_PREFS_SUBKEY: &str = r"Software\Microsoft\DirectX\UserGpuPreferences";
+/// Shown only where Native does not run: Play says the same and starts nothing.
+fn check_windows(os: &str) -> Option<Check> {
+    crate::process::native::refused(os).map(|why| Check::new("windows", "Windows", Status::Bad, why))
+}
 
 pub(crate) fn check_gpu(facts: &Facts) -> Check {
     let title = "Graphics card";
@@ -193,6 +195,13 @@ pub(crate) fn check_gpu(facts: &Facts) -> Check {
     let vram = format!("{} \u{b7} {:.0} GB VRAM", facts.gpu, facts.vram_gb);
     match facts.vendor {
         0x10de => Check::new("gpu", title, Status::Ok, vram),
+        // Native may end at the start on these. Say so, and let it try.
+        0x1002 if crate::hardware::architecture(Some(&facts.gpu)) == "rdna2" => Check::new(
+            "gpu",
+            title,
+            Status::Warn,
+            format!("{vram} \u{b7} Radeon RX 6000 cards may crash at the start in this beta"),
+        ),
         0x1002 => Check::new(
             "gpu",
             title,
@@ -239,127 +248,10 @@ pub(crate) fn check_nvprofile(facts: &Facts, exe: &Path, root: &Path) -> Option<
 pub(crate) fn nvprofile_check(code: Option<i32>) -> Check {
     let title = "NVIDIA shader cache profile";
     match code {
-        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for flint-vi.exe (fewer 0x887A0005 device resets)."),
+        Some(0) => Check::new("nvprofile", title, Status::Ok, "The driver's shader heap is raised for flint-vi-native.exe (fewer 0x887A0005 device resets)."),
         Some(2) => Check::new("nvprofile", title, Status::Warn, "The driver's shader heap is at its default 512 MB: 8 GB cards can hit 0x887A0005 device resets.")
             .fix("Apply NVIDIA profile", true, false),
         _ => Check::new("nvprofile", title, Status::Info, "Could not be checked."),
-    }
-}
-
-// Registry value names are full executable paths. Let Windows match them
-// case-insensitively without a round trip through the console code page.
-#[cfg(windows)]
-pub(crate) fn gpu_pref_value(exe: &Path) -> Result<String> {
-    use windows::Win32::{
-        Foundation::ERROR_FILE_NOT_FOUND,
-        System::Registry::{HKEY_CURRENT_USER, RRF_RT_REG_SZ, RegGetValueW},
-    };
-    use windows::core::HSTRING;
-
-    let key = HSTRING::from(GPU_PREFS_SUBKEY);
-    let name = HSTRING::from(exe.as_os_str());
-    let mut size = 0u32;
-    // SAFETY: both names are NUL-terminated. No data buffer on the size query.
-    let status = unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &name,
-            RRF_RT_REG_SZ,
-            None,
-            None,
-            Some(&mut size),
-        )
-    };
-    if status == ERROR_FILE_NOT_FOUND {
-        return Ok(String::new());
-    }
-    status.ok()?;
-    // Allow room for Windows to terminate a stored string missing its final NUL.
-    let mut data = vec![0u16; (size as usize).div_ceil(2) + 1];
-    size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
-    // SAFETY: size is the writable byte capacity of the UTF-16 buffer.
-    unsafe {
-        RegGetValueW(
-            HKEY_CURRENT_USER,
-            &key,
-            &name,
-            RRF_RT_REG_SZ,
-            None,
-            Some(data.as_mut_ptr().cast()),
-            Some(&mut size),
-        )
-        .ok()?;
-    }
-    data.truncate(size as usize / 2);
-    Ok(String::from_utf16(&data)?.trim_end_matches('\0').to_owned())
-}
-
-pub(crate) fn gpu_preference(field: &str) -> Option<&str> {
-    let (key, value) = field.split_once('=')?;
-    key.trim()
-        .eq_ignore_ascii_case("GpuPreference")
-        .then(|| value.trim())
-}
-
-// The same REG_SZ can contain other graphics settings for this executable.
-#[cfg(any(windows, test))]
-pub(crate) fn high_performance_value(current: &str) -> String {
-    let mut value = String::from("GpuPreference=2;");
-    for field in current.split(';') {
-        if !field.trim().is_empty() && gpu_preference(field).is_none() {
-            value.push_str(field);
-            value.push(';');
-        }
-    }
-    value
-}
-
-#[cfg(windows)]
-pub(crate) fn set_gpu_pref_high(exe: &Path) -> Result<()> {
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, REG_SZ, RegSetKeyValueW};
-    use windows::core::HSTRING;
-
-    let value = high_performance_value(&gpu_pref_value(exe)?);
-    let data: Vec<u16> = value.encode_utf16().chain([0]).collect();
-    let size = u32::try_from(std::mem::size_of_val(data.as_slice()))?;
-    // SAFETY: names and REG_SZ are NUL-terminated, and size includes the terminator.
-    unsafe {
-        RegSetKeyValueW(
-            HKEY_CURRENT_USER,
-            &HSTRING::from(GPU_PREFS_SUBKEY),
-            &HSTRING::from(exe.as_os_str()),
-            REG_SZ.0,
-            Some(data.as_ptr().cast()),
-            size,
-        )
-        .ok()?;
-    }
-    Ok(())
-}
-
-pub(crate) fn check_gpu_preference(facts: &Facts, exe: &Path) -> Option<Check> {
-    if facts.adapters < 2 {
-        return None;
-    }
-    Some(gpu_pref_check(gpu_pref_value(exe).as_deref().ok()))
-}
-
-pub(crate) fn gpu_pref_check(value: Option<&str>) -> Check {
-    let title = "GPU used by flint-vi.exe";
-    let Some(value) = value else {
-        return Check::new("gpupref", title, Status::Info, "Could not be checked.");
-    };
-    if value.split(';').find_map(gpu_preference) == Some("2") {
-        Check::new("gpupref", title, Status::Ok, "Set to High performance.")
-    } else {
-        Check::new(
-            "gpupref",
-            title,
-            Status::Warn,
-            "This PC has more than one GPU. Windows may run the game on the integrated one (very slow, or 0xC0000409 crashes).",
-        )
-        .fix("Use High performance GPU", false, false)
     }
 }
 
@@ -804,6 +696,7 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
     let facts = facts(setup_runner(&config.paths.larp_exe).ok());
     let procs = processes();
     let mut checks = vec![check_gpu(&facts)];
+    checks.extend(check_windows(&crate::hardware::detect().os));
     checks.extend(check_driver(&facts));
     checks.extend(check_dxr(&facts, setup_runner(&config.paths.larp_exe).ok()));
     checks.extend(check_preset(&facts, console, texture));
@@ -815,11 +708,9 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
             checks.extend(check_nvprofile(&facts, exe, root));
         }
         checks.extend(super::driver_cache::check(&facts, &config.paths.cache_dir));
-        checks.extend(check_gpu_preference(&facts, exe));
     }
     checks.extend(check_hags(&facts));
     checks.push(check_game_files(&config.paths.game_dir));
-    checks.push(check_shader_replace(config, root));
     checks.extend(crate::pcsetup::check_ray_tracing(&config.paths.data_dir));
     checks.push(check_controllers(&procs));
     checks.extend(check_overlays(&procs));
@@ -832,7 +723,6 @@ pub(crate) fn run_checks(config: &Config, root: &Path, console: &str, texture: &
 pub(crate) enum SetupFix<'a> {
     Hags,
     NvProfile(&'a Path),
-    GpuPref(&'a Path),
     Shaders,
 }
 
@@ -843,7 +733,6 @@ pub(crate) fn setup_fix<'a>(id: &str, exe: &'a Path) -> Result<SetupFix<'a>> {
         "pagefile" | "dxr" => bail!("Review this change in System first."),
         "hags" => Ok(SetupFix::Hags),
         "nvprofile" => Ok(SetupFix::NvProfile(setup_runner(exe)?)),
-        "gpupref" => Ok(SetupFix::GpuPref(setup_runner(exe)?)),
         "shaders" => Ok(SetupFix::Shaders),
         other => bail!("Nothing to apply for {other}"),
     }
@@ -874,10 +763,6 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
                 )
             }
         }
-        SetupFix::GpuPref(exe) => {
-            set_gpu_pref_high(exe).context("Windows refused the GPU preference.")?;
-            Ok("flint-vi.exe uses the High performance GPU from its next start.".into())
-        }
         SetupFix::Shaders => crate::pcsetup::shaders::clean_shaders(config, root),
     }
 }
@@ -885,6 +770,13 @@ pub(crate) fn apply(id: &str, config: &Config, root: &Path) -> Result<String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn an_older_windows_is_named_before_play_refuses_it() {
+        let check = check_windows("Windows 11 · 10.0.22631").unwrap();
+        assert_eq!((check.id, check.status), ("windows", Status::Bad));
+        assert!(check_windows("Windows 11 · 10.0.26100").is_none());
+    }
 
     #[test]
     fn busy_nvidia_profile_check_stays_visible_without_running_the_core() {

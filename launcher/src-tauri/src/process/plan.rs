@@ -90,7 +90,7 @@ fn planned_with_writes(
         let mut child = build(ctx, config, root, kind, warp.as_deref(), write, display)?;
         append_action_args(&mut child, config, kind, translate);
         #[cfg(windows)]
-        if native::chosen(config, kind) {
+        if native::runs(kind) {
             return native::command(&child, config, root, kind);
         }
         Ok(child)
@@ -103,6 +103,15 @@ fn planned_with_writes(
         }
     }
     create(write)
+}
+
+/// Play with the core itself (`flint-vi.exe`). Only the VIrage benchmark still asks for it.
+#[cfg(windows)]
+pub(super) fn core_command(ctx: &LaunchContext, config: &Config, root: &Path) -> Result<Command> {
+    let display = crate::displays::output(config);
+    let mut child = build(ctx, config, root, Kind::Play, ctx.warp().as_deref(), true, display)?;
+    append_action_args(&mut child, config, Kind::Play, false);
+    Ok(child)
 }
 
 #[cfg(windows)]

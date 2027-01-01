@@ -80,7 +80,7 @@ test('prepared shaders are still ready after the launcher is started again', () 
   for (const change of [
     s => { s.boot.appVersion = '1.0.1' }, s => { s.hardware.driverVersion = '2' }, s => { s.hardware.gpu = 'Other' },
     s => { s.hardware = undefined }, s => { s.config.paths.cacheDir = 'moved' }, s => { s.values.depth_of_field = 'off' },
-    s => { s.pathStates.cacheDir.state = 'missing' }, s => { s.beginPreparation() }, s => { s.config.launch.renderer = 'native' },
+    s => { s.pathStates.cacheDir.state = 'missing' }, s => { s.beginPreparation() },
   ]) {
     const s = fixture(true, prepared())
     change(s)

@@ -2,13 +2,13 @@
 
 This path runs the title's x86-64 program with Hustler's Windows services, input, audio and direct D3D12 renderer. Both paths already execute x86-64 on the CPU. Native rendering records from engine state and uses an offline shader pack. The native game has no dependency on the old GPU replay or shader translator crates. Shader preparation still needs those crates. See [credits and changes](NOTICE.md), [system](docs/PC_SYSTEM.md) and [renderer](docs/PC_RENDER.md). The latter two describe upstream internals. Use the instructions below for Flint.
 
-Use **Legacy** on Radeon RX 6000 and RX 7000. The desktop launcher blocks native play there by default. On RX 9000 two players ran it without a hang since rays into unbuilt structures are left out. The hosted renderer accepts the upstream tester override. The separate desktop native action does not forward custom environment variables. Standalone preparation and play skip RX 6000 cards when selecting a GPU. If another GPU meets the native requirements, the helper can use it instead. The Windows version check remains in the desktop launcher.
+On Windows the desktop launcher always plays with Native. No card is refused by its name: what the device can do decides. RX 6000 cards may crash at the start. The launcher asks for Windows 11 24H2 or newer.
 
-The desktop **Renderer** setting uses the installed native package, shared player data and launcher-managed preparation. The separate **Play native (Series X)** command below still uses its own prepared files and saves. Select **Legacy** before using regular **Play** to return to the other renderer.
+The desktop launcher uses the installed native package, shared player data and launcher-managed preparation. The separate **Play native (Series X)** command below still uses its own prepared files and saves.
 
 ## Build and install
 
-Use a separate test installation. Windows 10 22H2 or newer, a supported copy of the title (build 1.0.2.1), current drivers, shader model 6.6, binding tier 3, tiled resources tier 2, mesh shaders, enhanced barriers and DXR 1.1 are required. Hustler targets RTX 30 or RX 7000 and newer. The Legacy renderer remains available for other configurations. Before Windows 11 24H2 shader preparation uses the Direct3D runtime of the package. Path tracing is not available. No performance gain or visual parity has been established.
+Use a separate test installation. Windows 10 22H2 or newer, a supported copy of the title (build 1.0.2.1), current drivers, shader model 6.6, binding tier 3, tiled resources tier 2, mesh shaders, enhanced barriers and DXR 1.1 are required. Hustler targets RTX 30 or RX 7000 and newer. Before Windows 11 24H2 shader preparation uses the Direct3D runtime of the package. Path tracing is not available. No performance gain or visual parity has been established.
 
 Use an x64 Visual Studio C++ developer shell with the Windows SDK, Rust 1.98.1, Python 3 and a current DirectX Shader Compiler. Put dxc.exe on PATH or set DXC to its absolute path. In the native source directory, run the following commands. The first command populates the local Cargo cache if needed.
 
@@ -242,7 +242,7 @@ For a 32:9 screen, select 3840x1080 or 5120x1440 in the launcher, or pass `--res
 
 To use the display size, select Auto and enable Ultrawide, or pass `--resolution auto --ultrawide` to standalone play. Auto with Ultrawide reads `ultrawide/uw-options.ini` under the installation for hosted play or the Native data folder for standalone play. A fixed size in that file overrides detection. Explicit presets skip this file. If the title or memory budget cannot support the requested patches, check the log for the fallback and choose a supported preset.
 
-To roll back, close the game, select **Legacy** in **Settings → Graphics → Renderer** and launch without `--native`. Keep player data and backups. The standalone test path stores its saves separately. The hosted renderer uses the desktop data folder.
+To roll back, close the game and install an earlier release. Keep player data and backups. The standalone test path stores its saves separately. The hosted renderer uses the desktop data folder.
 
 ## Contributor verification
 

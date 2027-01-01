@@ -10,9 +10,11 @@ function preparationPaths(): string {
 function preparationInputs(profile = state.config.launch.console): string {
   const effects = ['depth_of_field', 'vignette', 'aim_vignette', 'dark_edges', 'heat_haze']
   const { launch } = state.config
+  // Native, the engine on Windows, has one way to prepare, for the chosen console.
+  if (state.boot.platform?.profile === true) return JSON.stringify([preparationPaths(), profile, ...effects.map(key => state.values[key])])
   // Balanced and Full prepare pipelines for one console (`--console`). Fast has none.
   return JSON.stringify([preparationPaths(), launch.prepareMode, launch.prepareMode === 'fast' ? null : profile,
-    ...effects.map(key => state.values[key]), ...(launch.renderer === 'native' ? ['native'] : [])])
+    ...effects.map(key => state.values[key])])
 }
 
 let activeInputs: { paths: string; settings: string; profile: string } | undefined

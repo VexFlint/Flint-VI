@@ -236,15 +236,8 @@ impl Runner {
         let nvidia = configure_for_vendor(&mut config, kind, vendor)?;
         self.check_cancelled()?;
         #[cfg(windows)]
-        if native::chosen(&config, kind)
-            && let Some(why) = native::refused(
-                &hardware.arch,
-                &hardware.os,
-                config::custom_env(&config.launch.custom_env)
-                    .unwrap_or_default()
-                    .iter()
-                    .any(|(name, value)| name == native::ANY_RADEON && value == "1"),
-            )
+        if native::runs(kind)
+            && let Some(why) = native::refused(&hardware.os)
         {
             anyhow::bail!(why);
         }
@@ -260,9 +253,9 @@ impl Runner {
         };
         self.check_cancelled()?;
         #[cfg(windows)]
-        if kind == Kind::Play && native::chosen(&config, kind) {
+        if kind == Kind::Play {
             crate::save_import::before_native(&config.paths.data_dir)
-                .context("Your saves could not be backed up, so the native renderer was not started. Free up space on their drive or choose Normal under Settings → Graphics → Renderer.")?;
+                .context("Your saves could not be backed up, so the game was not started. Free up space on their drive.")?;
         }
         // Whichever engine runs next, the last change made in PengVIn's menu counts, also
         // when the launcher was gone by the time that game ended.
@@ -322,13 +315,15 @@ impl Runner {
             history: self.history.clone(),
             attempt,
         };
+        // What the command starts: on Windows that is Native, not the core.
+        let program = PathBuf::from(first.get_program());
         thread::spawn(move || {
             // Dropped before the operation is released, even on a panic.
             let _ends = ends;
             output.note(format!(
                 "{} • {}",
                 kind.label(),
-                pengvin.as_ref().unwrap_or(&config.paths.larp_exe).display()
+                program.display()
             ));
             if let Some(note) = crate::window_state::recovery_profile_note() {
                 output.note(note);
@@ -452,9 +447,9 @@ impl Runner {
                             }
                             #[cfg(windows)]
                             if let Some(crash) = &mut crash
-                                && native::chosen(&config, kind)
+                                && native::runs(kind)
                             {
-                                crash.step_before_report(crash::NATIVE_STEP);
+                                crash.ask_for_report();
                             }
                             output.status.startup_error = startup_error;
                             output.status.crash = crash;
@@ -507,7 +502,7 @@ impl Runner {
             return self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize, false);
         }
         #[cfg(windows)]
-        if native::chosen(config, kind) {
+        if native::runs(kind) {
             native::ensure_there(root)?;
         }
         if apply_truekeys_compat(
@@ -525,7 +520,8 @@ impl Runner {
                 .unwrap()
                 .adjusted(output.attempt, "LARP_MOUSE_RAW_THREAD=0 (TrueKeys)");
         }
-        if matches!(kind, Kind::Play | Kind::Shaders) {
+        // Native reads no shader replacements.
+        if !cfg!(windows) && matches!(kind, Kind::Play | Kind::Shaders) {
             crate::pcsetup::repair_bundled_promoted_sidecars(config, root);
             warn_foreign_shaders(config, root, output);
             warn_shader_pack_mismatch(config, root, output);
@@ -543,7 +539,7 @@ impl Runner {
             }
         }
         #[cfg(windows)]
-        let native = native::chosen(config, kind);
+        let native = native::runs(kind);
         #[cfg(not(windows))]
         let native = false;
         let report = self.execute(

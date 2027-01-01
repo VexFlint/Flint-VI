@@ -108,7 +108,6 @@ Turn HDR on in your system's display settings first, then in **Settings → Disp
 | `MSVCP140.dll` / `VCRUNTIME140.dll` missing | Install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe). It is not in the zip. |
 | Input does nothing at startup | Shaders are still compiling: wait for the bar at the top. For a DualSense, close Steam and DS4Windows. |
 | Textures or models arrive late | Keep the game on an internal SSD; USB drives stream too slowly. |
-| Laptop or PC with integrated graphics | In **Windows Settings > System > Display > Graphics**, add `bin\flint-vi.exe` and set it to **High performance**. |
 | NVIDIA: device removed after the loading screen | Run once from an Administrator PowerShell in the Flint-VI folder: `.\bin\flint-vi.exe nv-profile` (sets the NVIDIA driver shader heap). |
 | Linux: `umu-run` is missing | Install `umu-launcher` from your distribution, then run `./linux/setup.sh --check`. |
 | Linux: the scripts and the launcher show different saves | An install from before the `flint` folders keeps using `~/.local/share/larp`. Import those saves in the launcher (**Saves**), or keep using the scripts. |
@@ -120,7 +119,7 @@ Get the log from the launcher (**System → Logs → Open Logs Folder**). The Li
 ## What Flint-VI adds to VODKA
 
 - **Flint-Launcher** for Windows and Linux: updates and rollback from inside it, recommended settings by VRAM and RAM, and no automatic downloads.
-- **Ray Regeneration (AMD), experimental:** AMD's denoiser for ray-traced reflections, on Radeon RX 9000 cards. Off by default, in **Settings → Graphics → Experimental** and `F10`.
+- **Ray Regeneration (AMD), experimental:** AMD's denoiser for ray-traced reflections, on Radeon RX 9000 cards. Linux only for now. Off by default, in **Settings → Graphics → Experimental** and `F10`.
 - **Linux scripts:** `--hd`, `--2k` and `--4k` (with `gamescope` when the screen is smaller), `--light` and `--4gb`, shader preparation, Proton selection by card, and Proton's `SDL3.dll` for controllers.
 - **Light mode (Linux scripts)** starts Series S at 1080p with `F10` defaults you can still change, and never overwrites the settings of your normal mode.
 - **"Exit Game" in the pause menu.**

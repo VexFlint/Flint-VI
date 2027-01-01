@@ -236,6 +236,7 @@ enum SidecarRepair {
 }
 
 impl SidecarRepair {
+    #[cfg_attr(windows, allow(dead_code))] // For Linux: Native reads no shader replacements and picks its card itself.
     fn note(&self) -> Option<String> {
         match self {
             Self::Nothing | Self::Restored(_) => None,
@@ -426,6 +427,7 @@ pub(crate) fn shader_pack_warning(config: &Config, root: &Path, launcher_build: 
 
 // Keep the existing foreign-file cleanup separate. Damaged shipped files
 // need to be restored, never offered to the user as safe to delete.
+#[cfg_attr(windows, allow(dead_code))] // For Linux: Native reads no shader replacements and picks its card itself.
 pub(crate) fn check_shader_replace(config: &Config, root: &Path) -> Check {
     let dir = root.join("shader-replace");
     let launcher_build = env!("VODKA_BUILD_ID");
@@ -570,6 +572,7 @@ pub(crate) struct Facts {
     pub(crate) nvidia_driver: Option<(u32, u32)>,
     /// Hardware (non-software) adapters.
     #[cfg(windows)]
+    #[cfg_attr(windows, allow(dead_code))] // For Linux: Native reads no shader replacements and picks its card itself.
     pub(crate) adapters: usize,
     /// LUID of the card shown by PC Setup (low part, high part).
     #[cfg(windows)]
@@ -780,7 +783,7 @@ mod tests {
             Path::new("relative.exe"),
         ] {
             assert!(setup_runner(exe).is_err(), "{}", exe.display());
-            for id in ["nvprofile", "gpupref"] {
+            for id in ["nvprofile"] {
                 assert!(setup_fix(id, exe).is_err(), "{id}: {}", exe.display());
             }
         }
@@ -803,29 +806,6 @@ mod tests {
         let exe = runner.as_path();
         assert_eq!(setup_runner(exe).unwrap(), exe);
         assert!(matches!(setup_fix("nvprofile", exe), Ok(SetupFix::NvProfile(p)) if p == exe));
-        assert!(matches!(setup_fix("gpupref", exe), Ok(SetupFix::GpuPref(p)) if p == exe));
-    }
-
-    #[test]
-    fn gpu_preference_matches_whole_fields_and_preserves_other_settings() {
-        let current = "AutoHDREnable=1;GpuPreference=1;Other=ゲーム;GpuPreference=1;";
-        let updated = high_performance_value(current);
-        assert_eq!(updated, "GpuPreference=2;AutoHDREnable=1;Other=ゲーム;");
-        assert_eq!(high_performance_value(&updated), updated);
-        assert_eq!(high_performance_value(""), "GpuPreference=2;");
-        for value in [updated.as_str(), "Other=1;gpupreference=2"] {
-            let check = gpu_pref_check(Some(value));
-            assert_eq!((check.status, check.fix), (Status::Ok, None));
-        }
-        for value in ["", current, "GpuPreference=20;", "OtherGpuPreference=2;"] {
-            let check = gpu_pref_check(Some(value));
-            assert_eq!(
-                (check.status, check.fix),
-                (Status::Warn, Some("Use High performance GPU"))
-            );
-        }
-        let unreadable = gpu_pref_check(None);
-        assert_eq!((unreadable.status, unreadable.fix), (Status::Info, None));
     }
 
     #[test]
@@ -891,6 +871,10 @@ mod tests {
         assert_eq!(check.status, Status::Info);
         assert!(check.fix.is_none());
         assert!(check_driver(&facts).is_none());
+        for (gpu, status) in [("AMD Radeon RX 6700 XT", Status::Warn), ("AMD Radeon RX 7900 XTX", Status::Info), ("AMD Radeon RX 9070 XT", Status::Info)] {
+            let facts = Facts { gpu: gpu.into(), ..Facts { vendor: 0x1002, vram_gb: 12., ..Facts::default() } };
+            assert_eq!(check_gpu(&facts).status, status, "{gpu}");
+        }
     }
 
     #[test]

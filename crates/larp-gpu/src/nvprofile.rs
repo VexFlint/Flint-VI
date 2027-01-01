@@ -249,10 +249,9 @@ fn ok(status: i32, call: &str) -> Result<(), Refused> {
     if status == 0 { Ok(()) } else { Err(Refused { why: format!("{call}: status {status}"), status }) }
 }
 
-/// Has the bit in the setting of this program's profile (the module's
+/// Has the bit in the setting of the profile of the program at `path` (the module's
 /// comment), through `api`.
-fn write(api: &Api) -> Result<Done, Refused> {
-    let path = std::env::current_exe().map_err(|e| format!("the program's path: {e}"))?;
+fn write(api: &Api, path: &std::path::Path) -> Result<Done, Refused> {
     let file = path.file_name().and_then(|n| n.to_str()).ok_or("the program's file name is not text")?;
     let mut full = path.to_str().and_then(text).ok_or("the program's path does not fit an NVAPI string")?;
     let name = text(file).ok_or("the program's file name does not fit an NVAPI string")?;
@@ -341,6 +340,14 @@ pub enum Outcome {
 /// Has the bit in this program's profile (the module's comment), saying
 /// what was found or done.
 pub fn ensure() -> Outcome {
+    match std::env::current_exe() {
+        Ok(path) => ensure_for(&path),
+        Err(e) => Outcome::Refused { why: format!("the program's path: {e}"), needs_administrator: false },
+    }
+}
+
+/// [`ensure`] for the program at `path`, which need not be there: the driver goes by its file name.
+fn ensure_for(path: &std::path::Path) -> Outcome {
     // GPU unit tests can create a real host. Keep the test executable out
     // of the driver's settings database (hodenbaer #1496, 15fe5a33).
     if cfg!(test) {
@@ -353,7 +360,7 @@ pub fn ensure() -> Outcome {
         Ok(api) => api,
         Err(why) => return Outcome::NotHere(why),
     };
-    match write(&api) {
+    match write(&api, path) {
         Ok(Done { added: false, before, now }) if before == now => Outcome::Set(now),
         Ok(done) => Outcome::Written(done),
         Err(Refused { why, status }) => Outcome::Refused { why, needs_administrator: status == INVALID_USER_PRIVILEGE },
@@ -401,13 +408,39 @@ pub(crate) fn apply() {
     }
 }
 
-/// `flint-vi.exe nvprofile`: [`ensure`], said in one line on standard output. The
+/// The program that plays on Windows (made by `native/apps/launcher`). Its folder
+/// changes with each preparation, its name does not.
+const NATIVE: &str = "flint-vi-native.exe";
+
+/// `flint-vi.exe nvprofile`: [`ensure`] for this program and for [`NATIVE`], each
+/// said in one line on standard output, so that one approval covers both. The
 /// exit code: 0 the setting is set (now or before), 1 a step failed, 2 the
 /// write needs administrator rights, 3 nothing to do here (no NVIDIA
 /// driver settings).
 pub fn command() -> i32 {
-    let path = std::env::current_exe().map_or_else(|_| "this program".to_owned(), |p| p.display().to_string());
-    match ensure() {
+    let Ok(path) = std::env::current_exe() else {
+        println!("NVIDIA driver profile: this program's path is not known");
+        return 1;
+    };
+    worst([path.with_file_name(NATIVE), path].map(|path| report(&path)))
+}
+
+/// Administrator rights come first: with them the other step may work too.
+fn worst(codes: [i32; 2]) -> i32 {
+    [2, 1, 0].into_iter().find(|code| codes.contains(code)).unwrap_or(3)
+}
+
+#[test]
+fn one_program_without_the_setting_is_enough_to_say_so() {
+    for (codes, want) in [([0, 0], 0), ([2, 0], 2), ([0, 2], 2), ([1, 2], 2), ([1, 0], 1), ([3, 3], 3)] {
+        assert_eq!(worst(codes), want, "{codes:?}");
+    }
+}
+
+fn report(path: &std::path::Path) -> i32 {
+    let outcome = ensure_for(path);
+    let path = path.display();
+    match outcome {
         Outcome::NotHere(why) => {
             println!("NVIDIA driver profile: nothing to set here ({why})");
             3
