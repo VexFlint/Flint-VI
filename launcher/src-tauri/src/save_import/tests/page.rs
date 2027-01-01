@@ -168,7 +168,6 @@ fn manual_and_update_backups_preserve_dates_and_do_not_migrate_config() {
     assert_eq!(backup::list(&title).unwrap().len(), 3);
 }
 
-#[cfg(windows)]
 #[test]
 fn saves_are_copied_before_the_native_renderer_and_only_if_they_changed() {
     let temp = tempfile::tempdir().unwrap();
@@ -192,6 +191,29 @@ fn saves_are_copied_before_the_native_renderer_and_only_if_they_changed() {
     write(&title.join(LEGACY), b"broken by an experiment");
     backup::restore(&title, &list[0].id).unwrap();
     assert_eq!(fs::read(title.join(LEGACY)).unwrap(), b"two");
+}
+
+#[test]
+fn only_copies_made_before_a_start_are_limited() {
+    let temp = tempfile::tempdir().unwrap();
+    let data = temp.path().join("data");
+    let title = data.join(TITLE);
+    write(&title.join(LEGACY), b"first");
+    let kept = [Reason::Manual, Reason::Update("0.7.0".into()), Reason::Import("PC".into())]
+        .map(|reason| backup::snapshot(&title, reason).unwrap().id);
+    for session in 0..backup::NATIVE_KEPT + 3 {
+        write(&title.join(LEGACY), format!("session {session}").as_bytes());
+        before_native(&data).unwrap();
+    }
+    let list = backup::list(&title).unwrap();
+    assert!(kept.iter().all(|id| list.iter().any(|b| b.id == *id)));
+    let native: Vec<_> = list.iter().filter(|b| b.reason == "Before the native renderer").collect();
+    assert_eq!((list.len(), native.len()), (kept.len() + backup::NATIVE_KEPT, backup::NATIVE_KEPT));
+    // The newest are the ones that stay, and nothing is left of the others.
+    let oldest = fs::read(native[native.len() - 1].path.parent().unwrap().join(LEGACY)).unwrap();
+    assert_eq!(oldest, b"session 3");
+    let folders = fs::read_dir(&title).unwrap().filter(|e| e.as_ref().unwrap().file_name().to_string_lossy().starts_with("saves-backup")).count();
+    assert_eq!(folders, list.len());
 }
 
 #[test]

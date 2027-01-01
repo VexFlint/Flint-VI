@@ -1,13 +1,17 @@
 //! Backups live beside the active tree on the same filesystem:
 //! <data>/7952987A/saves-backup-v1-<Unix nanoseconds>/{backup.json,saves/}.
 //! Old saves-backup-<Unix nanoseconds> directories contain the tree directly.
-//! Nothing here deletes a backup.
+//! Only the copies made before a start of the game are limited, to the newest
+//! [`NATIVE_KEPT`]. Nothing here deletes any other backup.
 
 use super::*;
 
 const PREFIX: &str = "saves-backup-v1-";
 const LEGACY: &str = "saves-backup-";
 const RECORD: &str = "backup.json";
+/// One is made for every session that changed the saves.
+#[cfg(any(windows, test))]
+pub(super) const NATIVE_KEPT: usize = 20;
 
 #[derive(Debug, Serialize, Deserialize)]
 struct Record {
@@ -155,7 +159,7 @@ pub(crate) fn before_update(base: &Path, version: &str) -> Result<()> {
 
 /// The native renderer plays with the same saves and is an experiment. They are
 /// copied before each start, unless the last such copy is the same.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 pub(crate) fn before_native(data_dir: &Path) -> Result<()> {
     let title = crate::config::absolute(data_dir)?.join(TITLE);
     let saves = title.join("saves");
@@ -163,16 +167,24 @@ pub(crate) fn before_native(data_dir: &Path) -> Result<()> {
         return Ok(());
     }
     let reason = Reason::Native.description();
-    let last = list(&title)?.into_iter().find(|b| b.reason == reason);
-    if last.is_some_and(|b| same_tree(&saves, &b.path).unwrap_or(false)) {
+    let of_native = || Ok::<_, anyhow::Error>(list(&title)?.into_iter().filter(|b| b.reason == reason));
+    if of_native()?.next().is_some_and(|b| same_tree(&saves, &b.path).unwrap_or(false)) {
         return Ok(());
     }
     snapshot(&title, Reason::Native)?;
+    // (An old copy that does not go is no reason not to play.)
+    for old in of_native()?.skip(NATIVE_KEPT) {
+        let root = title.join(&old.id);
+        // Without its record it is no backup, should the rest not go at once.
+        if fs::remove_file(root.join(RECORD)).is_ok() {
+            let _ = fs::remove_dir_all(root);
+        }
+    }
     Ok(())
 }
 
 /// Whether both folders hold the same files with the same bytes.
-#[cfg(windows)]
+#[cfg(any(windows, test))]
 fn same_tree(a: &Path, b: &Path) -> io::Result<bool> {
     let names = |dir: &Path| -> io::Result<std::collections::BTreeMap<_, _>> {
         fs::read_dir(dir)?.map(|e| e.and_then(|e| Ok((e.file_name(), e.file_type()?.is_dir())))).collect()

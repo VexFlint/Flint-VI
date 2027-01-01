@@ -29,7 +29,8 @@ use serde::{Deserialize, Serialize};
 mod backup;
 pub(crate) mod commands;
 pub(crate) use backup::before_update;
-#[cfg(windows)]
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(unused_imports))]
 pub(crate) use backup::before_native;
 
 const IMPORT_BUSY: &str = "Stop the current operation before importing saves.";
