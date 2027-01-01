@@ -77,6 +77,8 @@ pub fn asset_name(tag: &str) -> String {
 }
 
 const MAX_RELEASE_ZIP: u64 = 256 * 1024 * 1024;
+/// Everything in the archive, unpacked: the runtimes and the native renderer pass 256 MiB.
+const MAX_RELEASE_UNPACKED: u64 = 1024 * 1024 * 1024;
 const MAX_RELEASE_MEMBER: u64 = 128 * 1024 * 1024;
 
 #[derive(Clone, Debug, Serialize)]
@@ -653,7 +655,8 @@ fn allowed_release_entry(raw: &str) -> Option<PathBuf> {
             {
                 Some(clean)
             }
-            "xess"
+            // Releases name the folder so that v0.6.0, which has the same files, skips it (release.yml).
+            "xess" | "XeSS"
                 if matches!(
                     iter.next()?.as_os_str().to_str()?,
                     "libxess.dll"
@@ -1685,6 +1688,16 @@ mod tests {
             e.file_name().to_string_lossy().starts_with("flint-previous-shaders-")
         }).unwrap();
         assert_eq!(fs::read(backup.path().join(stale[0])).unwrap(), stale[0].as_bytes());
+    }
+
+    #[test]
+    fn the_xess_folder_is_updated_under_the_name_that_v060_skips_too() {
+        for path in ["bin/xess/libxess.dll", "bin/XeSS/libxess.dll", "bin/XeSS/LICENSE.txt"] {
+            assert_eq!(allowed_release_entry(path), Some(PathBuf::from(path)));
+        }
+        assert_eq!(allowed_release_entry("bin/XeSS/other.dll"), None);
+        let workflow = include_str!("../../../.github/workflows/release.yml");
+        assert!(workflow.contains("dist-runtimes/xess \"dist/Flint-VI-${TAG}-windows/bin/XeSS\""));
     }
 
     #[test]

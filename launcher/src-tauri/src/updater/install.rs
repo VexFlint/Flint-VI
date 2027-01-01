@@ -51,7 +51,7 @@ pub(super) fn unpack(archive_file: File, rollback: Option<&str>) -> Result<Packa
     let mut core_rel: Option<PathBuf> = None;
 
     let mut paths = std::collections::HashSet::new();
-    let mut remaining = MAX_RELEASE_ZIP;
+    let mut remaining = MAX_RELEASE_UNPACKED;
     for i in 0..archive.len() {
         let mut member = archive.by_index(i).context("Reading ZIP entry")?;
         if member.is_dir() {

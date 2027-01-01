@@ -8,6 +8,55 @@ use super::*;
 pub(crate) const FOLDER: &str = "native";
 pub(crate) const EXE: &str = "flint-native.exe";
 
+/// Its programs, each with the name it had before it took Flint's. The updater of v0.6.0
+/// installs only the earlier names, so a release carries them as well (release.yml).
+const PROGRAMS: [(&str, &str); 5] = [
+    (EXE, "vodka-native.exe"),
+    ("flint-program.exe", "hustler.exe"),
+    ("flint-shadermaker.exe", "shadermaker.exe"),
+    ("flint-packtool.exe", "packtool.exe"),
+    (GAME, "hustler_game.dll"),
+];
+const GAME: &str = "flint_game.dll";
+
+/// Whether the native renderer is in this folder of a core, under either name.
+pub(crate) fn beside(root: &Path) -> bool {
+    [PROGRAMS[0].0, PROGRAMS[0].1].iter().any(|name| root.join(FOLDER).join(name).is_file())
+}
+
+/// Gives the programs an update from v0.6.0 installed the names they have now, or takes the
+/// spare ones of a whole zip away. The newer names alone prove nothing: going back to v0.6.0
+/// leaves them there, and its next update puts the new programs beside them under the earlier
+/// ones. Only `flint_game.dll` says what it was built from, so it also goes last.
+fn settle(root: &Path, build: &str) -> Result<()> {
+    let folder = root.join(FOLDER);
+    let there = |name: &str| folder.join(name).is_file();
+    if !PROGRAMS.iter().any(|(_, before)| there(before)) {
+        return Ok(());
+    }
+    let mark = format!("git-{}", build.split('-').next().unwrap_or_default());
+    let ours = |name: &str| -> Result<bool> {
+        if !there(name) || build == "dev" {
+            return Ok(there(name));
+        }
+        let game = folder.join(name);
+        let bytes = fs::read(&game).with_context(|| format!("Reading {}", game.display()))?;
+        Ok(bytes.windows(mark.len()).any(|part| part == mark.as_bytes()))
+    };
+    if PROGRAMS.iter().all(|(now, _)| there(now)) && ours(GAME)? {
+        for (_, before) in PROGRAMS {
+            // One that stays changes nothing.
+            let _ = fs::remove_file(folder.join(before));
+        }
+    } else if PROGRAMS.iter().all(|(now, before)| there(before) || there(now)) && ours(PROGRAMS[4].1)? {
+        for (now, before) in PROGRAMS.iter().filter(|(_, before)| there(before)) {
+            let before = folder.join(before);
+            fs::rename(&before, folder.join(now)).with_context(|| format!("Renaming {}", before.display()))?;
+        }
+    }
+    Ok(())
+}
+
 /// Whether this run is one of Native's: on Windows nothing else plays the game.
 /// NVIDIA's profile belongs to the core.
 pub(super) fn runs(kind: Kind) -> bool {
@@ -50,6 +99,7 @@ pub(crate) fn refused(os: &str) -> Option<&'static str> {
 
 /// Flint does not download a missing one by itself: it says what to do instead.
 pub(super) fn ensure_there(root: &Path) -> Result<()> {
+    settle(root, env!("VODKA_BUILD_ID"))?;
     ensure!(
         root.join(FOLDER).join(EXE).is_file(),
         "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again."
@@ -120,6 +170,7 @@ mod tests {
         config
     }
 
+    #[cfg(windows)]
     #[test]
     fn the_native_renderer_gets_the_players_settings_and_its_own_folder() {
         let temp = tempfile::tempdir().unwrap();
@@ -174,6 +225,72 @@ mod tests {
         fs::create_dir_all(temp.path().join("D3D12")).unwrap();
         fs::write(temp.path().join("D3D12/D3D12Core.dll"), b"another").unwrap();
         assert!(ensure_direct3d(temp.path()).is_err());
+    }
+
+    #[test]
+    fn an_update_from_v060_leaves_the_programs_under_their_earlier_names() {
+        let temp = tempfile::tempdir().unwrap();
+        let (root, build) = (temp.path(), "0123456789ab-20270101000000");
+        let folder = root.join(FOLDER);
+        fs::create_dir_all(&folder).unwrap();
+        let game = |commit: &str| format!("MZ git-{commit}ffffffffffffffffffffffffffff");
+        let install = |which: fn(&(&'static str, &'static str)) -> &'static str, commit: &str| {
+            for pair in &PROGRAMS {
+                let text = if pair.0 == GAME { game(commit) } else { format!("{commit} {}", pair.0) };
+                fs::write(folder.join(which(pair)), text).unwrap();
+            }
+        };
+        let has = |which: fn(&(&'static str, &'static str)) -> &'static str| {
+            PROGRAMS.iter().filter(|pair| folder.join(which(pair)).is_file()).count()
+        };
+        let read = |name: &str| fs::read_to_string(folder.join(name)).unwrap();
+        assert!(!beside(root));
+        // Of another build: left as it is, and the player is told to extract the zip.
+        install(|p| p.1, "ba9876543210");
+        assert!(beside(root));
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (0, 5));
+        // Of this one, beside a program that an earlier release left.
+        install(|p| p.1, "0123456789ab");
+        fs::write(folder.join(PROGRAMS[1].0), b"earlier").unwrap();
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (5, 0));
+        assert_eq!(read(PROGRAMS[1].0), format!("0123456789ab {}", PROGRAMS[1].0));
+        assert_eq!(read(GAME), game("0123456789ab"));
+        // The complete zip has both: the spare ones go, and nothing else in the folder.
+        install(|p| p.1, "ba9876543210");
+        fs::write(folder.join("README.md"), b"text").unwrap();
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (5, 0));
+        assert_eq!(read(GAME), game("0123456789ab"));
+        assert!(folder.join("README.md").is_file());
+        // Back to v0.6.0 and updated from there: the newer names hold the earlier release.
+        install(|p| p.0, "ba9876543210");
+        install(|p| p.1, "0123456789ab");
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (5, 0));
+        assert_eq!(read(GAME), game("0123456789ab"));
+        assert_eq!(read(PROGRAMS[0].0), format!("0123456789ab {}", PROGRAMS[0].0));
+        // Neither of this build: nothing is taken away.
+        install(|p| p.0, "ba9876543210");
+        install(|p| p.1, "ba9876543210");
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (5, 5));
+        // One missing under both names: nothing is moved.
+        install(|p| p.1, "0123456789ab");
+        for name in [PROGRAMS[3].0, PROGRAMS[3].1] {
+            fs::remove_file(folder.join(name)).unwrap();
+        }
+        settle(root, build).unwrap();
+        assert_eq!((has(|p| p.0), has(|p| p.1)), (4, 4));
+    }
+
+    #[test]
+    fn a_release_carries_the_names_v060_installs() {
+        let workflow = include_str!("../../../../.github/workflows/release.yml");
+        for (now, before) in PROGRAMS {
+            assert!(workflow.contains(&format!("[{now}]={before}")), "{now}");
+        }
     }
 
     #[test]

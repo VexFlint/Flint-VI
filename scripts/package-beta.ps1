@@ -1,9 +1,9 @@
 <#
 .SYNOPSIS
-Makes the Windows zip of a beta that carries the native renderer.
+Makes the Windows zip of a beta.
 .DESCRIPTION
-.github/workflows/release.yml does not build the native renderer yet, so a beta is built
-on a PC and this script packages it. It copies an explicit list of files, never a folder
+.github/workflows/release.yml makes the releases for Windows and Linux. A beta is for Windows
+only: it is built on a PC and this script packages it. It copies an explicit list of files, never a folder
 someone has used, and refuses:
 - a checkout that is not exactly -Commit;
 - a launcher, core or flint_game.dll without the build ID of this commit, or two different ones;

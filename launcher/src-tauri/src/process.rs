@@ -24,7 +24,9 @@ use crate::config::GAME_EXE;
 mod diagnose;
 use diagnose::*;
 mod environment;
-#[cfg(windows)]
+// Its rules are tested on every system, and used on Windows.
+#[cfg(any(windows, test))]
+#[cfg_attr(not(windows), allow(dead_code))]
 pub(crate) mod native;
 #[cfg(windows)]
 pub(crate) use native::EXE as NATIVE_EXE;

@@ -4,8 +4,8 @@ on:
   push:
     tags:
       - 'v*'
-      # A beta carries the native renderer, which this workflow does not build yet:
-      # scripts/package-beta.ps1 makes its zip, and it is uploaded by hand.
+      # A beta is for Windows only: scripts/package-beta.ps1 makes its zip, and it is
+      # uploaded by hand.
       - '!v*-beta*'
   workflow_dispatch:
     inputs:
@@ -382,6 +382,25 @@ jobs:
                   raise SystemExit(f"Missing {expected!r} in {path}")
           ' "$VODKA_BUILD_ID"
 
+      # On Windows the native renderer (native/) is what plays the game. Its programs name
+      # the commit in flint_game.dll, which the launcher checks after an update.
+      - name: Build the native renderer
+        shell: bash
+        env:
+          HUSTLER_BUILD_ID: git-${{ github.sha }}
+          CARGO_TARGET_DIR: ${{ github.workspace }}/target/native
+        run: |
+          set -euo pipefail
+          (cd native && cargo build --release --locked -p hustler-game -p hustler-shadermaker -p hustler-packtool -p vodka-native)
+          python -c '
+          import pathlib, sys
+          sys.path.insert(0, "native")
+          import package
+          package.stage(pathlib.Path("target/native/release"), pathlib.Path("dist-native/native"))
+          if sys.argv[1].encode("ascii") not in pathlib.Path("dist-native/native/flint_game.dll").read_bytes():
+              raise SystemExit("flint_game.dll does not name this commit")
+          ' "$HUSTLER_BUILD_ID"
+
       - name: Fetch the redistributable Windows runtimes from their publishers (pinned SHA-256 + Authenticode)
         shell: pwsh
         run: |
@@ -534,8 +553,26 @@ jobs:
           cp -r "$STAGE"/. "dist/Flint-VI-${TAG}-windows/"
           cp target/launcher/release/flint-launcher.exe "dist/Flint-VI-${TAG}-windows/Flint-Launcher.exe"
           # Windows runtimes (verified in the step above): AMD FSR 4, Intel XeSS, SDL3, each with its licence.
-          cp -r dist-runtimes/fsr dist-runtimes/xess "dist/Flint-VI-${TAG}-windows/bin/"
+          cp -r dist-runtimes/fsr "dist/Flint-VI-${TAG}-windows/bin/"
+          # The updater of v0.6.0 refuses more than 256 MiB unpacked, and knows this folder only as
+          # "xess". Under this name it leaves out 97 MiB of files it has already (the same pins);
+          # to Windows both are the same folder.
+          cp -r dist-runtimes/xess "dist/Flint-VI-${TAG}-windows/bin/XeSS"
           cp dist-runtimes/root/* "dist/Flint-VI-${TAG}-windows/bin/"
+          # The native renderer. The updater of v0.6.0 skips every name it does not know, so its
+          # programs are there under their earlier names too: the launcher renames those, or
+          # takes them away when the others are complete (launcher/src-tauri/src/process/native.rs).
+          cp -r dist-native/native "dist/Flint-VI-${TAG}-windows/bin/native"
+          declare -A earlier=(
+            [flint-native.exe]=vodka-native.exe
+            [flint-program.exe]=hustler.exe
+            [flint_game.dll]=hustler_game.dll
+            [flint-shadermaker.exe]=shadermaker.exe
+            [flint-packtool.exe]=packtool.exe
+          )
+          for name in "${!earlier[@]}"; do
+            cp "dist-native/native/$name" "dist/Flint-VI-${TAG}-windows/bin/native/${earlier[$name]}"
+          done
           # Everything else (NVIDIA DLSS and Streamline, Microsoft Direct3D 12 Agility SDK, DLSS INT8,
           # MFG Unlocker, Frame Warp, Neural Rendering) is NOT in the zip: the player downloads it from
           # its publisher, pinned by SHA-256, in Flint-Launcher or with scripts/get-runtimes.ps1.
@@ -550,7 +587,8 @@ jobs:
           chmod +x "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" "dist/Flint-VI-${TAG}-linux-proton/linux/"*.sh
 
           # Safety check: no game files at all, and no DLL except the pinned,
-          # signed runtimes the fetch step verified (matched by SHA-256).
+          # signed runtimes the fetch step verified (matched by SHA-256) and Flint's own.
+          sha256sum dist-native/native/flint_game.dll | cut -d' ' -f1 >> dist-runtimes/allowed-dlls.sha256
           if find dist -type f \( -iname '*.xvd' -o -iname '*.iso' -o -iname '*.rpf' \) | grep -q .; then
             echo "::error::Forbidden game file found in release staging!"
             find dist -type f \( -iname '*.xvd' -o -iname '*.iso' -o -iname '*.rpf' \)
@@ -585,7 +623,20 @@ jobs:
               [ -s "$pkg/$f" ] || { echo "::error::$pkg is missing $f"; exit 1; }
             done
           done
-          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/xess/LICENSE.txt bin/sdl3-license.txt scripts/get-runtimes.ps1; do
+          # Without these the launcher cannot start the game on Windows.
+          for f in bin/native/{flint-native.exe,flint-program.exe,flint_game.dll,flint-shadermaker.exe,flint-packtool.exe,NOTICE.md} \
+                   bin/native/{vodka-native.exe,hustler.exe,hustler_game.dll,shadermaker.exe,packtool.exe}; do
+            [ -s "dist/Flint-VI-${TAG}-windows/$f" ] || { echo "::error::the Windows package is missing $f"; exit 1; }
+          done
+          # What v0.6.0 would unpack has to stay under its limit, or it refuses the update.
+          left=$((256 * 1024 * 1024))
+          while read -r size; do left=$((left - size)); done < <(
+            find "dist/Flint-VI-${TAG}-windows" -type f -not -path '*/bin/XeSS/*' -not -name 'flint-*.exe' \
+              -not -name 'flint_game.dll' -printf '%s\n'
+            stat -c %s "dist/Flint-VI-${TAG}-windows/bin/flint-vi.exe"
+          )
+          [ "$left" -ge 0 ] || { echo "::error::v0.6.0 cannot update to this package: $((-left)) bytes too many"; exit 1; }
+          for f in Flint-Launcher.exe bin/fsr/LICENSE.md bin/XeSS/LICENSE.txt bin/sdl3-license.txt scripts/get-runtimes.ps1; do
             [ -s "dist/Flint-VI-${TAG}-windows/$f" ] || { echo "::error::the Windows package is missing $f"; exit 1; }
           done
           [ -s "dist/Flint-VI-${TAG}-linux-proton/flint-launcher" ] || { echo "::error::the Linux package is missing flint-launcher"; exit 1; }
