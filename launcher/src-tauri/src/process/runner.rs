@@ -321,7 +321,11 @@ impl Runner {
             attempt,
         };
         // What the command starts: on Windows that is Native, not the core.
+        #[cfg(windows)]
         let program = PathBuf::from(first.get_program());
+        // Elsewhere a script starts the core, and the core is what a report needs.
+        #[cfg(not(windows))]
+        let program = pengvin.clone().unwrap_or_else(|| config.paths.larp_exe.clone());
         thread::spawn(move || {
             // Dropped before the operation is released, even on a panic.
             let _ends = ends;
