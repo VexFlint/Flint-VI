@@ -618,6 +618,7 @@ export default {
   "Downloading the native renderer…": "네이티브 렌더러 다운로드 중…",
   "Before the native renderer": "네이티브 렌더러 실행 전",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "flint-vi.exe 옆에 일부 Flint 파일이 없습니다. Flint Windows zip 전체를 다시 압축 해제하세요.",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "Flint에는 Microsoft의 Direct3D 12 파일이 필요합니다. ‘런타임’을 열고 ‘권장 항목 설치’를 클릭한 다음 게임을 다시 시작하세요.",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "저장 파일을 백업하지 못해 게임을 시작하지 않았습니다. 해당 드라이브의 공간을 확보하세요.",
   "Before import": "가져오기 전",
   "Before import from {0}": "{0}에서 가져오기 전",

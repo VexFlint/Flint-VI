@@ -610,6 +610,7 @@ export default {
   "Downloading the native renderer…": "Đang tải trình kết xuất gốc…",
   "Before the native renderer": "Trước trình kết xuất gốc",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "Thiếu một số tệp của Flint bên cạnh flint-vi.exe. Hãy giải nén lại toàn bộ Flint Windows zip.",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "Flint cần các tệp Direct3D 12 của Microsoft. Mở Runtime, bấm “Cài đặt bản khuyến nghị” rồi chạy lại trò chơi.",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "Không thể sao lưu tệp lưu nên trò chơi chưa được khởi động. Hãy giải phóng dung lượng trên ổ đĩa chứa chúng.",
   "Before import": "Trước khi nhập",
   "Before import from {0}": "Trước khi nhập từ {0}",

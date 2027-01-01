@@ -653,6 +653,7 @@ export default {
   "Downloading the native renderer…": "Baixando o renderizador nativo…",
   "Before the native renderer": "Antes do renderizador nativo",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "Faltam arquivos do Flint ao lado de flint-vi.exe. Extraia novamente o arquivo Flint Windows zip completo.",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "O Flint precisa dos arquivos do Direct3D 12 da Microsoft. Abra Runtimes, clique em Instalar runtimes recomendados e inicie o jogo de novo.",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "Não foi possível fazer backup dos seus saves, então o jogo não foi iniciado. Libere espaço na unidade deles.",
   "Before import": "Antes da importação",
   "Before import from {0}": "Antes de importar de {0}",

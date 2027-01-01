@@ -618,6 +618,7 @@ export default {
   "Downloading the native renderer…": "Yerel oluşturucu indiriliyor…",
   "Before the native renderer": "Yerel oluşturucudan önce",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "flint-vi.exe yanında bazı Flint dosyaları eksik. Flint Windows zip arşivinin tamamını yeniden çıkarın.",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "Flint, Microsoft’un Direct3D 12 dosyalarına ihtiyaç duyar. “Bileşenler”i açın, “Önerilenleri yükle”ye tıklayın ve oyunu yeniden başlatın.",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "Kayıtlarınız yedeklenemediği için oyun başlatılmadı. Kayıtların bulunduğu sürücüde yer açın.",
   "Before import": "İçe aktarmadan önce",
   "Before import from {0}": "İçe aktarmadan önce · Kaynak: {0}",

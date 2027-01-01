@@ -618,6 +618,7 @@ export default {
   "Downloading the native renderer…": "جارٍ تنزيل العارض الأصلي…",
   "Before the native renderer": "قبل العارض الأصلي",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "بعض ملفات Flint مفقودة بجوار flint-vi.exe. استخرج Flint Windows zip كاملًا مرة أخرى.",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "يحتاج Flint إلى ملفات Direct3D 12 من Microsoft. افتح «مكونات التشغيل» وانقر «تثبيت المكونات الموصى بها»، ثم اضغط زر اللعب مرة أخرى.",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "تعذّر نسخ ملفات الحفظ احتياطيًا، لذلك لم تبدأ اللعبة. وفّر مساحة على محرك الأقراص الخاص بها.",
   "Before import": "قبل الاستيراد",
   "Before import from {0}": "قبل الاستيراد من {0}",

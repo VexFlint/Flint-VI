@@ -618,6 +618,7 @@ export default {
   "Downloading the native renderer…": "正在下载原生渲染器…",
   "Before the native renderer": "原生渲染器启动前",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "flint-vi.exe 旁缺少部分 Flint 文件。请重新解压完整的 Flint Windows zip。",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "Flint 需要 Microsoft 的 Direct3D 12 文件。请打开“运行库”，点击“安装推荐组件”，然后重新开始游戏。",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "无法备份你的存档，因此未启动游戏。请在存档所在的驱动器上释放空间。",
   "Before import": "导入前",
   "Before import from {0}": "从 {0} 导入前",

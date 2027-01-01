@@ -14,7 +14,7 @@ From the **[Releases page](https://github.com/VexFlint/Flint-VI/releases)**:
 
 | File | For |
 |---|---|
-| `Flint-VI-<version>-windows.zip` | Windows 10/11 x64 |
+| `Flint-VI-<version>-windows.zip` | Windows 11 24H2 or newer, x64 |
 | `Flint-VI-<version>-linux-proton.zip` | Linux with Proton |
 | `SHA256SUMS.txt` | Checking the zip before you extract it |
 
@@ -23,7 +23,8 @@ From the **[Releases page](https://github.com/VexFlint/Flint-VI/releases)**:
 1. **Install the [Visual C++ 2015-2022 x64 Redistributable](https://aka.ms/vs/17/release/vc_redist.x64.exe)** from Microsoft, if the PC does not have it yet.
 2. **Extract the WHOLE zip** to a folder (for example `C:\Games\Flint-VI`). Do not run anything from inside the zip.
 3. **Double-click `Flint-Launcher.exe`** (no Administrator needed). If SmartScreen says "Windows protected your PC", click **More info**, then **Run anyway**. Choose your game folder (the one with `game_scarlett_master.exe`) when it asks.
-4. **Press Play.** The first start compiles shaders: wait for the bar at the top of the screen to finish before using the pad or keyboard.
+4. **Get Microsoft's Direct3D files once:** open **System → Runtimes** and click **Install recommended**. They come from Microsoft, and Flint cannot put them in the zip.
+5. **Press Play.** The first start prepares the shaders: the game can open and close by itself before it starts for real. Let it finish.
 
 > [!IMPORTANT]
 > **Coming from v0.5.3 or older?** Download the zip once and extract it over the same folder; from then on the launcher updates itself. If you used the old `.bat` files, open `Flint-Launcher.exe` in that same folder: it uses the `data\` and `cache\` folders beside it, so your saves are there. The old `.bat` files and desktop shortcuts are not removed for you; delete them when you like.
@@ -131,7 +132,8 @@ Everything else comes from VODKA and `larp`. The engine's internals (architectur
 | Path | What it is |
 |---|---|
 | `Flint-Launcher.exe` | Start here |
-| `bin\flint-vi.exe` | Flint-VI itself |
+| `bin\flint-vi.exe` | Flint-VI's core, which the launcher needs beside it |
+| `bin\native\` | The native renderer, which plays the game on Windows, with its own credits and licences |
 | `bin\shader-replace\` | Compiled replacement shaders |
 | `bin\fsr\` | AMD FidelityFX SDK 2.4.0 / FSR 4 (unmodified, signed) |
 | `bin\xess\` | Intel XeSS SDK 3.0.2 (unmodified, signed) |

@@ -838,21 +838,26 @@ test('no setting chooses an engine, and what Windows says instead is in every la
   const backup = message(rust('../src-tauri/src/process/runner.rs'), 'Your saves could not be backed up')
   const missing = message(native, 'Some Flint files are missing')
   const windows = message(native, 'Flint needs Windows')
+  const direct3d = message(native, "Flint needs Microsoft's Direct3D")
   const beta = message(rust('../src-tauri/src/process/crash.rs'), 'This is a beta')
   const older = message(rust('../src-tauri/src/platform/windows/checks.rs').replace('{vram} \\u{b7} ', ''), 'Radeon RX 6000')
   const { backendText } = await import('../src/backend-text.ts')
   try {
     for (const [lang] of LAUNCHER_LANGUAGES.filter(([code]) => code !== 'auto')) {
       await setLanguage(lang)
-      for (const text of [missing, windows, `${backup}: The drive is full`, `RX 6700 XT · 12 GB VRAM · ${older}`]) {
+      for (const text of [missing, windows, direct3d, `${backup}: The drive is full`, `RX 6700 XT · 12 GB VRAM · ${older}`]) {
         assert.ok(lang === 'en' || backendText(text) !== text, `${lang}: ${text}`)
       }
       // The step names the two buttons under the card.
       const plain = text => text.toLowerCase()
       for (const button of ['Copy report', 'Report issue']) assert.ok(plain(t(beta)).includes(plain(t(button))), `${lang}: ${button}`)
+      // It names the page and the button to click there.
+      for (const name of ['Runtimes', 'Install recommended']) assert.ok(plain(t(direct3d)).includes(plain(t(name))), `${lang}: ${name}`)
       for (const text of [missing, windows, backup, beta]) assert.doesNotMatch(text, /Normal|Renderer/)
     }
   } finally { await setLanguage('en') }
+  // The notice has the button that opens that page.
+  assert.ok(rust('../src/shell.ts').includes('startsWith("' + direct3d.split('. ')[0] + '.")'))
 })
 
 test('Windows hides what Native does not read yet, and Linux keeps it', () => {

@@ -57,6 +57,16 @@ pub(super) fn ensure_there(root: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Microsoft's Direct3D is not in the package: its licence does not let Flint pass it on, and Native is made for this one version.
+/// Without this, a new installation stopped at a message about Native's own command line. `launcher/src/shell.ts` adds the button.
+pub(super) fn ensure_direct3d(root: &Path) -> Result<()> {
+    ensure!(
+        crate::runtimes::verified(root, "agility"),
+        "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again."
+    );
+    Ok(())
+}
+
 fn command_for(exe: &Path, normal: &Command, config: &Config, root: &Path, kind: Kind, nvidia: bool) -> Command {
     let mut child = crate::platform::command(exe);
     child
@@ -153,6 +163,17 @@ mod tests {
         for (name, text) in [("PREPARING", PREPARING), ("STARTING", STARTING)] {
             assert!(starter.contains(&format!("const {name}: &str = \"{text}\";")), "{name}");
         }
+    }
+
+    #[test]
+    fn a_new_installation_is_told_to_get_direct3d_first() {
+        let temp = tempfile::tempdir().unwrap();
+        let why = ensure_direct3d(temp.path()).unwrap_err().to_string();
+        assert!(why.contains("Direct3D 12 files") && why.contains("Install recommended"), "{why}");
+        // Another file under that name is not it.
+        fs::create_dir_all(temp.path().join("D3D12")).unwrap();
+        fs::write(temp.path().join("D3D12/D3D12Core.dll"), b"another").unwrap();
+        assert!(ensure_direct3d(temp.path()).is_err());
     }
 
     #[test]

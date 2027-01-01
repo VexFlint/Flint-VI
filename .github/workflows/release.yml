@@ -4,6 +4,9 @@ on:
   push:
     tags:
       - 'v*'
+      # A beta carries the native renderer, which this workflow does not build yet:
+      # scripts/package-beta.ps1 makes its zip, and it is uploaded by hand.
+      - '!v*-beta*'
   workflow_dispatch:
     inputs:
       tag:

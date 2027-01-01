@@ -476,6 +476,11 @@ fn status(root: &Path, package: &Package) -> Status {
     }
 }
 
+/// Whether the files of `id` are there, byte for byte the ones Flint was tested with.
+pub(crate) fn verified(root: &Path, id: &str) -> bool {
+    PACKAGES.iter().find(|p| p.id == id).is_some_and(|p| status(root, p).status == State::Verified)
+}
+
 pub fn list(root: Option<&Path>) -> Vec<Status> {
     PACKAGES
         .iter()

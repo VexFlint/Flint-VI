@@ -612,6 +612,7 @@ export default {
   "Downloading the native renderer…": "ネイティブレンダラーをダウンロード中…",
   "Before the native renderer": "ネイティブレンダラーの前",
   "Some Flint files are missing next to flint-vi.exe. Extract the complete Flint Windows zip again.": "flint-vi.exeの隣にFlintのファイルが一部ありません。Flint Windows zip全体をもう一度展開してください。",
+  "Flint needs Microsoft's Direct3D 12 files. Open Runtimes and click Install recommended, then press Play again.": "FlintにはMicrosoftのDirect3D 12のファイルが必要です。「ランタイム」を開いて「推奨をインストール」をクリックし、もう一度ゲームを起動してください。",
   "Your saves could not be backed up, so the game was not started. Free up space on their drive.": "セーブデータをバックアップできなかったため、ゲームを起動しませんでした。保存先のドライブの空き容量を増やしてください。",
   "Before import": "インポート前",
   "Before import from {0}": "{0} からのインポート前",

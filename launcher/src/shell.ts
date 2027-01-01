@@ -620,7 +620,9 @@ async function launchProcess(kind: ProcessKind, playAfter = false): Promise<void
   } catch (error) {
     if (kind === 'shaders') setPlayWhenDone(false)
     state.telemetry.startedAt = null
-    setNotice(error, true)
+    // `ensure_direct3d` in process/native.rs.
+    setNotice(error, true, String(error).startsWith("Flint needs Microsoft's Direct3D 12 files.")
+      ? [{ label: 'Open Runtimes', action: 'notice-open-runtimes', primary: true }] : undefined)
   } finally {
     state.starting = false
     updateChrome()

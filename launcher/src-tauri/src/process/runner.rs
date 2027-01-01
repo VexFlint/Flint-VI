@@ -241,6 +241,11 @@ impl Runner {
         {
             anyhow::bail!(why);
         }
+        #[cfg(windows)]
+        if native::runs(kind) {
+            native::ensure_there(&root)?;
+            native::ensure_direct3d(&root)?;
+        }
         #[cfg(target_os = "linux")]
         let pengvin = crate::platform::pengvin::chosen(&config.linux, vendor)?;
         #[cfg(not(target_os = "linux"))]
@@ -500,10 +505,6 @@ impl Runner {
         #[cfg(target_os = "linux")]
         if crate::platform::pengvin::marked(&first) {
             return self.execute(first, output, kind == Kind::Play && config.launch.auto_minimize, false);
-        }
-        #[cfg(windows)]
-        if native::runs(kind) {
-            native::ensure_there(root)?;
         }
         if apply_truekeys_compat(
             &mut first,
